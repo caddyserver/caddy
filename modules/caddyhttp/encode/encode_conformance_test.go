@@ -73,6 +73,60 @@ func TestEncodeIfNoneMatch(t *testing.T) {
 	}
 }
 
+// TestEncodeNotModifiedETag verifies that a 304 carries the ETag a 200 for the
+// same request would have sent (RFC 9110 section 15.4.5), so caches keep the
+// encoded representation's validator.
+func TestEncodeNotModifiedETag(t *testing.T) {
+	for _, encCase := range standardEncoderCases(t) {
+		t.Run(encCase.name, func(t *testing.T) {
+			enc := newEncodeHandler(t, encCase, 1)
+			for _, tc := range []struct {
+				name   string
+				values []string
+				etag   string
+				want   string
+			}{
+				{"encoded", []string{`"response-%s"`}, `"response"`, `"response-%s"`},
+				{"weak request tag", []string{`W/"response-%s"`}, `"response"`, `"response-%s"`},
+				{"matching last", []string{`"stale-%s", "response-%s"`}, `"response"`, `"response-%s"`},
+				{"multiple lines", []string{`"stale-%s"`, `"response-%s"`}, `"response"`, `"response-%s"`},
+				{"quoted comma", []string{`"response,part-%s"`}, `"response,part"`, `"response,part-%s"`},
+				{"unencoded", []string{`"response"`}, `"response"`, `"response"`},
+				{"wildcard", []string{`*`}, `"response"`, `"response"`},
+				{"weak response tag", []string{`W/"response"`}, `W/"response"`, `W/"response"`},
+				{"other tag encoded", []string{`"stale-%s", "response"`}, `"response"`, `"response"`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					name := encCase.encoding.AcceptEncoding()
+					r := httptest.NewRequest(http.MethodGet, "/", nil)
+					r.Header.Set("Accept-Encoding", name)
+					values := slices.Clone(tc.values)
+					for i := range values {
+						values[i] = strings.ReplaceAll(values[i], "%s", name)
+					}
+					r.Header["If-None-Match"] = values
+					w := httptest.NewRecorder()
+					next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+						w.Header().Set("Content-Type", conformanceContentType)
+						w.Header().Set("Etag", tc.etag)
+						http.ServeContent(w, r, "asset.txt", time.Time{}, strings.NewReader("response body"))
+						return nil
+					})
+					if err := enc.ServeHTTP(w, r, next); err != nil {
+						t.Fatal(err)
+					}
+					if w.Code != http.StatusNotModified {
+						t.Fatalf("status = %d, want 304", w.Code)
+					}
+					if got, want := w.Header().Get("Etag"), strings.ReplaceAll(tc.want, "%s", name); got != want {
+						t.Errorf("Etag = %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestStandardEncoderContract verifies Reset, Flush, Close, and Reset-after-Close
 // reuse for each encoder using the same HTML/JSON/JS/CSS payloads as the benchmark suite.
 func TestStandardEncoderContract(t *testing.T) {
