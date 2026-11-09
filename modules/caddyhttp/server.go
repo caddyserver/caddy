@@ -1946,17 +1946,7 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 
 	// Get first valid left-most IP address
 	for part := range allValues {
-		// Some proxies may retain the port number, so split if possible
-		host, _, err := net.SplitHostPort(part)
-		if err != nil {
-			host = part
-		}
-
-		// Remove any zone identifier from the IP address
-		host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-		// Parse the IP address
-		ipAddr, err := netip.ParseAddr(host)
+		ipAddr, err := parseClientIPHeaderPart(part)
 		if err != nil {
 			continue
 		}
@@ -1965,6 +1955,29 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 
 	// We didn't find a valid IP
 	return clientIP
+}
+
+// parseClientIPHeaderPart parses one comma-separated element of a client
+// IP header such as X-Forwarded-For. Surrounding whitespace is trimmed
+// first, since elements after the first are usually preceded by a space
+// and net.SplitHostPort does not recognize a bracketed IPv6 address with
+// a port (e.g. " [2001:db8::1]:443") when it does not start with '['.
+// Some proxies retain the port number, and IPv6 addresses may also be
+// bracketed without one, so both forms are accepted.
+func parseClientIPHeaderPart(part string) (netip.Addr, error) {
+	part = strings.TrimSpace(part)
+	host, _, err := net.SplitHostPort(part)
+	if err != nil {
+		host = part
+		if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+			host = host[1 : len(host)-1]
+		}
+	}
+
+	// Remove any zone identifier from the IP address
+	host, _, _ = strings.Cut(host, "%")
+
+	return netip.ParseAddr(host)
 }
 
 // strictUntrustedClientIp iterates through the list of client IP headers,
@@ -1976,17 +1989,7 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 		parts := strings.Split(strings.Join(r.Header.Values(headerName), ","), ",")
 
 		for _, part := range slices.Backward(parts) {
-			// Some proxies may retain the port number, so split if possible
-			host, _, err := net.SplitHostPort(part)
-			if err != nil {
-				host = part
-			}
-
-			// Remove any zone identifier from the IP address
-			host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-			// Parse the IP address
-			ipAddr, err := netip.ParseAddr(host)
+			ipAddr, err := parseClientIPHeaderPart(part)
 			if err != nil {
 				continue
 			}
