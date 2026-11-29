@@ -201,10 +201,12 @@ func (f *ReplaceFilter) Filter(in zapcore.Field) zapcore.Field {
 // list of IP addresses, where all of the values
 // will be masked.
 type IPMaskFilter struct {
-	// The IPv4 mask, as a subnet size CIDR.
+	// The IPv4 mask, as a subnet size CIDR. If unset (0),
+	// IPv4 addresses are masked entirely (0.0.0.0).
 	IPv4MaskRaw int `json:"ipv4_cidr,omitempty"`
 
-	// The IPv6 mask, as a subnet size CIDR.
+	// The IPv6 mask, as a subnet size CIDR. If unset (0),
+	// IPv6 addresses are masked entirely (::).
 	IPv6MaskRaw int `json:"ipv6_cidr,omitempty"`
 
 	v4Mask net.IPMask
@@ -282,13 +284,12 @@ func (m *IPMaskFilter) Provision(ctx caddy.Context) error {
 	}
 
 	parseRawToMask := func(rawField int, bitLen int) net.IPMask {
-		if rawField == 0 {
-			return nil
-		}
-
 		// we assume the int is a subnet size CIDR
 		// e.g. "16" being equivalent to masking the last
-		// two bytes of an ipv4 address, like "255.255.0.0"
+		// two bytes of an ipv4 address, like "255.255.0.0".
+		// An unset size (0) is a /0, which masks the entire
+		// address: a nil mask would make net.IP.Mask return
+		// nil, which would be logged as "<nil>".
 		return net.CIDRMask(rawField, bitLen)
 	}
 
