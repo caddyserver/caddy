@@ -1242,3 +1242,37 @@ func TestResolveImportGlob(t *testing.T) {
 func testParser(input string) parser {
 	return parser{Dispenser: NewTestDispenser(input)}
 }
+
+func TestSnippetBlockPlaceholderTwice(t *testing.T) {
+	p := testParser(`
+		(twice) {
+			{block}
+			{block}
+		}
+		http://example.com {
+			import twice {
+				header X-A 1
+			}
+		}
+	`)
+	blocks, err := p.parseAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 1 {
+		t.Fatalf("Expect exactly one server block. Got %d.", len(blocks))
+	}
+	// each {block} substitution must be parsed as its own directive;
+	// the second copy must not be read as arguments of the first
+	if len(blocks[0].Segments) != 2 {
+		t.Fatalf("Server block should have 2 segments from the two {block} substitutions, got: %+v", blocks[0].Segments)
+	}
+	for i, segment := range blocks[0].Segments {
+		if len(segment) != 3 {
+			t.Fatalf("Segment %d should have 3 tokens, got: %+v", i, segment)
+		}
+		if actual, expected := segment[0].Text, "header"; expected != actual {
+			t.Errorf("Expected segment %d to start with %q but was %q", i, expected, actual)
+		}
+	}
+}
