@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -180,7 +181,72 @@ func (fw FileWriter) String() string {
 
 // WriterKey returns a unique key representing this fw.
 func (fw FileWriter) WriterKey() string {
-	return "file:" + fw.Filename
+	roll := fw.Roll == nil || *fw.Roll
+	if !roll {
+		return fmt.Sprintf("file:%s:mode=%04o:roll=false", strconv.Quote(fw.Filename), os.FileMode(fw.Mode))
+	}
+
+	rollSizeMB := fw.RollSizeMB
+	if rollSizeMB == 0 {
+		rollSizeMB = 100
+	}
+	rollKeep := fw.RollKeep
+	if rollKeep == 0 {
+		rollKeep = 10
+	}
+	rollKeepDays := fw.RollKeepDays
+	if rollKeepDays == 0 {
+		rollKeepDays = 90
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "file:%s:mode=%04o:roll=true:size=%d:interval=%d:compress=%s:localtime=%t:keep=%d:keep_days=%d:backup_fmt=%s",
+		strconv.Quote(fw.Filename),
+		os.FileMode(fw.Mode),
+		rollSizeMB,
+		time.Duration(fw.RollInterval),
+		strconv.Quote(fw.resolvedCompression()),
+		fw.RollLocalTime,
+		rollKeep,
+		rollKeepDays,
+		strconv.Quote(fw.BackupTimeFormat),
+	)
+
+	if len(fw.RollAtMinutes) > 0 {
+		mins := slices.Clone(fw.RollAtMinutes)
+		slices.Sort(mins)
+		b.WriteString(":roll_minutes=")
+		for i, m := range mins {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(m))
+		}
+	}
+
+	if len(fw.RollAt) > 0 {
+		times := slices.Clone(fw.RollAt)
+		slices.Sort(times)
+		b.WriteString(":roll_at=")
+		for i, t := range times {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(t))
+		}
+	}
+
+	return b.String()
+}
+
+func (fw FileWriter) resolvedCompression() string {
+	if fw.RollCompression != "" {
+		return strings.ToLower(strings.TrimSpace(fw.RollCompression))
+	}
+	if fw.RollCompress == nil || *fw.RollCompress {
+		return "gzip"
+	}
+	return "none"
 }
 
 // OpenWriter opens a new file writer.
@@ -274,18 +340,9 @@ func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
 	// 1) explicit RollCompression (none|gzip|zstd)
 	// 2) if RollCompress is unset or true -> gzip
 	// 3) if RollCompress is false -> none
-	var compression string
-	if fw.RollCompression != "" {
-		compression = strings.ToLower(strings.TrimSpace(fw.RollCompression))
-		if compression != "none" && compression != "gzip" && compression != "zstd" {
-			return nil, fmt.Errorf("invalid roll_compression: %s", fw.RollCompression)
-		}
-	} else {
-		if fw.RollCompress == nil || *fw.RollCompress {
-			compression = "gzip"
-		} else {
-			compression = "none"
-		}
+	compression := fw.resolvedCompression()
+	if compression != "none" && compression != "gzip" && compression != "zstd" {
+		return nil, fmt.Errorf("invalid roll_compression: %s", fw.RollCompression)
 	}
 
 	return &timberjack.Logger{
