@@ -521,7 +521,7 @@ func (p *parser) doImport(nesting int) error {
 		// format, won't check for nesting correctness or any other error, that's what parser does.
 		if !maybeSnippet && nesting == 0 {
 			// first of the line
-			if i == 0 || isNextOnNewLine(tokensCopy[len(tokensCopy)-1], token) {
+			if i == 0 || len(tokensCopy) == 0 || isNextOnNewLine(tokensCopy[len(tokensCopy)-1], token) {
 				index = 0
 			} else {
 				index++
@@ -567,6 +567,9 @@ func (p *parser) doImport(nesting int) error {
 			if maybeSnippet {
 				tokensCopy = append(tokensCopy, token)
 			} else {
+				if nesting == 0 && len(tokensToAdd) == 0 && len(tokensCopy) == 0 {
+					return p.Err("the {block} placeholder requires a block when imported at the top level")
+				}
 				start := len(tokensCopy)
 				tokensCopy = append(tokensCopy, tokensToAdd...)
 				if p.importObserver != nil {

@@ -1153,6 +1153,32 @@ import `+importFile2+`
 	}
 }
 
+func TestImportSnippetWithBlockPlaceholderNestedWithoutBlock(t *testing.T) {
+	p := testParser(`(s) {
+	{block}
+	respond "ok"
+}
+
+example.com {
+	import s
+}`)
+	if _, err := p.parseAll(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestImportSnippetWithBlockPlaceholderAtTopLevelDoesNotPanic(t *testing.T) {
+	p := testParser(`(s) {
+	{block}
+	respond "ok"
+}
+
+import s`)
+	if _, err := p.parseAll(); err == nil {
+		t.Fatal("expected a parse error, got nil")
+	}
+}
+
 func TestImportedSnippetDefinitionRetainsBlockPlaceholder(t *testing.T) {
 	tempDir := t.TempDir()
 	importFile := filepath.Join(tempDir, "snippets.caddy")
