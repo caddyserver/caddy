@@ -1023,10 +1023,12 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 	if h.RequestBuffers != 0 && req.Body != nil && !caddyhttp.IsIncremental(req.Header) {
 		var readBytes int64
 		req.Body, readBytes = h.bufferedBody(req.Body, h.RequestBuffers)
-		// set Content-Length when body is fully buffered
+		// set Content-Length when body is fully buffered, and clear any
+		// incoming chunked transfer encoding so net/http sends Content-Length
 		if b, ok := req.Body.(*bodyReadCloser); ok && b.body == nil {
 			req.ContentLength = readBytes
 			req.Header["Content-Length"] = []string{strconv.FormatInt(req.ContentLength, 10)}
+			req.TransferEncoding = nil
 		}
 	}
 
