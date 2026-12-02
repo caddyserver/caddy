@@ -324,13 +324,16 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 				if fieldName != "*" && http.CanonicalHeaderKey(hdrFieldName) != fieldName {
 					continue
 				}
-				for i := range vals {
+				// never write in place: the backing array may be shared across requests
+				newVals := make([]string, len(vals))
+				for i, v := range vals {
 					if re != nil {
-						hdr[hdrFieldName][i] = re.ReplaceAllString(hdr[hdrFieldName][i], replace)
+						newVals[i] = re.ReplaceAllString(v, replace)
 					} else {
-						hdr[hdrFieldName][i] = strings.ReplaceAll(hdr[hdrFieldName][i], search, replace)
+						newVals[i] = strings.ReplaceAll(v, search, replace)
 					}
 				}
+				hdr[hdrFieldName] = newVals
 			}
 		}
 	}
