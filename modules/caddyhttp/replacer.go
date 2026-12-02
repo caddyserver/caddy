@@ -88,7 +88,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 						return cookie.Value, true
 					}
 				}
-				return "", true
+				return nil, false
 			}
 
 			// http.request.tls.*
