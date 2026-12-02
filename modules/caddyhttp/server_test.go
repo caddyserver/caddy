@@ -2037,3 +2037,38 @@ func TestServer_FullyReadRequestBodyPreservesHTTP1Connection(t *testing.T) {
 		})
 	}
 }
+
+func TestServer_DetermineTrustedProxy_BracketedIPv6(t *testing.T) {
+	localPrivatePrefix, _ := netip.ParsePrefix("10.0.0.0/8")
+
+	for _, tc := range []struct {
+		xff        string
+		strict     int
+		expectedIP string
+	}{
+		// a proxy that retains the port appends the client after ", "
+		{xff: "1.1.1.1, [2001:db8::1]:5678", strict: 1, expectedIP: "2001:db8::1"},
+		{xff: "1.1.1.1, [2001:db8::1]:5678, 10.0.0.2", strict: 1, expectedIP: "2001:db8::1"},
+		{xff: "1.1.1.1, [2001:db8::1]", strict: 1, expectedIP: "2001:db8::1"},
+		{xff: " [2001:db8::1]:5678, 1.1.1.1", strict: 0, expectedIP: "2001:db8::1"},
+		{xff: "[2001:db8::1], 1.1.1.1", strict: 0, expectedIP: "2001:db8::1"},
+		{xff: "1.1.1.1, [fe80::1%eth0]:5678", strict: 1, expectedIP: "fe80::1"},
+	} {
+		server := &Server{
+			trustedProxies: &StaticIPRange{
+				ranges: []netip.Prefix{localPrivatePrefix},
+			},
+			ClientIPHeaders:      []string{"X-Forwarded-For"},
+			TrustedProxiesStrict: tc.strict,
+		}
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "10.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", tc.xff)
+
+		trusted, clientIP := determineTrustedProxy(req, server)
+
+		assert.True(t, trusted)
+		assert.Equal(t, tc.expectedIP, clientIP, "X-Forwarded-For: %q, strict: %d", tc.xff, tc.strict)
+	}
+}
