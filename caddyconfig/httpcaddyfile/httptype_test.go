@@ -36,6 +36,58 @@ func TestWindowsRootTrailingBackslash(t *testing.T) {
 	}
 }
 
+func TestAmbiguousSiteDefinition(t *testing.T) {
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	for _, tc := range []struct {
+		name        string
+		input       string
+		expectError string
+	}{
+		{
+			name: "reports the first ambiguous key in block order",
+			input: `
+			a.example.com, b.example.com {
+				respond "first"
+			}
+			b.example.com, a.example.com {
+				respond "second"
+			}`,
+			expectError: "ambiguous site definition: a.example.com",
+		},
+		{
+			name: "key shared by a later block is reported",
+			input: `
+			http://c.example.com {
+				respond "first"
+			}
+			http://c.example.com {
+				respond "second"
+			}`,
+			expectError: "ambiguous site definition: http://c.example.com",
+		},
+		{
+			name: "duplicate keys within one block are allowed",
+			input: `
+			http://d.example.com, d.example.com {
+				respond "ok"
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := adapter.Adapt([]byte(tc.input), nil)
+			if tc.expectError == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.expectError) {
+				t.Fatalf("expected error %q, got %v", tc.expectError, err)
+			}
+		})
+	}
+}
+
 func TestMatcherSyntax(t *testing.T) {
 	for i, tc := range []struct {
 		input          string
@@ -459,6 +511,28 @@ func TestClientAuthConsolidation(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatalf("expected adapt to succeed, got: %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkManyUniqueSites(b *testing.B) {
+	for _, n := range []int{1000, 2000} {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "http://site%d.example.com {\nrespond \"hi\"\n}\n", i)
+		}
+		input := []byte(sb.String())
+		adapter := caddyfile.Adapter{ServerType: ServerType{}}
+		if _, _, err := adapter.Adapt(input, nil); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("%d_sites", n), func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := adapter.Adapt(input, nil); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
