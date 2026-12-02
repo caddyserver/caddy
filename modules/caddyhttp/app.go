@@ -538,6 +538,10 @@ func (app *App) Start() error {
 		// this TLS config is used by the std lib to choose the actual TLS config for connections
 		// by looking through the connection policies to find the first one that matches
 		tlsCfg := srv.TLSConnPolicies.TLSConfig(app.ctx)
+		srv.RegisterConnState(srv.trackConnState)
+		srv.RegisterConnContext(func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, rawConnCtxKey, c)
+		})
 		srv.configureServer(srv.server)
 
 		for lnIndex, lnAddr := range srv.Listen {
@@ -630,8 +634,12 @@ func (app *App) Start() error {
 
 					srv.listeners = append(srv.listeners, ln)
 
-					//nolint:errcheck
-					go srv.server.Serve(ln)
+					srv.serveWG.Add(1)
+					go func(ln net.Listener) {
+						defer srv.serveWG.Done()
+						//nolint:errcheck
+						srv.server.Serve(ln)
+					}(ln)
 				}
 
 				if h2ok && !useTLS {
@@ -771,25 +779,32 @@ func (app *App) stop(exiting bool) error {
 		app.logger.Info("servers shutting down with eternal grace period")
 	}
 
-	// goroutines aren't guaranteed to be scheduled right away,
-	// so we'll use one WaitGroup to wait for all the goroutines
-	// to start their server shutdowns, and another to wait for
-	// them to finish; we'll always block for them to start so
-	// that when we return the caller can be confident* that the
-	// old servers are no longer accepting new connections
-	// (* the scheduler might still pause them right before
-	// calling Shutdown(), but it's unlikely)
+	// Close old listeners and wait for Serve loops to exit before returning
+	// (when not exiting), so the old servers cannot accept new connections after
+	// Shutdown begins, while letting accepted StateNew connections advance.
 	var startedShutdown sync.WaitGroup
 
 	// these will run in goroutines
 	stopServer := func(server *Server) {
 		defer finishedShutdown.Done()
-		startedShutdown.Done()
 
 		// possible if server failed to Start
 		if server.server == nil {
+			startedShutdown.Done()
 			return
 		}
+
+		for _, ln := range server.listeners {
+			if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				app.logger.Error("closing server listener",
+					zap.Error(err),
+					zap.Strings("addresses", server.Listen))
+			}
+		}
+		server.serveWG.Wait()
+		startedShutdown.Done()
+
+		server.waitNewConns(ctx)
 
 		if err := server.server.Shutdown(ctx); err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(err, context.DeadlineExceeded) {
