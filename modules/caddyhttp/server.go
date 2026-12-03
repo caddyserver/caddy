@@ -1935,6 +1935,7 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
+	ipAddr = ipAddr.Unmap()
 
 	// Check if the client is a trusted proxy
 	if s.trustedProxies == nil {
@@ -1954,8 +1955,9 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 // isTrustedClientIP returns true if the given IP address is
 // in the list of trusted IP ranges.
 func isTrustedClientIP(ipAddr netip.Addr, trusted []netip.Prefix) bool {
+	ipAddr = ipAddr.Unmap()
 	return slices.ContainsFunc(trusted, func(prefix netip.Prefix) bool {
-		return prefix.Contains(ipAddr)
+		return unmapPrefix(prefix).Contains(ipAddr)
 	})
 }
 
@@ -1986,7 +1988,7 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 		if err != nil {
 			continue
 		}
-		return ipAddr.String()
+		return ipAddr.Unmap().String()
 	}
 
 	// We didn't find a valid IP
@@ -2021,6 +2023,7 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 			if err != nil {
 				continue
 			}
+			ipAddr = ipAddr.Unmap()
 			if !isTrustedClientIP(ipAddr, trusted) {
 				return ipAddr.String()
 			}
