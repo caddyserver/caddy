@@ -48,6 +48,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/internal"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
@@ -390,12 +391,13 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 			if err != nil {
 				return fmt.Errorf("parsing CIDR expression: '%s': %v", str, err)
 			}
-			h.trustedProxies = append(h.trustedProxies, ipNet)
+			h.trustedProxies = append(h.trustedProxies, internal.UnmapPrefix(ipNet))
 		} else {
 			ipAddr, err := netip.ParseAddr(str)
 			if err != nil {
 				return fmt.Errorf("invalid IP address: '%s': %v", str, err)
 			}
+			ipAddr = ipAddr.Unmap()
 			ipNew := netip.PrefixFrom(ipAddr, ipAddr.BitLen())
 			h.trustedProxies = append(h.trustedProxies, ipNew)
 		}
@@ -1180,6 +1182,8 @@ func (h Handler) addForwardedHeaders(req *http.Request) error {
 		// if it is a trusted proxy by IP range. In this case, we ignore the
 		// error and treat the connection as untrusted (or retain existing status).
 		if err == nil {
+			ipAddr = ipAddr.Unmap()
+			clientIP = ipAddr.String()
 			for _, ipRange := range h.trustedProxies {
 				if ipRange.Contains(ipAddr) {
 					trusted = true

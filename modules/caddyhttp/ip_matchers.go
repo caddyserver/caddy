@@ -301,12 +301,14 @@ func provisionCidrsZonesFromRanges(ranges []string) ([]*netip.Prefix, []string, 
 			if err != nil {
 				return nil, nil, fmt.Errorf("parsing CIDR expression '%s': %v", str, err)
 			}
+			ipNet = internal.UnmapPrefix(ipNet)
 			cidrs = append(cidrs, &ipNet)
 		} else {
 			ipAddr, err := netip.ParseAddr(str)
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid IP address: '%s': %v", str, err)
 			}
+			ipAddr = ipAddr.Unmap()
 			ipNew := netip.PrefixFrom(ipAddr, ipAddr.BitLen())
 			cidrs = append(cidrs, &ipNew)
 		}
@@ -334,7 +336,7 @@ func parseIPZoneFromString(address string) (netip.Addr, string, error) {
 		return netip.IPv4Unspecified(), "", err
 	}
 
-	return ipAddr, zoneID, nil
+	return ipAddr.Unmap(), zoneID, nil
 }
 
 func matchIPByCidrZones(clientIP netip.Addr, zoneID string, cidrs []*netip.Prefix, zones []string) (bool, bool) {
