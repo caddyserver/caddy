@@ -16,6 +16,7 @@ package templates
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -175,22 +176,19 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	// prevent virtual request loops by counting how many levels
 	// deep we are; and if we get too deep, return an error
 	recursionCount := 1
-	if numStr := c.Req.Header.Get(recursionPreventionHeader); numStr != "" {
-		num, err := strconv.Atoi(numStr)
-		if err != nil {
-			return "", fmt.Errorf("parsing %s: %v", recursionPreventionHeader, err)
-		}
-		if num >= 3 {
+	if depth, ok := c.Req.Context().Value(recursionDepthCtxKey).(int); ok {
+		if depth >= 3 {
 			return "", fmt.Errorf("virtual request cycle")
 		}
-		recursionCount = num + 1
+		recursionCount = depth + 1
 	}
 
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer bufPool.Put(buf)
 
-	virtReq, err := http.NewRequest("GET", uri, nil)
+	virtCtx := context.WithValue(context.Background(), recursionDepthCtxKey, recursionCount)
+	virtReq, err := http.NewRequestWithContext(virtCtx, "GET", uri, nil)
 	if err != nil {
 		return "", err
 	}
@@ -199,7 +197,6 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	virtReq.Header = c.Req.Header.Clone()
 	virtReq.Header.Set("Accept-Encoding", "identity") // https://github.com/caddyserver/caddy/issues/4352
 	virtReq.Trailer = c.Req.Trailer.Clone()
-	virtReq.Header.Set(recursionPreventionHeader, strconv.Itoa(recursionCount))
 
 	vrw := &virtualResponseWriter{body: buf, header: make(http.Header)}
 	server := c.Req.Context().Value(caddyhttp.ServerCtxKey).(http.Handler)
@@ -209,6 +206,7 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 		return "", fmt.Errorf("http %d", vrw.status)
 	}
 
+	c.Req = c.Req.WithContext(context.WithValue(c.Req.Context(), recursionDepthCtxKey, recursionCount))
 	err = c.executeTemplateInBuffer(uri, buf)
 	if err != nil {
 		return "", err
@@ -598,4 +596,6 @@ var bufPool = sync.Pool{
 // involves iterating the whole map, so do it just once
 var sprigFuncMap = sprig.TxtFuncMap()
 
-const recursionPreventionHeader = "Caddy-Templates-Include"
+type recursionDepthCtxKeyType struct{}
+
+var recursionDepthCtxKey = recursionDepthCtxKeyType{}
