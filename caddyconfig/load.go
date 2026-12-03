@@ -17,10 +17,13 @@ package caddyconfig
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -72,7 +75,16 @@ func (al adminLoad) Routes() []caddy.AdminRoute {
 // adapters through the use of the Content-Type header. A
 // config that is identical to the currently-running config
 // will be a no-op unless Cache-Control: must-revalidate is set.
+//
+// A HEAD request responds with an Accept header listing the
+// config formats this build can load, without loading anything.
+// The same header is set when a POST names a Content-Type that
+// no installed adapter handles.
 func (adminLoad) handleLoad(w http.ResponseWriter, r *http.Request) error {
+	if r.Method == http.MethodHead {
+		w.Header().Set("Accept", acceptedConfigTypes())
+		return nil
+	}
 	if r.Method != http.MethodPost {
 		return caddy.APIError{
 			HTTPStatus: http.StatusMethodNotAllowed,
@@ -99,6 +111,9 @@ func (adminLoad) handleLoad(w http.ResponseWriter, r *http.Request) error {
 	if ctHeader := r.Header.Get("Content-Type"); ctHeader != "" {
 		result, wns, err := adaptByContentType(ctHeader, body)
 		if err != nil {
+			if errors.Is(err, errUnsupportedContentType) {
+				w.Header().Set("Accept", acceptedConfigTypes())
+			}
 			return caddy.APIError{
 				HTTPStatus: http.StatusBadRequest,
 				Err:        err,
@@ -165,6 +180,9 @@ func (adminLoad) handleAdapt(w http.ResponseWriter, r *http.Request) error {
 
 	result, warnings, err := adaptByContentType(r.Header.Get("Content-Type"), buf.Bytes())
 	if err != nil {
+		if errors.Is(err, errUnsupportedContentType) {
+			w.Header().Set("Accept", acceptedConfigTypes())
+		}
 		return caddy.APIError{
 			HTTPStatus: http.StatusBadRequest,
 			Err:        err,
@@ -207,12 +225,12 @@ func adaptByContentType(contentType string, body []byte) ([]byte, []Warning, err
 	// adapter name should be suffix of MIME type
 	_, adapterName, slashFound := strings.Cut(ct, "/")
 	if !slashFound {
-		return nil, nil, fmt.Errorf("malformed Content-Type")
+		return nil, nil, fmt.Errorf("%w: malformed Content-Type", errUnsupportedContentType)
 	}
 
 	cfgAdapter := GetAdapter(adapterName)
 	if cfgAdapter == nil {
-		return nil, nil, fmt.Errorf("unrecognized config adapter '%s'", adapterName)
+		return nil, nil, fmt.Errorf("%w: unrecognized config adapter '%s'", errUnsupportedContentType, adapterName)
 	}
 
 	result, warnings, err := cfgAdapter.Adapt(body, nil)
@@ -222,6 +240,23 @@ func adaptByContentType(contentType string, body []byte) ([]byte, []Warning, err
 
 	return result, warnings, nil
 }
+
+// acceptedConfigTypes returns the value of the Accept header for
+// the /load and /adapt endpoints: native JSON followed by one
+// text/<name> media type per installed config adapter, sorted
+// by name.
+func acceptedConfigTypes() string {
+	types := []string{"application/json"}
+	for _, name := range slices.Sorted(maps.Keys(configAdapters)) {
+		types = append(types, "text/"+name)
+	}
+	return strings.Join(types, ", ")
+}
+
+// errUnsupportedContentType is wrapped by errors from
+// adaptByContentType when no installed adapter matches
+// the given Content-Type.
+var errUnsupportedContentType = errors.New("unsupported config Content-Type")
 
 var bufPool = sync.Pool{
 	New: func() any {
