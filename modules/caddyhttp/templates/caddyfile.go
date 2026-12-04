@@ -35,6 +35,9 @@ func init() {
 //	}
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next() // consume directive name
+	if h.NextArg() {
+		return nil, h.ArgErr()
+	}
 	t := new(Templates)
 	for h.NextBlock(0) {
 		switch h.Val() {

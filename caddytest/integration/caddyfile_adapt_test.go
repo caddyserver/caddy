@@ -73,3 +73,38 @@ func TestCaddyfileAdaptToJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestCaddyfileBlockOnlyDirectivesRejectInlineArgs(t *testing.T) {
+	adapter := caddyconfig.GetAdapter("caddyfile")
+	for _, tc := range []struct {
+		directive string
+		wantErr   bool
+		wantJSON  string
+	}{
+		{directive: "request_body max_size 10", wantErr: true},
+		{directive: "request_body /api max_size 10", wantErr: true},
+		{directive: "timeouts read_timeout 5s", wantErr: true},
+		{directive: "templates mime text/plain", wantErr: true},
+		{directive: "intercept replace_status 500", wantErr: true},
+		{directive: "request_body /api {\n\tmax_size 10\n}", wantJSON: `"max_size":10`},
+		{directive: "timeouts {\n\tread_timeout 5s\n}", wantJSON: `"read_timeout":5000000000`},
+		{directive: "templates {\n\tmime text/plain\n}", wantJSON: `"mime_types":["text/plain"]`},
+		{directive: "intercept {\n\treplace_status 500\n}", wantJSON: `"status_code":500`},
+		{directive: "templates", wantJSON: `"handler":"templates"`},
+	} {
+		out, _, err := adapter.Adapt([]byte(":8080 {\n"+tc.directive+"\n}"), nil)
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "wrong argument count") {
+				t.Errorf("%q: expected argument error, got %v", tc.directive, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: unexpected error: %v", tc.directive, err)
+			continue
+		}
+		if !strings.Contains(string(out), tc.wantJSON) {
+			t.Errorf("%q: expected %s in %s", tc.directive, tc.wantJSON, out)
+		}
+	}
+}
