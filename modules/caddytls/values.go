@@ -96,6 +96,7 @@ var SupportedCurves = map[string]tls.CurveID{
 // for certificates that are obtained through ACME.
 var supportedCertKeyTypes = map[string]certmagic.KeyType{
 	"rsa2048": certmagic.RSA2048,
+	"rsa3072": certmagic.RSA3072,
 	"rsa4096": certmagic.RSA4096,
 	"p256":    certmagic.P256,
 	"p384":    certmagic.P384,
