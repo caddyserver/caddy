@@ -15,6 +15,7 @@
 package caddytls
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -22,11 +23,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddypki"
+	"github.com/caddyserver/certmagic"
 	"go.uber.org/zap"
 
 	"go.step.sm/crypto/keyutil"
@@ -259,4 +262,212 @@ func TestInternalIssuer_Issue(t *testing.T) {
 			t.Errorf("Expected 3 certificates in chain; got %d", len(chain))
 		}
 	})
+}
+
+func TestInternalIssuerIssueRefusesExpiredIssuer(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	root, rootKey := mustCACert(t, "test-root", now.Add(-24*time.Hour), now.Add(7*24*time.Hour), nil, nil)
+	inter, interKey := mustCACert(t, "test-intermediate", now.Add(-48*time.Hour), now.Add(-time.Hour), root, rootKey)
+	rootFile := filepath.Join(dir, "root.pem")
+	interFile := filepath.Join(dir, "intermediate.pem")
+	interKeyFile := filepath.Join(dir, "intermediate.key")
+	writePEM(t, rootFile, root)
+	writePEM(t, interFile, inter)
+	writePEM(t, interKeyFile, interKey)
+
+	ca := provisionKeyPairCA(t, rootFile, interFile, interKeyFile)
+	iss := InternalIssuer{
+		ca:       ca,
+		logger:   zap.NewNop(),
+		Lifetime: caddy.Duration(12 * time.Hour),
+	}
+	if _, err := iss.Issue(t.Context(), mustCSR(t)); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("Issue() error = %v, want an expired-issuer error", err)
+	}
+}
+
+func TestInternalIssuerIssueClampsBeforeIssuerExpiry(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	root, rootKey := mustCACert(t, "test-root", now.Add(-24*time.Hour), now.Add(7*24*time.Hour), nil, nil)
+	interNotAfter := now.Add(30 * time.Minute)
+	inter, interKey := mustCACert(t, "test-intermediate", now.Add(-time.Hour), interNotAfter, root, rootKey)
+	rootFile := filepath.Join(dir, "root.pem")
+	interFile := filepath.Join(dir, "intermediate.pem")
+	interKeyFile := filepath.Join(dir, "intermediate.key")
+	writePEM(t, rootFile, root)
+	writePEM(t, interFile, inter)
+	writePEM(t, interKeyFile, interKey)
+
+	ca := provisionKeyPairCA(t, rootFile, interFile, interKeyFile)
+	iss := InternalIssuer{
+		ca:       ca,
+		logger:   zap.NewNop(),
+		Lifetime: caddy.Duration(12 * time.Hour),
+	}
+	issued, err := iss.Issue(t.Context(), mustCSR(t))
+	if err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	leaf := leafFromIssued(t, issued)
+	if !leaf.NotAfter.After(time.Now()) {
+		t.Fatalf("clamped leaf NotAfter %s is not in the future", leaf.NotAfter)
+	}
+	if leaf.NotAfter.After(inter.NotAfter.Add(2 * time.Second)) {
+		t.Fatalf("leaf NotAfter %s outlives issuer %s", leaf.NotAfter, inter.NotAfter)
+	}
+	if leaf.NotAfter.After(time.Now().Add(2 * time.Hour)) {
+		t.Fatalf("lifetime was not clamped: leaf NotAfter %s", leaf.NotAfter)
+	}
+	if err := leaf.CheckSignatureFrom(inter); err != nil {
+		t.Fatalf("leaf was not signed by the intermediate: %v", err)
+	}
+}
+
+func TestInternalIssuerIssueAfterExpiredStoredIntermediate(t *testing.T) {
+	storageDir := t.TempDir()
+	storage := &certmagic.FileStorage{Path: storageDir}
+	now := time.Now()
+	root, rootKey := mustCACert(t, "test-root", now.Add(-30*24*time.Hour), now.Add(10*365*24*time.Hour), nil, nil)
+	expired, expiredKey := mustCACert(t, "test-intermediate", now.Add(-10*24*time.Hour), now.Add(-3*24*time.Hour), root, rootKey)
+
+	prefix := "pki/authorities/local"
+	for key, val := range map[string][]byte{
+		prefix + "/root.crt":         pemBytes(t, root),
+		prefix + "/root.key":         pemBytes(t, rootKey),
+		prefix + "/intermediate.crt": pemBytes(t, expired),
+		prefix + "/intermediate.key": pemBytes(t, expiredKey),
+	} {
+		if err := storage.Store(t.Context(), key, val); err != nil {
+			t.Fatalf("store %s: %v", key, err)
+		}
+	}
+
+	caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: t.Context()})
+	t.Cleanup(cancel)
+	ca := &caddypki.CA{
+		IntermediateLifetime: caddy.Duration(7 * 24 * time.Hour),
+		StorageRaw:           []byte(fmt.Sprintf(`{"module":"file_system","root":%q}`, storageDir)),
+	}
+	if err := ca.Provision(caddyCtx, caddypki.DefaultCAID, zap.NewNop()); err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	got := ca.IntermediateCertificateChain()[0]
+	if got.Equal(expired) {
+		t.Fatal("expired stored intermediate was used")
+	}
+
+	iss := InternalIssuer{
+		ca:       ca,
+		logger:   zap.NewNop(),
+		Lifetime: caddy.Duration(12 * time.Hour),
+	}
+	issued, err := iss.Issue(t.Context(), mustCSR(t))
+	if err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	leaf := leafFromIssued(t, issued)
+	if leaf.NotBefore.Before(got.NotBefore) || leaf.NotAfter.After(got.NotAfter) || !leaf.NotAfter.After(time.Now()) {
+		t.Fatalf("leaf validity %s to %s is outside renewed intermediate %s to %s",
+			leaf.NotBefore, leaf.NotAfter, got.NotBefore, got.NotAfter)
+	}
+	if err := leaf.CheckSignatureFrom(got); err != nil {
+		t.Fatalf("leaf was not signed by the renewed intermediate: %v", err)
+	}
+	if err := leaf.CheckSignatureFrom(expired); err == nil {
+		t.Fatal("leaf was signed by the expired intermediate")
+	}
+}
+
+func provisionKeyPairCA(t *testing.T, rootFile, interFile, interKeyFile string) *caddypki.CA {
+	t.Helper()
+	caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: t.Context()})
+	t.Cleanup(cancel)
+	ca := &caddypki.CA{
+		Root:         &caddypki.KeyPair{Certificate: rootFile},
+		Intermediate: &caddypki.KeyPair{Certificate: interFile, PrivateKey: interKeyFile},
+		StorageRaw:   []byte(fmt.Sprintf(`{"module":"file_system","root":%q}`, t.TempDir())),
+	}
+	if err := ca.Provision(caddyCtx, "local-test", zap.NewNop()); err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	return ca
+}
+
+func mustCACert(t *testing.T, cn string, notBefore, notAfter time.Time, parent *x509.Certificate, parentKey crypto.Signer) (*x509.Certificate, crypto.Signer) {
+	t.Helper()
+	key, err := keyutil.GenerateDefaultSigner()
+	if err != nil {
+		t.Fatalf("create signer: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		Subject:               pkix.Name{CommonName: cn},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		MaxPathLen:            1,
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+	}
+	if parent == nil {
+		parent = tmpl
+		parentKey = key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, key.Public(), parentKey)
+	if err != nil {
+		t.Fatalf("create %s: %v", cn, err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse %s: %v", cn, err)
+	}
+	return cert, key
+}
+
+func mustCSR(t *testing.T) *x509.CertificateRequest {
+	t.Helper()
+	key, err := keyutil.GenerateDefaultSigner()
+	if err != nil {
+		t.Fatalf("create signer: %v", err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "example.localhost"},
+	}, key)
+	if err != nil {
+		t.Fatalf("create csr: %v", err)
+	}
+	csr, err := x509.ParseCertificateRequest(der)
+	if err != nil {
+		t.Fatalf("parse csr: %v", err)
+	}
+	return csr
+}
+
+func writePEM(t *testing.T, path string, v any) {
+	t.Helper()
+	if _, err := pemutil.Serialize(v, pemutil.WithFilename(path)); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func pemBytes(t *testing.T, v any) []byte {
+	t.Helper()
+	block, err := pemutil.Serialize(v)
+	if err != nil {
+		t.Fatalf("serialize: %v", err)
+	}
+	return pem.EncodeToMemory(block)
+}
+
+func leafFromIssued(t *testing.T, issued *certmagic.IssuedCertificate) *x509.Certificate {
+	t.Helper()
+	chain, err := pemutil.ParseCertificateBundle(issued.Certificate)
+	if err != nil {
+		t.Fatalf("parse issued chain: %v", err)
+	}
+	if len(chain) == 0 {
+		t.Fatal("issued chain is empty")
+	}
+	return chain[0]
 }
