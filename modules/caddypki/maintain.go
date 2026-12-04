@@ -15,6 +15,7 @@
 package caddypki
 
 import (
+	"crypto"
 	"crypto/x509"
 	"fmt"
 	"log"
@@ -112,4 +113,33 @@ func (ca *CA) needsRenewal(cert *x509.Certificate) bool {
 	renewalWindow := time.Duration(float64(lifetime) * ratio)
 	renewalWindowStart := cert.NotAfter.Add(-renewalWindow)
 	return time.Now().After(renewalWindowStart)
+}
+
+// renewIntermediateIfNeeded replaces a stored intermediate that has already
+// expired or entered its renewal window, and stores the replacement.
+// CA.Provision calls it so leaf issuance does not wait for PKI.Start, which
+// can run after the tls app has already signed.
+func (ca CA) renewIntermediateIfNeeded(
+	rootCert *x509.Certificate,
+	rootKey crypto.Signer,
+	interCertChain []*x509.Certificate,
+	interKey crypto.Signer,
+) ([]*x509.Certificate, crypto.Signer, error) {
+	if len(interCertChain) == 0 || !ca.needsRenewal(interCertChain[0]) {
+		return interCertChain, interKey, nil
+	}
+
+	ca.log.Info("intermediate expires soon; renewing",
+		zap.Duration("time_remaining", time.Until(interCertChain[0].NotAfter)),
+	)
+
+	interCert, newKey, err := ca.genIntermediate(rootCert, rootKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("renewing intermediate certificate: %v", err)
+	}
+
+	ca.log.Info("renewed intermediate",
+		zap.Time("new_expiration", interCert.NotAfter),
+	)
+	return []*x509.Certificate{interCert}, newKey, nil
 }
