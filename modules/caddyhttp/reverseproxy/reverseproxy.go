@@ -810,6 +810,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w http.ResponseWriter, proxyErr error, start time.Time, retries int,
 	repl *caddy.Replacer, reqHeader http.Header, reqHost string, requestWasIncremental bool, next caddyhttp.Handler,
 ) (bool, error) {
+	// Reading the inbound body can fail because of the client: the body may
+	// exceed request_body max_size, stall past read_body_idle, or be cut off.
+	// Record those errors so a failure that comes from the client is not
+	// counted against the upstream's passive health. The recorder is created
+	// fresh for each attempt, so an error does not carry over to a retry.
+	bodyErrors := &clientBodyErrors{}
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = &bodyErrorRecorder{ReadCloser: r.Body, errors: bodyErrors}
+	}
+
 	// get the updated list of upstreams
 	upstreams := h.Upstreams
 	if h.DynamicUpstreams != nil {
@@ -935,7 +945,7 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	// remember this failure (if enabled); response-based retries
 	// are not counted as failures since the upstream did respond
 	// successfully - only the response content triggered a retry
-	if _, isRetryableResponse := proxyErr.(retryableResponseError); !isRetryableResponse {
+	if shouldCountFailure(proxyErr, bodyErrors.get()) {
 		h.countFailure(upstream)
 	}
 
@@ -2363,6 +2373,60 @@ func matcherSetReferencesResponse(matcherSet caddyhttp.MatcherSet) bool {
 type terminalError struct{ error }
 
 func (e terminalError) Unwrap() error { return e.error }
+
+// clientBodyErrors records a read error from the inbound request body. Such
+// an error is caused by the client, so it must not count against an upstream's
+// passive health.
+type clientBodyErrors struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (e *clientBodyErrors) record(err error) {
+	e.mu.Lock()
+	if e.err == nil {
+		e.err = err
+	}
+	e.mu.Unlock()
+}
+
+func (e *clientBodyErrors) get() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err
+}
+
+// bodyErrorRecorder records non-EOF read errors from the body it wraps.
+type bodyErrorRecorder struct {
+	io.ReadCloser
+	errors *clientBodyErrors
+}
+
+func (b *bodyErrorRecorder) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.errors.record(err)
+	}
+	return n, err
+}
+
+// shouldCountFailure reports whether a proxy error must count against the
+// upstream's passive health. The rule is: a recorded inbound body read error
+// suppresses the strike for this attempt, because blaming the upstream for a
+// client disconnect or an oversized body would be wrong. A response-based
+// retry is not counted either, since the upstream did respond.
+//
+// Known limitation: any body read error recorded in the same attempt
+// suppresses the strike, even if it happened before the failure and the round
+// trip ultimately failed for an unrelated upstream reason. The error is not
+// tied to the failure that ended the attempt.
+func shouldCountFailure(proxyErr error, bodyErr error) bool {
+	if bodyErr != nil {
+		return false
+	}
+	_, isRetryableResponse := proxyErr.(retryableResponseError)
+	return !isRetryableResponse
+}
 
 // retryableResponseError is returned when the upstream response matched
 // a retry_match entry, indicating the request should be retried with the

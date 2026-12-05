@@ -16,10 +16,18 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 type recordCB struct {
@@ -429,5 +437,135 @@ func TestDynamicUpstreamMaxRequestsFromUnhealthyRequestCount(t *testing.T) {
 	_ = u.Host.countRequest(1)
 	if !u.Full() {
 		t.Error("upstream should be full at UnhealthyRequestCount concurrent requests")
+	}
+}
+
+type clientBodyFailingReader struct{ err error }
+
+func (f clientBodyFailingReader) Read([]byte) (int, error) { return 0, f.err }
+
+func TestShouldCountFailure(t *testing.T) {
+	dialErr := errors.New("dial failed")
+	bodyErr := errors.New("request body too large")
+
+	if !shouldCountFailure(dialErr, nil) {
+		t.Error("a failed round trip without a body read error must count against the upstream")
+	}
+	if shouldCountFailure(dialErr, bodyErr) {
+		t.Error("a failure caused by reading the client's body must not count against the upstream")
+	}
+	if shouldCountFailure(retryableResponseError{}, nil) {
+		t.Error("a response-based retry must not count against the upstream")
+	}
+}
+
+func TestBodyErrorRecorder(t *testing.T) {
+	bodyErr := errors.New("request body too large")
+
+	t.Run("records a read error", func(t *testing.T) {
+		tracked := &clientBodyErrors{}
+		body := &bodyErrorRecorder{ReadCloser: io.NopCloser(clientBodyFailingReader{err: bodyErr}), errors: tracked}
+
+		_, err := body.Read(make([]byte, 1))
+		if !errors.Is(err, bodyErr) {
+			t.Fatalf("Read() error = %v, want %v", err, bodyErr)
+		}
+		if got := tracked.get(); !errors.Is(got, bodyErr) {
+			t.Errorf("recorded error = %v, want %v", got, bodyErr)
+		}
+	})
+
+	t.Run("ignores EOF", func(t *testing.T) {
+		tracked := &clientBodyErrors{}
+		body := &bodyErrorRecorder{ReadCloser: io.NopCloser(strings.NewReader("")), errors: tracked}
+
+		_, _ = body.Read(make([]byte, 1))
+		if err := tracked.get(); err != nil {
+			t.Errorf("recorded error = %v, want none for a clean end of stream", err)
+		}
+	})
+
+	t.Run("keeps the first error", func(t *testing.T) {
+		tracked := &clientBodyErrors{}
+		tracked.record(bodyErr)
+		tracked.record(errors.New("later failure"))
+		if got := tracked.get(); !errors.Is(got, bodyErr) {
+			t.Errorf("recorded error = %v, want the first one", got)
+		}
+	})
+}
+
+// newPassiveProxyHandler returns a handler with passive health checks and one
+// provisioned upstream, ready for a single ServeHTTP call. The caller sets
+// h.Transport and calls the returned cleanup when done.
+func newPassiveProxyHandler(t *testing.T, addr string) (*Handler, *Upstream, func()) {
+	t.Helper()
+	h, cancel := newPassiveHandler(t, 1, time.Minute)
+	h.logger = zap.NewNop()
+	h.LoadBalancing = &LoadBalancing{SelectionPolicy: &RoundRobinSelection{}}
+	u, cleanup := provisionedStaticUpstream(t, h, addr)
+	h.Upstreams = []*Upstream{u}
+	return h, u, func() {
+		cleanup()
+		cancel()
+	}
+}
+
+// TestUpstreamFailureCountedWhenBodyIsReadable guards the body-error
+// suppression from swallowing genuine upstream failures: when the client body
+// is readable without errors, a failed round trip must still count against the
+// upstream.
+func TestUpstreamFailureCountedWhenBodyIsReadable(t *testing.T) {
+	h, u, cleanup := newPassiveProxyHandler(t, "10.9.0.1:80")
+	defer cleanup()
+
+	upstreamErr := errors.New("upstream closed the connection")
+	h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Errorf("request body should be readable without errors, got %v", err)
+		}
+		return nil, upstreamErr
+	})
+
+	req := prepareTestRequest(httptest.NewRequest(http.MethodPost, "http://example.com/", strings.NewReader("payload")))
+	err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		return nil
+	}))
+	if err == nil {
+		t.Fatal("expected the round-trip failure to be returned")
+	}
+	if got := u.Host.Fails(); got != 1 {
+		t.Errorf("passive fails = %d, want 1: a genuine upstream failure must count even though the client body was readable", got)
+	}
+}
+
+// TestBodyReadErrorSuppressesStrike pins the precedence rule: a recorded
+// inbound body read error suppresses the passive health strike for this
+// attempt, even when the round trip also fails for an upstream reason.
+func TestBodyReadErrorSuppressesStrike(t *testing.T) {
+	h, u, cleanup := newPassiveProxyHandler(t, "10.9.0.2:80")
+	defer cleanup()
+
+	bodyErr := errors.New("request body cut off")
+	var readErr error
+	h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, readErr = io.Copy(io.Discard, r.Body)
+		return nil, errors.New("upstream closed the connection")
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/", io.NopCloser(clientBodyFailingReader{err: bodyErr}))
+	req.ContentLength = -1
+	req = prepareTestRequest(req)
+	err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		return nil
+	}))
+	if err == nil {
+		t.Fatal("expected the round-trip failure to be returned")
+	}
+	if !errors.Is(readErr, bodyErr) {
+		t.Fatalf("transport body read error = %v, want %v", readErr, bodyErr)
+	}
+	if got := u.Host.Fails(); got != 0 {
+		t.Errorf("passive fails = %d, want 0: a recorded body read error suppresses the strike for this attempt", got)
 	}
 }
