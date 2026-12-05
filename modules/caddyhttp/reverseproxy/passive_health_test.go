@@ -16,6 +16,9 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -430,4 +433,59 @@ func TestDynamicUpstreamMaxRequestsFromUnhealthyRequestCount(t *testing.T) {
 	if !u.Full() {
 		t.Error("upstream should be full at UnhealthyRequestCount concurrent requests")
 	}
+}
+
+type clientBodyFailingReader struct{ err error }
+
+func (f clientBodyFailingReader) Read([]byte) (int, error) { return 0, f.err }
+
+func TestShouldCountFailure(t *testing.T) {
+	dialErr := errors.New("dial failed")
+	bodyErr := errors.New("request body too large")
+
+	if !shouldCountFailure(dialErr, nil) {
+		t.Error("a failed round trip without a body read error must count against the upstream")
+	}
+	if shouldCountFailure(dialErr, bodyErr) {
+		t.Error("a failure caused by reading the client's body must not count against the upstream")
+	}
+	if shouldCountFailure(retryableResponseError{}, nil) {
+		t.Error("a response-based retry must not count against the upstream")
+	}
+}
+
+func TestBodyErrorRecorder(t *testing.T) {
+	bodyErr := errors.New("request body too large")
+
+	t.Run("records a read error", func(t *testing.T) {
+		tracked := &clientBodyErrors{}
+		body := &bodyErrorRecorder{ReadCloser: io.NopCloser(clientBodyFailingReader{err: bodyErr}), errors: tracked}
+
+		_, err := body.Read(make([]byte, 1))
+		if !errors.Is(err, bodyErr) {
+			t.Fatalf("Read() error = %v, want %v", err, bodyErr)
+		}
+		if got := tracked.get(); !errors.Is(got, bodyErr) {
+			t.Errorf("recorded error = %v, want %v", got, bodyErr)
+		}
+	})
+
+	t.Run("ignores EOF", func(t *testing.T) {
+		tracked := &clientBodyErrors{}
+		body := &bodyErrorRecorder{ReadCloser: io.NopCloser(strings.NewReader("")), errors: tracked}
+
+		_, _ = body.Read(make([]byte, 1))
+		if err := tracked.get(); err != nil {
+			t.Errorf("recorded error = %v, want none for a clean end of stream", err)
+		}
+	})
+
+	t.Run("keeps the first error", func(t *testing.T) {
+		tracked := &clientBodyErrors{}
+		tracked.record(bodyErr)
+		tracked.record(errors.New("later failure"))
+		if got := tracked.get(); !errors.Is(got, bodyErr) {
+			t.Errorf("recorded error = %v, want the first one", got)
+		}
+	})
 }
