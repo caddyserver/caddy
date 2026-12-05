@@ -570,6 +570,7 @@ func (st *ServerType) serversFromPairings(
 	groupCounter counter,
 ) (map[string]*caddyhttp.Server, error) {
 	servers := make(map[string]*caddyhttp.Server)
+	plaintextServers := make(map[*caddyhttp.Server]struct{})
 	defaultSNI := tryString(options["default_sni"], warnings)
 	fallbackSNI := tryString(options["fallback_sni"], warnings)
 
@@ -1122,11 +1123,15 @@ func (st *ServerType) serversFromPairings(
 		srv.Routes = consolidateRoutes(srv.Routes)
 
 		servers[fmt.Sprintf("srv%d", i)] = srv
+		if !addressQualifiesForTLS && len(srv.TLSConnPolicies) == 0 {
+			plaintextServers[srv] = struct{}{}
+		}
 	}
 
 	if err := applyServerOptions(servers, options, warnings); err != nil {
 		return nil, fmt.Errorf("applying global server options: %v", err)
 	}
+	applyBehindProxy(plaintextServers, options)
 
 	return servers, nil
 }
