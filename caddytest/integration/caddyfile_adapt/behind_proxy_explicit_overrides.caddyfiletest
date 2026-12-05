@@ -1,0 +1,66 @@
+{
+	behind_proxy private_ranges
+	servers {
+		protocols h1
+		timeouts {
+			read_body_idle 30s
+		}
+		trusted_proxies static 192.0.2.1
+	}
+}
+
+example.com {
+	respond "ok"
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":80"
+					],
+					"read_idle_timeout": 30000000000,
+					"write_idle_timeout": -1,
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"example.com"
+									]
+								}
+							],
+							"handle": [
+								{
+									"handler": "subroute",
+									"routes": [
+										{
+											"handle": [
+												{
+													"body": "ok",
+													"handler": "static_response"
+												}
+											]
+										}
+									]
+								}
+							],
+							"terminal": true
+						}
+					],
+					"trusted_proxies": {
+						"ranges": [
+							"192.0.2.1"
+						],
+						"source": "static"
+					},
+					"protocols": [
+						"h1"
+					]
+				}
+			}
+		}
+	}
+}

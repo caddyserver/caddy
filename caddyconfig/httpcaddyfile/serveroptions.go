@@ -501,3 +501,26 @@ func applyServerOptions(
 
 	return nil
 }
+
+// applyBehindProxy disables what the upstream proxy already handles on
+// plaintext servers, for every setting the servers option left unset.
+func applyBehindProxy(plaintextServers map[*caddyhttp.Server]struct{}, options map[string]any) {
+	ranges, ok := options["behind_proxy"].(*caddyhttp.StaticIPRange)
+	if !ok {
+		return
+	}
+	for srv := range plaintextServers {
+		if srv.ReadIdleTimeout == 0 {
+			srv.ReadIdleTimeout = -1
+		}
+		if srv.WriteIdleTimeout == 0 {
+			srv.WriteIdleTimeout = -1
+		}
+		if srv.Protocols == nil {
+			srv.Protocols = []string{"h1", "h2c"}
+		}
+		if srv.TrustedProxiesRaw == nil && len(ranges.Ranges) > 0 {
+			srv.TrustedProxiesRaw = caddyconfig.JSONModuleObject(ranges, "source", "static", nil)
+		}
+	}
+}
