@@ -85,11 +85,13 @@ func getOptimalDefaultCipherSuites() []uint16 {
 // or key exchange mechanisms ("curves" traditionally).
 // https://golang.org/pkg/crypto/tls/#CurveID
 var SupportedCurves = map[string]tls.CurveID{
-	"x25519mlkem768": tls.X25519MLKEM768,
-	"x25519":         tls.X25519,
-	"secp256r1":      tls.CurveP256,
-	"secp384r1":      tls.CurveP384,
-	"secp521r1":      tls.CurveP521,
+	"x25519mlkem768":    tls.X25519MLKEM768,
+	"secp256r1mlkem768":  tls.SecP256r1MLKEM768,
+	"secp384r1mlkem1024": tls.SecP384r1MLKEM1024,
+	"x25519":            tls.X25519,
+	"secp256r1":         tls.CurveP256,
+	"secp384r1":         tls.CurveP384,
+	"secp521r1":         tls.CurveP521,
 }
 
 // supportedCertKeyTypes is all the key types that are supported
