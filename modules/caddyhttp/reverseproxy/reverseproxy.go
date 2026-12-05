@@ -1277,6 +1277,19 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	)
 	trace := &httptrace.ClientTrace{
 		Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+			// When the client sent "Expect: 100-continue", net/http writes
+			// 100 Continue to it on the first read of the request body.
+			// Replaying the upstream's 100 here would send a second one
+			// (see #5280). HTTP/2 and HTTP/3 servers remove the Expect
+			// header before invoking handlers, so also check the copy sent
+			// upstream. Other 1xx responses, e.g. 103 Early Hints, are
+			// still relayed below.
+			if code == http.StatusContinue &&
+				(httpguts.HeaderValuesContainsToken(origReq.Header.Values("Expect"), "100-continue") ||
+					httpguts.HeaderValuesContainsToken(req.Header.Values("Expect"), "100-continue")) {
+				return nil
+			}
+
 			roundTripMutex.Lock()
 			defer roundTripMutex.Unlock()
 			if roundTripDone {
