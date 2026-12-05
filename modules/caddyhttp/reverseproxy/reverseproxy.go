@@ -813,7 +813,8 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	// Reading the inbound body can fail because of the client: the body may
 	// exceed request_body max_size, stall past read_body_idle, or be cut off.
 	// Record those errors so a failure that comes from the client is not
-	// counted against the upstream's passive health.
+	// counted against the upstream's passive health. The recorder is created
+	// fresh for each attempt, so an error does not carry over to a retry.
 	bodyErrors := &clientBodyErrors{}
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = &bodyErrorRecorder{ReadCloser: r.Body, errors: bodyErrors}
@@ -2410,8 +2411,15 @@ func (b *bodyErrorRecorder) Read(p []byte) (int, error) {
 }
 
 // shouldCountFailure reports whether a proxy error must count against the
-// upstream's passive health. A failure triggered by reading the client's
-// request body, and a response-based retry, are not the upstream's fault.
+// upstream's passive health. The rule is: a recorded inbound body read error
+// suppresses the strike for this attempt, because blaming the upstream for a
+// client disconnect or an oversized body would be wrong. A response-based
+// retry is not counted either, since the upstream did respond.
+//
+// Known limitation: any body read error recorded in the same attempt
+// suppresses the strike, even if it happened before the failure and the round
+// trip ultimately failed for an unrelated upstream reason. The error is not
+// tied to the failure that ended the attempt.
 func shouldCountFailure(proxyErr error, bodyErr error) bool {
 	if bodyErr != nil {
 		return false
