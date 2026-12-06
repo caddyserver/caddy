@@ -1242,3 +1242,63 @@ func TestResolveImportGlob(t *testing.T) {
 func testParser(input string) parser {
 	return parser{Dispenser: NewTestDispenser(input)}
 }
+
+func TestParseMultipleBlockPlaceholdersInSnippet(t *testing.T) {
+	input := `(twice) {
+	{block}
+	{block}
+}
+
+example.com {
+	import twice {
+		header X-A 1
+	}
+}
+`
+	blocks, err := Parse("Caddyfile", []byte(input))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if len(blocks) != 1 {
+		t.Fatalf("expected 1 server block, got %d", len(blocks))
+	}
+	if len(blocks[0].Segments) != 2 {
+		t.Fatalf("expected 2 segments, got %d", len(blocks[0].Segments))
+	}
+	for i, seg := range blocks[0].Segments {
+		if seg.Directive() != "header" || len(seg) != 3 {
+			t.Fatalf("segment %d: got %v, want [header X-A 1]", i, seg)
+		}
+	}
+}
+
+func TestParseNestedMultipleBlockPlaceholders(t *testing.T) {
+	input := `(twice) {
+	{block}
+	{block}
+}
+
+example.com {
+	import twice {
+		import twice {
+			respond "ok"
+		}
+	}
+}
+`
+	blocks, err := Parse("Caddyfile", []byte(input))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if len(blocks) != 1 {
+		t.Fatalf("expected 1 server block, got %d", len(blocks))
+	}
+	if len(blocks[0].Segments) != 4 {
+		t.Fatalf("expected 4 segments, got %d", len(blocks[0].Segments))
+	}
+	for i, seg := range blocks[0].Segments {
+		if seg.Directive() != "respond" || len(seg) != 2 {
+			t.Fatalf("segment %d: got %v, want [respond ok]", i, seg)
+		}
+	}
+}

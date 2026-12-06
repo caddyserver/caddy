@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.uber.org/zap"
@@ -499,6 +500,7 @@ func (p *parser) doImport(nesting int) error {
 		maybeSnippet   bool
 		maybeSnippetId bool
 		index          int
+		blockCount     int
 	)
 
 	// run the argument replacer on the tokens
@@ -567,10 +569,15 @@ func (p *parser) doImport(nesting int) error {
 			if maybeSnippet {
 				tokensCopy = append(tokensCopy, token)
 			} else {
+				blockCount++
+				blockImport := fmt.Sprintf("%s:%d (block %d)", p.File(), p.Line(), blockCount)
 				start := len(tokensCopy)
 				tokensCopy = append(tokensCopy, tokensToAdd...)
-				if p.importObserver != nil {
-					for i := range tokensToAdd {
+				for i := range tokensToAdd {
+					// Give each block expansion its own import provenance so repeated {block}
+					// placeholders do not merge onto the same logical line in isNextOnNewLine.
+					tokensCopy[start+i].imports = append(slices.Clone(tokensCopy[start+i].imports), blockImport)
+					if p.importObserver != nil {
 						tokensCopy[start+i].importAncestry = token.importAncestry
 					}
 				}
