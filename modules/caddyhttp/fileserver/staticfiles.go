@@ -474,7 +474,6 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 	var file fs.File
 	var sidecarEncoding string
-	var sidecarSize int64
 	respHeader := w.Header()
 
 	// etag is usually unset, but if the user knows what they're doing, let them override it
@@ -520,11 +519,10 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		}
 		defer file.Close()
 
-		// remember the sidecar's encoding and size, but don't set the
-		// headers until we can no longer return an error, or they would
-		// end up on the error response
+		// remember the sidecar's encoding, but don't set the header here:
+		// an error return or a response that http.ServeContent writes
+		// itself (such as 412) must not claim to be the sidecar
 		sidecarEncoding = ae
-		sidecarSize = compressedInfo.Size()
 
 		// try to get the etag from pre computed files if an etag suffix list was provided
 		if etag == "" && fsrv.EtagFileExtensions != nil {
@@ -624,24 +622,22 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		}
 	}
 
-	// there are no more error returns below this point, so it is now safe
-	// to describe the precompressed sidecar we are about to serve
-	if sidecarEncoding != "" {
-		respHeader.Set("Content-Encoding", sidecarEncoding)
-
-		// stdlib won't set Content-Length for non-range requests if Content-Encoding is set.
-		// see: https://github.com/caddyserver/caddy/issues/7040
-		// Setting the Range header manually will result in 206 Partial Content.
-		// see: https://github.com/caddyserver/caddy/issues/7250
-		if r.Header.Get("Range") == "" {
-			respHeader.Set("Content-Length", strconv.FormatInt(sidecarSize, 10))
-		}
-	}
-
 	// if we do have an override from the previous two parts, then
 	// we wrap the response writer to intercept the WriteHeader call
 	if statusCodeOverride > 0 {
 		w = statusOverrideResponseWriter{ResponseWriter: w, code: statusCodeOverride}
+	}
+
+	// http.ServeContent also writes responses that don't carry the
+	// sidecar (412, 416, and 304), so the sidecar's encoding is only
+	// described once it commits a content response. This wrapper must
+	// sit inside the status override, so it sees the status code that
+	// ServeContent chose rather than the overridden one.
+	if sidecarEncoding != "" {
+		w = &sidecarResponseWriter{
+			ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
+			encoding:              sidecarEncoding,
+		}
 	}
 
 	// let the standard library do what it does best; note, however,
@@ -913,3 +909,49 @@ var (
 	_ caddy.Provisioner           = (*FileServer)(nil)
 	_ caddyhttp.MiddlewareHandler = (*FileServer)(nil)
 )
+
+// sidecarResponseWriter sets Content-Encoding for a precompressed sidecar
+// only when http.ServeContent commits a content response (200 or 206).
+// ServeContent writes precondition and range failures (412, 416) and
+// 304 responses itself; those are not the sidecar, and must not claim to be.
+//
+// Content-Length is deliberately left to ServeContent: it sets it for every
+// content response as long as Content-Encoding is not yet set when it
+// decides, which is why the encoding is staged until WriteHeader (see #7040
+// and #7250 for the earlier manual Content-Length).
+type sidecarResponseWriter struct {
+	*caddyhttp.ResponseWriterWrapper
+	encoding    string
+	wroteHeader bool
+}
+
+// WriteHeader describes the sidecar if code is a content response.
+func (sw *sidecarResponseWriter) WriteHeader(code int) {
+	sw.commit(code)
+	sw.ResponseWriterWrapper.WriteHeader(code)
+}
+
+// Write handles an implicit 200 if WriteHeader was not called.
+func (sw *sidecarResponseWriter) Write(b []byte) (int, error) {
+	sw.commit(http.StatusOK)
+	return sw.ResponseWriterWrapper.Write(b)
+}
+
+// ReadFrom keeps the io.ReaderFrom (sendfile) path of the underlying writer.
+func (sw *sidecarResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	sw.commit(http.StatusOK)
+	return sw.ResponseWriterWrapper.ReadFrom(r)
+}
+
+func (sw *sidecarResponseWriter) commit(code int) {
+	if sw.wroteHeader {
+		return
+	}
+	// 1xx are informational and not the final response
+	if code >= 200 {
+		sw.wroteHeader = true
+	}
+	if code == http.StatusOK || code == http.StatusPartialContent {
+		sw.Header().Set("Content-Encoding", sw.encoding)
+	}
+}
