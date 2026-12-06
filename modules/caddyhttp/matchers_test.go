@@ -1069,6 +1069,30 @@ func TestQueryMatcher(t *testing.T) {
 			expect:   true,
 		},
 		{
+			scenario: "empty matcher value should match ampersand-only query",
+			match:    MatchQuery{},
+			input:    "/?&",
+			expect:   true,
+		},
+		{
+			scenario: "empty matcher value should NOT match malformed escape query",
+			match:    MatchQuery{},
+			input:    "/?a=%zz",
+			expect:   false,
+		},
+		{
+			scenario: "empty matcher value should NOT match semicolon query",
+			match:    MatchQuery{},
+			input:    "/?a=1;b=2",
+			expect:   false,
+		},
+		{
+			scenario: "empty matcher value should NOT match bare semicolon query",
+			match:    MatchQuery{},
+			input:    "/?;",
+			expect:   false,
+		},
+		{
 			scenario: "nil matcher value should NOT match a non-empty query",
 			match:    MatchQuery{},
 			input:    "/?foo=bar",
