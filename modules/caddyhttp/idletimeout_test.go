@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -1665,4 +1667,50 @@ func TestIdleDeadlineMinRateLargeTransfer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServer_HTTP1ClosesConnectionAfterReadIdleTimeout(t *testing.T) {
+	srv := &Server{
+		ReadIdleTimeout: caddy.Duration(50 * time.Millisecond),
+		logger:          zap.NewNop(),
+		errorLogger:     zap.NewNop(),
+		primaryHandlerChain: HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			if r.Method == http.MethodPost {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return nil
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}),
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Send an incomplete POST body so ReadIdleTimeout expires.
+	_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.True(t, resp.Close, "expected Connection: close after read_idle_timeout")
+
+	// The server should close the connection rather than letting keep-alive reuse it.
+	_, err = br.ReadByte()
+	require.Error(t, err)
+
+	// A new connection succeeds normally.
+	getResp, err := ts.Client().Get(ts.URL)
+	require.NoError(t, err)
+	getResp.Body.Close()
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
 }

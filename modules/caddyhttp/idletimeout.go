@@ -166,6 +166,9 @@ type IdleTimeoutReader struct {
 	// deadline during a read.
 	ClearBetweenReads bool
 
+	// OnTimeout is called at most once when Read encounters os.ErrDeadlineExceeded.
+	OnTimeout func()
+
 	mu          sync.Mutex
 	unsupported bool
 	armed       armedDeadline
@@ -267,7 +270,12 @@ func (r *IdleTimeoutReader) Read(p []byte) (int, error) {
 	} else if r.ClearBetweenReads && !r.finished {
 		r.releaseDeadlineLocked()
 	}
+	onTimeout := r.OnTimeout
 	r.mu.Unlock()
+
+	if onTimeout != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		onTimeout()
+	}
 
 	return n, err
 }
