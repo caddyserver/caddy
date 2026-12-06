@@ -945,8 +945,15 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	// remember this failure (if enabled); response-based retries
 	// are not counted as failures since the upstream did respond
 	// successfully - only the response content triggered a retry
-	if shouldCountFailure(proxyErr, bodyErrors.get()) {
+	bodyErr := bodyErrors.get()
+	if shouldCountFailure(proxyErr, bodyErr) {
 		h.countFailure(upstream)
+	} else if bodyErr != nil {
+		// The strike was suppressed by the client's body, not because passive
+		// health is off; leave a trace so the two cases are distinguishable.
+		if c := h.logger.Check(zapcore.DebugLevel, "not counting an upstream failure caused by reading the client body"); c != nil {
+			c.Write(zap.String("dial", dialInfo.Address), zap.Error(bodyErr))
+		}
 	}
 
 	// if we've tried long enough, break

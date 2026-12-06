@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -567,5 +569,48 @@ func TestBodyReadErrorSuppressesStrike(t *testing.T) {
 	}
 	if got := u.Host.Fails(); got != 0 {
 		t.Errorf("passive fails = %d, want 0: a recorded body read error suppresses the strike for this attempt", got)
+	}
+}
+
+// TestBodyReadErrorSuppressionLogged verifies that a suppressed strike is
+// recorded at debug level with the upstream's dial address and the body error,
+// so on-call can tell it apart from passive health being disabled.
+func TestBodyReadErrorSuppressionLogged(t *testing.T) {
+	h, u, cleanup := newPassiveProxyHandler(t, "10.9.0.3:80")
+	defer cleanup()
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	h.logger = zap.New(core)
+
+	bodyErr := errors.New("request body cut off")
+	h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return nil, errors.New("upstream closed the connection")
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/", io.NopCloser(clientBodyFailingReader{err: bodyErr}))
+	req.ContentLength = -1
+	req = prepareTestRequest(req)
+	_ = h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		return nil
+	}))
+
+	if got := u.Host.Fails(); got != 0 {
+		t.Fatalf("passive fails = %d, want 0", got)
+	}
+	entries := logs.FilterMessage("not counting an upstream failure caused by reading the client body").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 suppression log entry, got %d", len(entries))
+	}
+	entry := entries[0]
+	if entry.Level != zapcore.DebugLevel {
+		t.Errorf("log level = %s, want debug", entry.Level)
+	}
+	fields := entry.ContextMap()
+	if got, _ := fields["dial"].(string); got != "10.9.0.3:80" {
+		t.Errorf("dial field = %q, want %q", got, "10.9.0.3:80")
+	}
+	if got, _ := fields["error"].(string); got != bodyErr.Error() {
+		t.Errorf("error field = %v, want %q", fields["error"], bodyErr.Error())
 	}
 }
