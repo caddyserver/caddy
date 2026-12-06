@@ -138,3 +138,25 @@ func TestStaticResponseHeadersStillReplaceKnownPlaceholders(t *testing.T) {
 		t.Errorf("X-Var header = %q, want %q (real placeholders must still expand)", got, want)
 	}
 }
+
+func TestStaticResponseMinimalJSONContentType(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{body: `{}`, want: "application/json"},
+		{body: `[]`, want: "application/json"},
+		{body: `{"a":1}`, want: "application/json"},
+		{body: `hi`, want: "text/plain; charset=utf-8"},
+	} {
+		r := fakeRequest()
+		w := httptest.NewRecorder()
+		s := StaticResponse{Body: tc.body}
+		if err := s.ServeHTTP(w, r, nil); err != nil {
+			t.Fatalf("body %q: unexpected error: %v", tc.body, err)
+		}
+		if got := w.Result().Header.Get("Content-Type"); got != tc.want {
+			t.Errorf("body %q: Content-Type = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+}
