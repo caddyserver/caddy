@@ -1,6 +1,7 @@
 package caddyhttp
 
 import (
+	"net"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -262,4 +263,40 @@ func TestCleanPath(t *testing.T) {
 				i, tc.input, tc.mergeSlashes, actual, tc.expect)
 		}
 	}
+}
+
+func TestSplitHostPort(t *testing.T) {
+	tests := []string{
+		"example.com",
+		"",
+		"example.com:8080",
+		"[::1]:8080",
+		"[::1]",
+		"127.0.0.1:443",
+		":8080",
+		"bad:host:port",
+	}
+	for _, input := range tests {
+		gotHost, gotPort, gotErr := splitHostPort(input)
+		wantHost, wantPort, wantErr := net.SplitHostPort(input)
+		if gotHost != wantHost || gotPort != wantPort || (gotErr != nil) != (wantErr != nil) {
+			t.Errorf("splitHostPort(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				input, gotHost, gotPort, gotErr, wantHost, wantPort, wantErr)
+		}
+	}
+}
+
+func BenchmarkSplitHostPort(b *testing.B) {
+	b.Run("no_port", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _, _ = splitHostPort("example.com")
+		}
+	})
+	b.Run("with_port", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _, _ = splitHostPort("example.com:8080")
+		}
+	})
 }

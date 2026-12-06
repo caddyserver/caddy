@@ -17,6 +17,7 @@ package caddyhttp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -356,6 +357,17 @@ const (
 )
 
 const separator = string(filepath.Separator)
+
+var errMissingPort = errors.New("missing port in address")
+
+// splitHostPort wraps net.SplitHostPort without allocating an error when
+// hostport has no colon (and therefore no port).
+func splitHostPort(hostport string) (host, port string, err error) {
+	if strings.IndexByte(hostport, ':') < 0 {
+		return "", "", errMissingPort
+	}
+	return net.SplitHostPort(hostport)
+}
 
 // Interface guard
 var (

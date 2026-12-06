@@ -17,7 +17,6 @@ package caddyhttp
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -315,7 +314,7 @@ func provisionCidrsZonesFromRanges(ranges []string) ([]*netip.Prefix, []string, 
 }
 
 func parseIPZoneFromString(address string) (netip.Addr, string, error) {
-	ipStr, _, err := net.SplitHostPort(address)
+	ipStr, _, err := splitHostPort(address)
 	if err != nil {
 		ipStr = address // OK; probably didn't have a port
 	}

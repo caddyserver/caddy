@@ -958,7 +958,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 
 	// The host may be used in a file path. HTTP/2 and HTTP/3 don't validate
 	// :authority, and Windows trims trailing dots, so "..." can act like "..".
-	host, _, err := net.SplitHostPort(r.Host)
+	host, _, err := splitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
 	}
@@ -990,7 +990,7 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 	// with servers that do not; if not enforced, client could
 	// bypass by sending benign SNI then restricted Host header
 	if s.StrictSNIHost != nil && *s.StrictSNIHost && r.TLS != nil {
-		hostname, _, err := net.SplitHostPort(r.Host)
+		hostname, _, err := splitHostPort(r.Host)
 		if err != nil {
 			hostname = r.Host // OK; probably lacked port
 		}
@@ -1380,7 +1380,7 @@ func (s *Server) shouldLogRequest(r *http.Request) bool {
 	}
 
 	// strip off the port if any, logger names are host only
-	hostWithoutPort, _, err := net.SplitHostPort(r.Host)
+	hostWithoutPort, _, err := splitHostPort(r.Host)
 	if err != nil {
 		hostWithoutPort = r.Host
 	}
@@ -1887,7 +1887,7 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 	// just return early. This should probably never happen
 	// though, unless some other module manipulated the request's
 	// remote address and used an invalid value.
-	clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
+	clientIP, _, err := splitHostPort(r.RemoteAddr)
 	if err != nil {
 		return false, ""
 	}
@@ -1947,7 +1947,7 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 	// Get first valid left-most IP address
 	for part := range allValues {
 		// Some proxies may retain the port number, so split if possible
-		host, _, err := net.SplitHostPort(part)
+		host, _, err := splitHostPort(part)
 		if err != nil {
 			host = part
 		}
@@ -1977,7 +1977,7 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 
 		for _, part := range slices.Backward(parts) {
 			// Some proxies may retain the port number, so split if possible
-			host, _, err := net.SplitHostPort(part)
+			host, _, err := splitHostPort(part)
 			if err != nil {
 				host = part
 			}

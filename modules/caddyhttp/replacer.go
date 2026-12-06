@@ -115,13 +115,13 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				}
 				return req.Proto, true
 			case "http.request.host":
-				host, _, err := net.SplitHostPort(req.Host)
+				host, _, err := splitHostPort(req.Host)
 				if err != nil {
 					return req.Host, true // OK; there probably was no port
 				}
 				return host, true
 			case "http.request.port":
-				_, port, _ := net.SplitHostPort(req.Host)
+				_, port, _ := splitHostPort(req.Host)
 				if portNum, err := strconv.Atoi(port); err == nil {
 					return portNum, true
 				}
@@ -133,7 +133,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				return localAddr.String(), true
 			case "http.request.local.host":
 				localAddr, _ := req.Context().Value(http.LocalAddrContextKey).(net.Addr)
-				host, _, err := net.SplitHostPort(localAddr.String())
+				host, _, err := splitHostPort(localAddr.String())
 				if err != nil {
 					// localAddr is host:port for tcp and udp sockets and /unix/socket.path
 					// for unix sockets. net.SplitHostPort only operates on tcp and udp sockets,
@@ -145,7 +145,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				return host, true
 			case "http.request.local.port":
 				localAddr, _ := req.Context().Value(http.LocalAddrContextKey).(net.Addr)
-				_, port, _ := net.SplitHostPort(localAddr.String())
+				_, port, _ := splitHostPort(localAddr.String())
 				if portNum, err := strconv.Atoi(port); err == nil {
 					return portNum, true
 				}
@@ -161,7 +161,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 					// without a complete handshake (QUIC "early data") we can't trust the remote IP address to not be spoofed
 					return nil, true
 				}
-				host, _, err := net.SplitHostPort(req.RemoteAddr)
+				host, _, err := splitHostPort(req.RemoteAddr)
 				if err != nil {
 					// req.RemoteAddr is host:port for tcp and udp sockets and /unix/socket.path
 					// for unix sockets. net.SplitHostPort only operates on tcp and udp sockets,
@@ -172,7 +172,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				}
 				return host, true
 			case "http.request.remote.port":
-				_, port, _ := net.SplitHostPort(req.RemoteAddr)
+				_, port, _ := splitHostPort(req.RemoteAddr)
 				if portNum, err := strconv.Atoi(port); err == nil {
 					return portNum, true
 				}
@@ -289,7 +289,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 			// syntax: "/V4,V6" where V4 = IPv4 bits, and V6 = IPv6 bits; if no comma, then same bit length used for both
 			// (EXPERIMENTAL)
 			if strings.HasPrefix(key, "http.request.remote.host/") {
-				host, _, err := net.SplitHostPort(req.RemoteAddr)
+				host, _, err := splitHostPort(req.RemoteAddr)
 				if err != nil {
 					host = req.RemoteAddr // assume no port, I guess?
 				}
@@ -323,7 +323,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				if err != nil || idx < 0 {
 					return "", false
 				}
-				reqHost, _, err := net.SplitHostPort(req.Host)
+				reqHost, _, err := splitHostPort(req.Host)
 				if err != nil {
 					reqHost = req.Host // OK; assume there was no port
 				}

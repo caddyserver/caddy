@@ -16,7 +16,6 @@ package caddyhttp
 
 import (
 	"crypto/tls"
-	"net"
 	"net/http"
 
 	"go.uber.org/zap/zapcore"
@@ -33,7 +32,7 @@ type LoggableHTTPRequest struct {
 
 // MarshalLogObject satisfies the zapcore.ObjectMarshaler interface.
 func (r LoggableHTTPRequest) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	ip, port, err := net.SplitHostPort(r.RemoteAddr)
+	ip, port, err := splitHostPort(r.RemoteAddr)
 	if err != nil {
 		ip = r.RemoteAddr
 		port = ""
