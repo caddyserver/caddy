@@ -223,3 +223,7 @@ Matthew Holt began developing Caddy in 2014 while studying computer science at B
 Caddy is a project of [ZeroSSL](https://zerossl.com), an HID Global company.
 
 Debian package repository hosting is graciously provided by [Cloudsmith](https://cloudsmith.com). Cloudsmith is the only fully hosted, cloud-native, universal package management solution, that enables your organization to create, store and share packages in any format, to any place, with total confidence.
+
+## Related MCP server
+
+- [SSL Labs TLS Engine Info MCP](https://mcpstamp.com/free-servers/ssllabs-tls-engine-info-mcp/) lets AI agents check SSL Labs assessment engine capacity and TLS capability details with zero API keys required.
