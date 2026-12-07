@@ -24,11 +24,14 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,6 +39,8 @@ import (
 
 	"github.com/caddyserver/certmagic"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/net/http2"
 
 	"github.com/caddyserver/caddy/v2"
@@ -662,5 +667,237 @@ func TestReloadStateNewGracePeriodBound(t *testing.T) {
 	elapsed := waitForPendingShutdowns(t, 1500*time.Millisecond)
 	if elapsed < 100*time.Millisecond {
 		t.Fatalf("shutdown completed in %s before 150ms grace_period elapsed", elapsed)
+	}
+}
+
+func shortTempUnixSocket(t *testing.T) string {
+	t.Helper()
+	f, err := os.CreateTemp("", "c-*.sock")
+	if err != nil {
+		t.Fatalf("failed to create temp socket path: %v", err)
+	}
+	path := f.Name()
+	_ = f.Close()
+	_ = os.Remove(path)
+	t.Cleanup(func() { _ = os.Remove(path) })
+	return path
+}
+
+func TestReloadUnixListener(t *testing.T) {
+	useIsolatedStorage(t)
+	sockPath := shortTempUnixSocket(t)
+	addr := "unix/" + sockPath
+
+	id1, st1 := registerReloadBarrierState(t)
+	if err := caddy.Load(reloadDrainConfig(addr, id1, "v1", "", false, "", ""), true); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	waitForBarrier(t, st1.stateNew, "v1 unix StateNew accept barrier")
+
+	id2, _ := registerReloadBarrierState(t)
+	reloadErr := make(chan error, 1)
+	go func() {
+		reloadErr <- caddy.Load(reloadDrainConfig(addr, id2, "v2", "", false, "", ""), true)
+	}()
+	select {
+	case err := <-reloadErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out reloading unix listener")
+	}
+
+	_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+	code, body, err := sendHTTP1Get(c1)
+	if err != nil {
+		t.Fatalf("pre-reload unix connection failed after reload: %v", err)
+	}
+	if code != http.StatusOK || body != "v1" {
+		t.Fatalf("unexpected pre-reload unix response: status=%d body=%q", code, body)
+	}
+
+	c2, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetDeadline(time.Now().Add(5 * time.Second))
+	code2, body2, err := sendHTTP1Get(c2)
+	if err != nil {
+		t.Fatalf("post-reload unix connection failed: %v", err)
+	}
+	if code2 != http.StatusOK || body2 != "v2" {
+		t.Fatalf("unexpected post-reload unix response: status=%d body=%q", code2, body2)
+	}
+
+	_ = c1.Close()
+	waitForBarrier(t, st1.stopped, "v1 unix server stop")
+	waitForPendingShutdowns(t, 5*time.Second)
+}
+
+type stuckListener struct {
+	addr    net.Addr
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func (l *stuckListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.entered) })
+	<-l.release
+	return nil, net.ErrClosed
+}
+
+func (l *stuckListener) Close() error   { return nil }
+func (l *stuckListener) Addr() net.Addr { return l.addr }
+
+func TestStopServerBoundedWaitOnStuckListener(t *testing.T) {
+	t.Run("eternal_grace_period", func(t *testing.T) {
+		origTimeout := serveStopTimeout
+		serveStopTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { serveStopTimeout = origTimeout })
+
+		ln := &stuckListener{
+			addr:    &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80},
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		core, logs := observer.New(zapcore.WarnLevel)
+		srv := &Server{
+			Listen:    []string{"127.0.0.1:80"},
+			server:    &http.Server{},
+			listeners: []net.Listener{ln},
+		}
+		t.Cleanup(func() {
+			close(ln.release)
+			srv.serveWG.Wait()
+			waitForPendingShutdowns(t, 5*time.Second)
+		})
+
+		srv.serveWG.Add(1)
+		go func() {
+			defer srv.serveWG.Done()
+			_ = srv.server.Serve(ln)
+		}()
+		waitForBarrier(t, ln.entered, "stuck listener Accept entry")
+
+		app := &App{
+			Servers: map[string]*Server{"stuck": srv},
+			logger:  zap.New(core),
+		}
+		stopErr := make(chan error, 1)
+		go func() {
+			stopErr <- app.stop(false)
+		}()
+		select {
+		case err := <-stopErr:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("app.stop(false) hung on stuck listener")
+		}
+
+		var foundWarn bool
+		for _, entry := range logs.All() {
+			if entry.Level == zapcore.WarnLevel && strings.Contains(entry.Message, "timed out waiting for server accept loops to exit") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected warning log for stuck accept loop timeout, got %v", logs.All())
+		}
+	})
+
+	t.Run("short_grace_period", func(t *testing.T) {
+		ln := &stuckListener{
+			addr:    &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80},
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		srv := &Server{
+			Listen:    []string{"127.0.0.1:80"},
+			server:    &http.Server{},
+			listeners: []net.Listener{ln},
+		}
+		t.Cleanup(func() {
+			close(ln.release)
+			srv.serveWG.Wait()
+			waitForPendingShutdowns(t, 5*time.Second)
+		})
+
+		srv.serveWG.Add(1)
+		go func() {
+			defer srv.serveWG.Done()
+			_ = srv.server.Serve(ln)
+		}()
+		waitForBarrier(t, ln.entered, "stuck listener Accept entry")
+
+		app := &App{
+			GracePeriod: caddy.Duration(75 * time.Millisecond),
+			Servers:     map[string]*Server{"stuck": srv},
+			logger:      zap.NewNop(),
+		}
+		stopErr := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			stopErr <- app.stop(false)
+		}()
+		select {
+		case err := <-stopErr:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("app.stop(false) did not respect short grace_period on stuck listener")
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("app.stop(false) took %s; expected < 1s", elapsed)
+		}
+	})
+}
+
+type countCloseListener struct {
+	net.Listener
+	closes atomic.Int32
+	err    error
+}
+
+func (l *countCloseListener) Close() error {
+	l.closes.Add(1)
+	return l.err
+}
+
+func TestOnceCloseListenerClosesUnderlyingOnce(t *testing.T) {
+	wantErr := errors.New("close boom")
+	base := &countCloseListener{err: wantErr}
+	oc := &onceCloseListener{Listener: base}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 16)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = oc.Close()
+		}(i)
+	}
+	wg.Wait()
+
+	if got := base.closes.Load(); got != 1 {
+		t.Fatalf("underlying Close called %d times, want 1", got)
+	}
+	for i, err := range errs {
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Close call %d returned %v, want %v", i, err, wantErr)
+		}
 	}
 }

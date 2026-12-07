@@ -632,6 +632,7 @@ func (app *App) Start() error {
 						zap.Bool("tls", useTLS),
 						zap.Bool("http3", srv.h3server != nil))
 
+					ln = &onceCloseListener{Listener: ln}
 					srv.listeners = append(srv.listeners, ln)
 
 					srv.serveWG.Add(1)
@@ -801,7 +802,10 @@ func (app *App) stop(exiting bool) error {
 					zap.Strings("addresses", server.Listen))
 			}
 		}
-		server.serveWG.Wait()
+		if !server.waitServeLoops(ctx) {
+			app.logger.Warn("timed out waiting for server accept loops to exit",
+				zap.Strings("addresses", server.Listen))
+		}
 		startedShutdown.Done()
 
 		server.waitNewConns(ctx)
@@ -984,6 +988,23 @@ const (
 
 // Reloads outlive their app, so termination must track shutdowns across configurations.
 var pendingServerShutdowns sync.Map
+
+// onceCloseListener ensures the wrapped listener is closed at most once.
+// stopServer closes listeners before http.Server.Serve's deferred Close runs,
+// and some listener wrappers (such as Unix deleteListener) decrement shared
+// reference counts on every Close call.
+type onceCloseListener struct {
+	net.Listener
+	once     sync.Once
+	closeErr error
+}
+
+func (oc *onceCloseListener) Close() error {
+	oc.once.Do(func() {
+		oc.closeErr = oc.Listener.Close()
+	})
+	return oc.closeErr
+}
 
 // Interface guards
 var (

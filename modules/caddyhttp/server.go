@@ -1349,6 +1349,34 @@ var rawConnCtxKey = rawConnCtxKeyType{}
 // before calling http.Server.Shutdown, matching net/http's 5s StateNew window.
 const newConnDrainTimeout = 5 * time.Second
 
+// serveStopTimeout caps how long stopServer waits for Serve accept loops to
+// exit before releasing startedShutdown, so a listener whose Close does not
+// wake Accept cannot wedge config reloads and rawCfgMu indefinitely.
+var serveStopTimeout = 5 * time.Second
+
+func (s *Server) waitServeLoops(ctx context.Context) bool {
+	if s == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		s.serveWG.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(serveStopTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
 func (s *Server) trackConnState(conn net.Conn, state http.ConnState) {
 	if s == nil || conn == nil {
 		return
@@ -1404,7 +1432,7 @@ func (s *Server) waitNewConns(ctx context.Context) {
 	for {
 		s.newConnsMu.Lock()
 		now := time.Now()
-		var maxDeadline time.Time
+		var nextDeadline time.Time
 		for conn, acceptedAt := range s.newConns {
 			deadline := acceptedAt.Add(newConnDrainTimeout)
 			if !deadline.After(now) {
@@ -1412,8 +1440,8 @@ func (s *Server) waitNewConns(ctx context.Context) {
 				s.newConnsCount.Add(-1)
 				continue
 			}
-			if deadline.After(maxDeadline) {
-				maxDeadline = deadline
+			if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
+				nextDeadline = deadline
 			}
 		}
 		if len(s.newConns) == 0 {
@@ -1427,7 +1455,7 @@ func (s *Server) waitNewConns(ctx context.Context) {
 		}
 		s.newConnsMu.Unlock()
 
-		timer := time.NewTimer(time.Until(maxDeadline))
+		timer := time.NewTimer(time.Until(nextDeadline))
 		select {
 		case <-ch:
 			timer.Stop()
