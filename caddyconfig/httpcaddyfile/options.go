@@ -631,6 +631,7 @@ func parseOptECH(d *caddyfile.Dispenser, _ any) (any, error) {
 		return nil, d.ArgErr()
 	}
 
+	var domains, excludeDomains []string
 	for nesting := d.Nesting(); d.NextBlock(nesting); {
 		switch d.Val() {
 		case "dns":
@@ -651,8 +652,31 @@ func parseOptECH(d *caddyfile.Dispenser, _ any) (any, error) {
 					}, nil),
 				},
 			})
+		case "domains", "exclude_domains":
+			sub := d.Val()
+			args := d.RemainingArgs()
+			if len(args) == 0 {
+				return nil, d.ArgErr()
+			}
+			if sub == "domains" {
+				domains = append(domains, args...)
+			} else {
+				excludeDomains = append(excludeDomains, args...)
+			}
 		default:
 			return nil, d.Errf("ech: unrecognized subdirective '%s'", d.Val())
+		}
+	}
+
+	if len(domains) > 0 || len(excludeDomains) > 0 {
+		if len(ech.Publication) == 0 {
+			ech.Publication = append(ech.Publication, &caddytls.ECHPublication{
+				Configs: publicNames,
+			})
+		}
+		for _, pub := range ech.Publication {
+			pub.Domains = domains
+			pub.ExcludeDomains = excludeDomains
 		}
 	}
 

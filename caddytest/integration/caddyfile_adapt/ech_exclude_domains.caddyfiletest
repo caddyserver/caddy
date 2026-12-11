@@ -1,0 +1,90 @@
+{
+	email nobody@example.com
+	ech ech.example.com {
+		exclude_domains corp.example.com .internal
+	}
+}
+
+public.example.com, intranet.corp.example.com, db.internal {
+	tls internal
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"public.example.com",
+										"intranet.corp.example.com",
+										"db.internal"
+									]
+								}
+							],
+							"terminal": true
+						}
+					]
+				}
+			}
+		},
+		"tls": {
+			"automation": {
+				"policies": [
+					{
+						"subjects": [
+							"db.internal",
+							"intranet.corp.example.com",
+							"public.example.com"
+						],
+						"issuers": [
+							{
+								"module": "internal"
+							}
+						]
+					},
+					{
+						"subjects": [
+							"ech.example.com"
+						],
+						"issuers": [
+							{
+								"email": "nobody@example.com",
+								"module": "acme"
+							},
+							{
+								"ca": "https://acme.zerossl.com/v2/DV90",
+								"email": "nobody@example.com",
+								"module": "acme"
+							}
+						]
+					}
+				]
+			},
+			"encrypted_client_hello": {
+				"configs": [
+					{
+						"public_name": "ech.example.com"
+					}
+				],
+				"publication": [
+					{
+						"configs": [
+							"ech.example.com"
+						],
+						"exclude_domains": [
+							"corp.example.com",
+							".internal"
+						]
+					}
+				]
+			}
+		}
+	}
+}
