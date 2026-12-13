@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"io"
 	"net"
 	"net/http"
@@ -15,8 +16,6 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
-
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 type zeroReader struct{}
@@ -509,5 +508,133 @@ func TestBufferedBodiesConcurrentCanaries(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
+	}
+}
+
+func TestRequestBufferingPreservesHTTPFramingBoundaries(t *testing.T) {
+	const body = "test request body"
+
+	tests := []struct {
+		name        string
+		bufferLimit int64
+		trailer     bool
+		wantChunked bool
+		wantLength  int64
+	}{
+		{
+			name:        "fully_buffered_without_trailer",
+			bufferLimit: int64(len(body) + 1),
+			wantLength:  int64(len(body)),
+		},
+		{
+			name:        "body_exactly_matches_buffer_limit",
+			bufferLimit: int64(len(body)),
+			wantChunked: true,
+			wantLength:  -1,
+		},
+		{
+			name:        "fully_buffered_with_trailer",
+			bufferLimit: 1024,
+			trailer:     true,
+			wantChunked: true,
+			wantLength:  -1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			type upstreamRequest struct {
+				body             string
+				transferEncoding string
+				contentLength    int64
+				hasTrailer       bool
+			}
+
+			got := make(chan upstreamRequest, 1)
+
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestBody, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+
+				_, hasTrailer := r.Trailer["X-Request-Checksum"]
+
+				got <- upstreamRequest{
+					body:             string(requestBody),
+					transferEncoding: strings.Join(r.TransferEncoding, ","),
+					contentLength:    r.ContentLength,
+					hasTrailer:       hasTrailer,
+				}
+
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer backend.Close()
+
+			tr := &http.Transport{}
+			defer tr.CloseIdleConnections()
+
+			h := minimalHandler(0, &Upstream{
+				Host: new(Host),
+				Dial: backend.Listener.Addr().String(),
+			})
+			h.RequestBuffers = tc.bufferLimit
+			h.Transport = &HTTPTransport{Transport: tr}
+
+			req := prepareTestRequest(httptest.NewRequest(
+				http.MethodPost,
+				"http://example.com/",
+				strings.NewReader(body),
+			))
+			defer req.Body.Close()
+
+			req.TransferEncoding = []string{"chunked"}
+			req.ContentLength = -1
+
+			if tc.trailer {
+				req.Trailer = http.Header{
+					"X-Request-Checksum": nil,
+				}
+			}
+
+			if err := h.ServeHTTP(httptest.NewRecorder(), req, nil); err != nil {
+				t.Fatalf("proxy request failed: %v", err)
+			}
+
+			result := <-got
+
+			if result.body != body {
+				t.Errorf("upstream body = %q, want %q", result.body, body)
+			}
+
+			wantTransferEncoding := ""
+			if tc.wantChunked {
+				wantTransferEncoding = "chunked"
+			}
+
+			if result.transferEncoding != wantTransferEncoding {
+				t.Errorf(
+					"Transfer-Encoding = %q, want %q",
+					result.transferEncoding,
+					wantTransferEncoding,
+				)
+			}
+
+			if result.contentLength != tc.wantLength {
+				t.Errorf(
+					"Content-Length = %d, want %d",
+					result.contentLength,
+					tc.wantLength,
+				)
+			}
+
+			if result.hasTrailer != tc.trailer {
+				t.Errorf(
+					"Trailer present = %v, want %v",
+					result.hasTrailer,
+					tc.trailer,
+				)
+			}
+		})
 	}
 }
