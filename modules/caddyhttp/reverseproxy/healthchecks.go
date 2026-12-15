@@ -25,6 +25,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -48,10 +50,12 @@ type HealthChecks struct {
 
 	// Passive health checks monitor proxied requests for errors or timeouts.
 	// To minimally enable passive health checks, specify at least an empty
-	// config object with fail_duration > 0. Passive health check state is
-	// shared (stored globally), so a failure from one handler will be counted
-	// by all handlers; but the tolerances or standards for what defines
-	// healthy/unhealthy backends is configured per-proxy-handler.
+	// config object with fail_duration > 0. Transport/dial failures are
+	// shared globally by upstream address, so an unreachable backend is
+	// noticed by every handler dialing it. Response-based failures
+	// (unhealthy_status and unhealthy_latency) are tracked per-proxy-handler,
+	// so one handler's response criteria or failing virtual host does not
+	// mark a shared upstream address unhealthy for other handlers.
 	//
 	// Passive health checks technically do operate on dynamic upstreams,
 	// but are only effective for very busy proxies where the list of
@@ -254,6 +258,47 @@ type PassiveHealthChecks struct {
 	UnhealthyLatency caddy.Duration `json:"unhealthy_latency,omitempty"`
 
 	logger *zap.Logger
+
+	// dynamicFailCount is the total number of active response-based failures
+	// across dynamicFails, allowing Healthy() to skip locking on the common
+	// path when no dynamic upstream has recorded response failures.
+	dynamicFailCount atomic.Int64
+	dynamicFailsMu   sync.RWMutex
+	dynamicFails     map[string]int
+}
+
+// dynamicResponseFails returns the active response-based passive failure count
+// recorded by this handler for a dynamic upstream dial address.
+func (p *PassiveHealthChecks) dynamicResponseFails(addr string) int {
+	if p.dynamicFailCount.Load() == 0 {
+		return 0
+	}
+	p.dynamicFailsMu.RLock()
+	n := p.dynamicFails[addr]
+	p.dynamicFailsMu.RUnlock()
+	return n
+}
+
+// countDynamicResponseFail adjusts this handler's response-based passive
+// failure count for a dynamic upstream dial address by delta, removing the map
+// entry when the count returns to zero.
+func (p *PassiveHealthChecks) countDynamicResponseFail(addr string, delta int) error {
+	p.dynamicFailsMu.Lock()
+	defer p.dynamicFailsMu.Unlock()
+	next := p.dynamicFails[addr] + delta
+	if next < 0 {
+		return fmt.Errorf("count below 0: %d", next)
+	}
+	if next == 0 {
+		delete(p.dynamicFails, addr)
+	} else {
+		if p.dynamicFails == nil {
+			p.dynamicFails = make(map[string]int)
+		}
+		p.dynamicFails[addr] = next
+	}
+	p.dynamicFailCount.Add(int64(delta))
+	return nil
 }
 
 // CircuitBreaker is a type that can act as an early-warning
@@ -585,11 +630,41 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	return nil
 }
 
-// countFailure is used with passive health checks. It
-// remembers 1 failure for upstream for the configured
-// duration. If passive health checks are disabled or
-// failure expiry is 0, this is a no-op.
+// countFailure is used with passive health checks for transport/dial
+// failures. It remembers 1 failure on the shared Host for the configured
+// duration so every handler dialing that address sees an unreachable host.
+// If passive health checks are disabled or failure expiry is 0, this is a no-op.
 func (h *Handler) countFailure(upstream *Upstream) {
+	if upstream == nil || upstream.Host == nil {
+		return
+	}
+	host := upstream.Host
+	h.recordPassiveFailure(upstream.Dial, host.countFail)
+}
+
+// countResponseFailure is used with passive health checks for response-based
+// failures (unhealthy_status and unhealthy_latency). Unlike transport failures,
+// these stay scoped to this handler so one handler's response criteria or
+// failing virtual host does not mark a shared upstream address unhealthy for
+// other handlers.
+func (h *Handler) countResponseFailure(upstream *Upstream) {
+	if upstream == nil {
+		return
+	}
+	if upstream.dynamic && h.HealthChecks != nil && h.HealthChecks.Passive != nil {
+		// Capture only the policy and dial address so the forgetter goroutine
+		// does not keep the per-request *Upstream alive for fail_duration.
+		policy := h.HealthChecks.Passive
+		addr := upstream.String()
+		h.recordPassiveFailure(upstream.Dial, func(delta int) error {
+			return policy.countDynamicResponseFail(addr, delta)
+		})
+		return
+	}
+	h.recordPassiveFailure(upstream.Dial, upstream.countResponseFail)
+}
+
+func (h *Handler) recordPassiveFailure(dial string, mutate func(delta int) error) {
 	// only count failures if passive health checking is enabled
 	// and if failures are configured have a non-zero expiry
 	if h.HealthChecks == nil || h.HealthChecks.Passive == nil {
@@ -599,28 +674,33 @@ func (h *Handler) countFailure(upstream *Upstream) {
 	if failDuration == 0 {
 		return
 	}
+	logger := h.HealthChecks.Passive.logger
 
 	// count failure immediately
-	err := upstream.Host.countFail(1)
+	err := mutate(1)
 	if err != nil {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count failure"); c != nil {
-			c.Write(
-				zap.String("host", upstream.Dial),
-				zap.Error(err),
-			)
+		if logger != nil {
+			if c := logger.Check(zapcore.ErrorLevel, "could not count failure"); c != nil {
+				c.Write(
+					zap.String("host", dial),
+					zap.Error(err),
+				)
+			}
 		}
 		return
 	}
 
 	// forget it later
-	go func(host *Host, failDuration time.Duration) {
+	go func(failDuration time.Duration) {
 		defer func() {
 			if err := recover(); err != nil {
-				if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "passive health check failure forgetter panicked"); c != nil {
-					c.Write(
-						zap.Any("error", err),
-						zap.ByteString("stack", debug.Stack()),
-					)
+				if logger != nil {
+					if c := logger.Check(zapcore.ErrorLevel, "passive health check failure forgetter panicked"); c != nil {
+						c.Write(
+							zap.Any("error", err),
+							zap.ByteString("stack", debug.Stack()),
+						)
+					}
 				}
 			}
 		}()
@@ -632,14 +712,16 @@ func (h *Handler) countFailure(upstream *Upstream) {
 			}
 		case <-timer.C:
 		}
-		err := host.countFail(-1)
+		err := mutate(-1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not forget failure"); c != nil {
-				c.Write(
-					zap.String("host", upstream.Dial),
-					zap.Error(err),
-				)
+			if logger != nil {
+				if c := logger.Check(zapcore.ErrorLevel, "could not forget failure"); c != nil {
+					c.Write(
+						zap.String("host", dial),
+						zap.Error(err),
+					)
+				}
 			}
 		}
-	}(upstream.Host, failDuration)
+	}(failDuration)
 }
