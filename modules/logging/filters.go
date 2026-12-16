@@ -765,7 +765,7 @@ func rawSetCookie(line string) *http.Cookie {
 	if !ok || name == "" {
 		return nil
 	}
-	return &http.Cookie{Name: name, Value: strings.TrimSpace(value)}
+	return &http.Cookie{Name: name, Value: strings.TrimSpace(value)} //nolint:gosec // not setting a cookie; this only carries a logged header's name and value
 }
 
 // replaceSetCookieValue keeps the original Set-Cookie suffix verbatim and only
