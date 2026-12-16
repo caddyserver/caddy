@@ -38,6 +38,13 @@ func TestLoggableTLSConnStateMarshalLogObject(t *testing.T) {
 			wantCipherSuiteName: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
 			wantCurve:           29,
 			wantCurveName:       "X25519",
+		}, {
+			name:                "Zero TLS connection state",
+			state:               LoggableTLSConnState{},
+			wantVersionName:     "0x0000",
+			wantCipherSuiteName: "0x0000",
+			wantCurve:           0,
+			wantCurveName:       "CurveID(0)",
 		},
 	}
 
