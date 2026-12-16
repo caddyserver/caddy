@@ -17,11 +17,14 @@ package caddyhttp
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -271,6 +274,89 @@ func SanitizedPathJoin(root, reqPath string) string {
 	}
 
 	return path
+}
+
+// ExpandRoot replaces the placeholders in root, a file system root,
+// like ReplaceAll does with empty. Unlike the request path, which
+// SanitizedPathJoin keeps below the root, a placeholder value can
+// come from the request and move the root itself, so a value with
+// a "." or ".." segment returns an error. A value that starts root
+// is a whole path, which may only climb with leading ".." segments.
+// Values of environment variables and of the root variable, which
+// is expanded with this function, are trusted.
+func ExpandRoot(repl *caddy.Replacer, root, empty string) (string, error) {
+	if root == "{http.vars.root}" {
+		return repl.ReplaceAll(root, empty), nil
+	}
+	leading := strings.HasPrefix(root, "{")
+	return repl.ReplaceFunc(root, func(key string, val any) (any, error) {
+		first := leading
+		leading = false
+
+		s := caddy.ToString(val)
+		switch {
+		case s == "":
+			return empty, nil
+		case strings.HasPrefix(key, "env."), key == "http.vars.root":
+		case first:
+			if climbsAfterStart(s) {
+				return nil, fmt.Errorf("value of placeholder {%s} in root climbs a directory", key)
+			}
+		case hasDotSegment(s):
+			return nil, fmt.Errorf("value of placeholder {%s} in root has a dot segment", key)
+		}
+		return s, nil
+	})
+}
+
+// hasDotSegment reports whether a segment of p resolves to "." or "..".
+func hasDotSegment(p string) bool {
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i == len(p) || os.IsPathSeparator(p[i]) {
+			if isDotSegment(p[start:i], ".") {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return false
+}
+
+// climbsAfterStart reports whether a ".." segment of p follows
+// anything other than leading ".." segments.
+func climbsAfterStart(p string) bool {
+	leading := true
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i < len(p) && !os.IsPathSeparator(p[i]) {
+			continue
+		}
+		segment := p[start:i]
+		start = i + 1
+		switch {
+		case isDotSegment(segment, ".."):
+			if !leading {
+				return true
+			}
+		case segment != "" || i > 0:
+			leading = false
+		}
+	}
+	return false
+}
+
+// isDotSegment reports whether segment starts with prefix and resolves
+// to "." or "..". Windows trims trailing dots and spaces, so "..." and
+// ". " are dot segments there.
+func isDotSegment(segment, prefix string) bool {
+	if !strings.HasPrefix(segment, prefix) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.Trim(segment, ". ") == ""
+	}
+	return segment == "." || segment == ".."
 }
 
 // CleanPath cleans path p according to path.Clean(), but only
