@@ -323,19 +323,17 @@ func (t Transport) buildEnv(r *http.Request) (envVars, error) {
 		return nil, caddyhttp.Error(http.StatusBadRequest, errors.New("illegal script path"))
 	}
 
-	// Path matchers whose pattern contains "%" clean the escaped path, where "%2f"
-	// and "%2e%2e" are neither separators nor dot segments, so both forms must
-	// select the same script. On Windows, they read a backslash, escaped even
-	// without RawPath, as "%2f".
-	backslash := runtime.GOOS == "windows" && strings.Contains(r.URL.Path, `\`)
-	if r.URL.RawPath != "" || backslash {
-		escaped, err := url.PathUnescape(caddyhttp.NormalizedPath(r.URL.EscapedPath(), true))
-		if backslash {
-			escaped = strings.ReplaceAll(escaped, `\`, "/")
-		}
-		if err != nil || t.scriptPart(escaped) != docURI {
-			return nil, caddyhttp.Error(http.StatusBadRequest, errors.New("escaped and decoded paths select different scripts"))
-		}
+	// Get the request URL from context. The context stores the original URL in case
+	// it was changed by a middleware such as rewrite. By default, we pass the
+	// original URI in as the value of REQUEST_URI (the user can overwrite this
+	// if desired). Most PHP apps seem to want the original URI. Besides, this is
+	// how nginx defaults: http://stackoverflow.com/a/12485156/1048862
+	origReq := r.Context().Value(caddyhttp.OriginalRequestCtxKey).(http.Request)
+
+	// A rewrite, such as the one php_fastcgi adds, decodes the path and drops the
+	// escapes the path matchers saw, so the original URL must be checked too.
+	if t.escapedPathSelectsAnotherScript(r.URL) || t.escapedPathSelectsAnotherScript(origReq.URL) {
+		return nil, caddyhttp.Error(http.StatusBadRequest, errors.New("escaped and decoded paths select different scripts"))
 	}
 
 	// Try to grab the path remainder from a file matcher
@@ -353,13 +351,6 @@ func (t Transport) buildEnv(r *http.Request) (envVars, error) {
 	if scriptName != "" && !strings.HasPrefix(scriptName, "/") {
 		scriptName = "/" + scriptName
 	}
-
-	// Get the request URL from context. The context stores the original URL in case
-	// it was changed by a middleware such as rewrite. By default, we pass the
-	// original URI in as the value of REQUEST_URI (the user can overwrite this
-	// if desired). Most PHP apps seem to want the original URI. Besides, this is
-	// how nginx defaults: http://stackoverflow.com/a/12485156/1048862
-	origReq := r.Context().Value(caddyhttp.OriginalRequestCtxKey).(http.Request)
 
 	requestScheme := "http"
 	if r.TLS != nil {
@@ -547,6 +538,28 @@ func (t Transport) splitPos(path string) int {
 }
 
 // scriptPart returns the part of path naming the script.
+// escapedPathSelectsAnotherScript reports whether u's escaped and decoded
+// paths select different scripts. Path matchers whose pattern contains "%"
+// clean the escaped path, where "%2f" and "%2e%2e" are neither separators nor
+// dot segments, so both forms must select the same script. On Windows, they
+// read a backslash, escaped even without RawPath, as "%2f".
+func (t Transport) escapedPathSelectsAnotherScript(u *url.URL) bool {
+	backslash := runtime.GOOS == "windows" && strings.Contains(u.Path, `\`)
+	if u.RawPath == "" && !backslash {
+		return false
+	}
+
+	escaped, err := url.PathUnescape(caddyhttp.NormalizedPath(u.EscapedPath(), true))
+	if err != nil {
+		return true
+	}
+	if backslash {
+		escaped = strings.ReplaceAll(escaped, `\`, "/")
+	}
+
+	return t.scriptPart(escaped) != t.scriptPart(caddyhttp.NormalizedPath(u.Path, true))
+}
+
 func (t Transport) scriptPart(path string) string {
 	if pos := t.splitPos(path); pos > -1 {
 		return path[:pos]
