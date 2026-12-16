@@ -78,6 +78,10 @@ func (t LoggableTLSConnState) MarshalLogObject(enc zapcore.ObjectEncoder) error 
 	enc.AddString("proto", t.NegotiatedProtocol)
 	enc.AddString("server_name", t.ServerName)
 	enc.AddBool("ech", t.ECHAccepted)
+	enc.AddString("version_name", tls.VersionName(t.Version))
+	enc.AddString("cipher_suite_name", tls.CipherSuiteName(t.CipherSuite))
+	enc.AddUint16("curve", uint16(t.CurveID))
+	enc.AddString("curve_name", t.CurveID.String())
 	if len(t.PeerCertificates) > 0 {
 		enc.AddString("client_common_name", t.PeerCertificates[0].Subject.CommonName)
 		enc.AddString("client_serial", t.PeerCertificates[0].SerialNumber.String())
