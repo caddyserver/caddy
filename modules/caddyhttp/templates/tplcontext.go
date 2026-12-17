@@ -204,6 +204,17 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	vrw := &virtualResponseWriter{body: buf, header: make(http.Header)}
 	server := c.Req.Context().Value(caddyhttp.ServerCtxKey).(http.Handler)
 
+	// The virtual request is synthesized with a loopback remote address, so a
+	// server that trusts loopback as a proxy reads the client IP out of the
+	// headers cloned above. The real request did not trust that client, so its
+	// client IP headers must not survive into the virtual request; otherwise
+	// any client picks the client IP the included route sees.
+	if trusted, _ := caddyhttp.GetVar(c.Req.Context(), caddyhttp.TrustedProxyVarKey).(bool); !trusted {
+		for _, field := range clientIPHeaders(server) {
+			virtReq.Header.Del(field)
+		}
+	}
+
 	server.ServeHTTP(vrw, virtReq)
 	if vrw.status >= 400 {
 		return "", fmt.Errorf("http %d", vrw.status)
@@ -215,6 +226,15 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	}
 
 	return buf.String(), nil
+}
+
+// clientIPHeaders returns the header fields the server reads the client IP
+// from, falling back to the field the HTTP app defaults to.
+func clientIPHeaders(h http.Handler) []string {
+	if srv, ok := h.(*caddyhttp.Server); ok && len(srv.ClientIPHeaders) > 0 {
+		return srv.ClientIPHeaders
+	}
+	return []string{"X-Forwarded-For"}
 }
 
 // funcImport parses the filename into the current template stack. The imported
