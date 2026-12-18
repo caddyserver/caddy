@@ -170,7 +170,7 @@ func hasNonEmptyValue(h http.Header, key string) bool {
 }
 
 func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	var encodingName string
+	var encodingName, validated string
 	for _, encName := range AcceptedEncodings(r, enc.Prefer) {
 		if _, ok := enc.writerPools[encName]; !ok {
 			continue // encoding not offered
@@ -189,6 +189,9 @@ func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 			if stripped != etag || len(etags) > 1 {
 				r.Header["If-None-Match"] = []string{stripped}
 			}
+			if stripped != etag {
+				validated = etag
+			}
 		}
 
 		break
@@ -197,6 +200,7 @@ func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 	// wrap even when no encoding was negotiated so eligible identity responses
 	// still carry Vary: Accept-Encoding for shared caches
 	w = enc.openResponseWriter(encodingName, w, r.Method == http.MethodConnect)
+	w.(*responseWriter).validated = validated
 	defer w.(*responseWriter).Close()
 
 	err := next.ServeHTTP(w, r)
@@ -267,6 +271,10 @@ type responseWriter struct {
 	incremental  bool
 	isConnect    bool
 	disabled     bool // disable encoding for this response
+
+	// validated holds the client's If-None-Match value when it carried
+	// tags for the encoded representation, before the suffix was stripped
+	validated string
 }
 
 // WriteHeader stores the status to write when the time comes
@@ -289,6 +297,18 @@ func (rw *responseWriter) WriteHeader(status int) {
 	// header in the responseWriter.init() method but that is only called if we are writing a response body
 	if status == http.StatusNotModified && !httpguts.HeaderValuesContainsToken(h["Vary"], "Accept-Encoding") {
 		h["Vary"] = append(h["Vary"], "Accept-Encoding")
+	}
+
+	// a 304 must carry the ETag that a 200 would have sent (RFC 9110 section 15.4.5);
+	// the upstream handler only knows its own ETag, so when the client validated
+	// the encoded representation, add the suffix back
+	if status == http.StatusNotModified && rw.validated != "" {
+		if etag := firstValue(h["Etag"]); etag != "" && !strings.HasPrefix(etag, "W/") {
+			encoded := strings.TrimSuffix(etag, `"`) + "-" + rw.encodingName + `"`
+			if strings.Contains(rw.validated, encoded) {
+				h["Etag"] = []string{encoded}
+			}
+		}
 	}
 
 	// write status immediately if status is 2xx and the request is CONNECT
