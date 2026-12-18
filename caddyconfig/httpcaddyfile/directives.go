@@ -610,6 +610,12 @@ func (sb serverBlock) hostsFromKeys(loggerMode bool) []string {
 	return sblockHosts
 }
 
+func (sb serverBlock) hasDirective(dir string) bool {
+	return slices.ContainsFunc(sb.block.Segments, func(s caddyfile.Segment) bool {
+		return s.Directive() == dir
+	})
+}
+
 func (sb serverBlock) hostsFromKeysNotHTTP(httpPort string) []string {
 	// ensure each entry in our list is unique
 	hostMap := make(map[string]struct{})
