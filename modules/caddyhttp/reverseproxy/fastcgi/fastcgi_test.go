@@ -665,3 +665,42 @@ func TestBuildEnvEscapedPathCannotSelectAnotherScript(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildEnvEscapedPathCannotSelectAnotherScriptAfterRewrite(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		original           string
+		rewritten          string
+		wantErr            bool
+		expectedScriptName string
+	}{
+		{original: "/dirindex/x%2f..%2f..%2fuploads%2fshell.php", rewritten: "/uploads/shell.php", wantErr: true},
+		{original: "/public/tool.php%2f..%2f..%2fadmin%2ftool.php", rewritten: "/admin/tool.php", wantErr: true},
+		{original: "/search/a%2fb", rewritten: "/index.php", expectedScriptName: "/index.php"},
+		{original: "/some%20route", rewritten: "/index.php", expectedScriptName: "/index.php"},
+	} {
+		t.Run(tc.original, func(t *testing.T) {
+			orig := httptest.NewRequest(http.MethodGet, tc.original, nil)
+			r := orig.Clone(orig.Context())
+			r.URL.Path = tc.rewritten
+			r.URL.RawPath = ""
+
+			ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+			ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+			ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *orig)
+
+			tr := Transport{Root: t.TempDir(), SplitPath: []string{".php"}}
+			env, err := tr.buildEnv(r.WithContext(ctx))
+			if !tc.wantErr {
+				require.NoError(t, err)
+				assert.Equal(t, tc.expectedScriptName, env["SCRIPT_NAME"])
+				return
+			}
+
+			var herr caddyhttp.HandlerError
+			require.ErrorAs(t, err, &herr)
+			assert.Equal(t, http.StatusBadRequest, herr.StatusCode)
+		})
+	}
+}
