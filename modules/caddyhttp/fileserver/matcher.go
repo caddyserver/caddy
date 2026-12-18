@@ -451,6 +451,9 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 		var globResults []string
 		if runtime.GOOS == "windows" {
 			globResults = []string{fullPattern} // precious Windows
+		} else if !strings.ContainsAny(fullPattern, `*?[\`) {
+			// fs.Glob would stat a literal path, and each policy stats its candidates anyway
+			globResults = []string{fullPattern}
 		} else {
 			globResults, err = fs.Glob(fileSystem, fullPattern)
 			if err != nil {
