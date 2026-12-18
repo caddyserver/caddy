@@ -451,6 +451,20 @@ type Server struct {
 	connContextFuncs []func(ctx context.Context, c net.Conn) context.Context
 	onShutdownFuncs  []func()
 	onStopFuncs      []func(context.Context) error // TODO: Experimental (Nov. 2023)
+
+	// serveWG tracks active HTTP/1 and HTTP/2 Serve accept loops so stopServer
+	// can close listeners and wait for Serve to exit before draining new
+	// connections and calling http.Server.Shutdown.
+	serveWG sync.WaitGroup
+
+	// newConns tracks connections accepted by this server that have not yet
+	// reached ServeHTTP, been hijacked, or closed. Holding Shutdown until they
+	// advance prevents net/http's shuttingDown check after readRequest and
+	// HTTP/2's early GOAWAY(LastStreamID=0) from dropping fresh connections.
+	newConnsCount atomic.Int64
+	newConnsMu    sync.Mutex
+	newConns      map[net.Conn]time.Time
+	newConnsCh    chan struct{}
 }
 
 // aliasPrefixRule pairs a canonical allowed prefix (underscore- or
@@ -597,6 +611,7 @@ var (
 
 // ServeHTTP is the entry point for all HTTP requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.markConnActive(r)
 	start := time.Now()
 
 	// Opaque URIs have no routable path but can override the serialized target
@@ -1324,6 +1339,132 @@ func (s *Server) RegisterOnShutdown(f func()) {
 // EXPERIMENTAL: Subject to change or removal.
 func (s *Server) RegisterOnStop(f func(context.Context) error) {
 	s.onStopFuncs = append(s.onStopFuncs, f)
+}
+
+type rawConnCtxKeyType struct{}
+
+var rawConnCtxKey = rawConnCtxKeyType{}
+
+// newConnDrainTimeout caps how long shutdown waits for accepted connections
+// before calling http.Server.Shutdown, matching net/http's 5s StateNew window.
+const newConnDrainTimeout = 5 * time.Second
+
+// serveStopTimeout caps how long stopServer waits for Serve accept loops to
+// exit before releasing startedShutdown, so a listener whose Close does not
+// wake Accept cannot wedge config reloads and rawCfgMu indefinitely.
+var serveStopTimeout = 5 * time.Second
+
+func (s *Server) waitServeLoops(ctx context.Context) bool {
+	if s == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		s.serveWG.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(serveStopTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (s *Server) trackConnState(conn net.Conn, state http.ConnState) {
+	if s == nil || conn == nil {
+		return
+	}
+	s.newConnsMu.Lock()
+	defer s.newConnsMu.Unlock()
+	switch state {
+	case http.StateNew:
+		if s.newConns == nil {
+			s.newConns = make(map[net.Conn]time.Time)
+		}
+		if _, exists := s.newConns[conn]; !exists {
+			s.newConns[conn] = time.Now()
+			s.newConnsCount.Add(1)
+		}
+	case http.StateHijacked, http.StateClosed:
+		s.untrackNewConnLocked(conn)
+	}
+}
+
+func (s *Server) markConnActive(r *http.Request) {
+	if s == nil || r == nil || s.newConnsCount.Load() == 0 {
+		return
+	}
+	conn, ok := r.Context().Value(rawConnCtxKey).(net.Conn)
+	if !ok || conn == nil {
+		return
+	}
+	s.newConnsMu.Lock()
+	s.untrackNewConnLocked(conn)
+	s.newConnsMu.Unlock()
+}
+
+func (s *Server) untrackNewConnLocked(conn net.Conn) {
+	if len(s.newConns) == 0 {
+		return
+	}
+	if _, ok := s.newConns[conn]; !ok {
+		return
+	}
+	delete(s.newConns, conn)
+	s.newConnsCount.Add(-1)
+	if len(s.newConns) == 0 && s.newConnsCh != nil {
+		close(s.newConnsCh)
+		s.newConnsCh = nil
+	}
+}
+
+func (s *Server) waitNewConns(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	for {
+		s.newConnsMu.Lock()
+		now := time.Now()
+		var nextDeadline time.Time
+		for conn, acceptedAt := range s.newConns {
+			deadline := acceptedAt.Add(newConnDrainTimeout)
+			if !deadline.After(now) {
+				delete(s.newConns, conn)
+				s.newConnsCount.Add(-1)
+				continue
+			}
+			if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
+				nextDeadline = deadline
+			}
+		}
+		if len(s.newConns) == 0 {
+			s.newConnsMu.Unlock()
+			return
+		}
+		ch := s.newConnsCh
+		if ch == nil {
+			ch = make(chan struct{})
+			s.newConnsCh = ch
+		}
+		s.newConnsMu.Unlock()
+
+		timer := time.NewTimer(time.Until(nextDeadline))
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 // HTTPErrorConfig determines how to handle errors
