@@ -74,6 +74,12 @@ type CertKeyFilePair struct {
 	// Can be useful when you want to select a particular
 	// certificate when there may be multiple valid candidates.
 	Tags []string `json:"tags,omitempty"`
+
+	// If true, the certificate and key files are watched for
+	// changes, and the certificate is reloaded into the cache
+	// when the files change, without requiring a config reload.
+	// The directories containing the files are watched.
+	Watch bool `json:"watch,omitempty"`
 }
 
 // LoadCertificates returns the certificates to be loaded by fl.
