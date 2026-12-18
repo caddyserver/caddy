@@ -158,6 +158,13 @@ func (h CopyResponseHeadersHandler) ServeHTTP(rw http.ResponseWriter, req *http.
 	src := hrc.response.Header.Clone()
 	stripHopByHopHeaders(src)
 
+	// Content-Length measures the upstream body, which any later handler in
+	// this handle_response route is free to replace, so copying it declares
+	// a length this response may never write. Drop it and let the response
+	// writer size whatever body is actually written; copy_response restores
+	// the upstream value when it is the handler writing the upstream body.
+	src.Del("Content-Length")
+
 	for field, values := range src {
 		// Check the include list first, skip
 		// the header if it's _not_ in this list.

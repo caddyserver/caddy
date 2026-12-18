@@ -56,10 +56,7 @@ func TestCopyResponseHeadersStripsHopByHop(t *testing.T) {
 		return h
 	}
 
-	// The replacement body is the same length as the upstream body.
-	// copy_response_headers also copies Content-Length, and a shorter
-	// body makes the client report unexpected EOF. X-Replaced shows
-	// that static_response ran.
+	// X-Replaced shows that static_response ran.
 	const replaced = `{"handler":"static_response","body":"from-upstream","headers":{"X-Replaced":["yes"]}}`
 	cases := []struct {
 		name        string
@@ -179,5 +176,86 @@ func TestCopyResponseHeadersStripLeavesUpstreamHeader(t *testing.T) {
 	}
 	if got := res.Header.Get("Connection"); got != "close, X-Hop" {
 		t.Errorf("upstream Connection = %q, want it unchanged", got)
+	}
+}
+
+// TestCopyResponseHeadersDropsContentLength checks that copy_response_headers
+// does not declare the upstream body's length for a body that another handler
+// in the same handle_response route writes. Content-Length described the
+// upstream body, so copying it truncates a longer replacement at the upstream
+// length and makes a shorter or empty one end mid-body.
+func TestCopyResponseHeadersDropsContentLength(t *testing.T) {
+	const upstreamBody = "THIS-IS-THE-LONG-UPSTREAM-BODY-1234567890"
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream", "kept")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, upstreamBody)
+	}))
+	t.Cleanup(backend.Close)
+
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	t.Cleanup(cancel)
+
+	for _, tc := range []struct {
+		name    string
+		replace string
+	}{
+		{name: "shorter replacement", replace: "SHORT"},
+		{name: "longer replacement", replace: upstreamBody + "-AND-THEN-SOME-MORE"},
+		{name: "bodyless replacement", replace: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			static, err := json.Marshal(map[string]any{
+				"handler": "static_response",
+				"body":    tc.replace,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			route := caddyhttp.Route{HandlersRaw: []json.RawMessage{
+				json.RawMessage(`{"handler":"copy_response_headers"}`),
+				static,
+			}}
+			if err := route.ProvisionHandlers(ctx, nil); err != nil {
+				t.Fatalf("provision handle_response: %v", err)
+			}
+			h := minimalHandler(0, &Upstream{Host: new(Host), Dial: backend.Listener.Addr().String()})
+			h.HandleResponse = []caddyhttp.ResponseHandler{{
+				Routes: caddyhttp.RouteList{route},
+			}}
+
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				err := h.ServeHTTP(w, prepareTestRequest(r), caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+					return nil
+				}))
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+				}
+			}))
+			t.Cleanup(front.Close)
+
+			resp, err := front.Client().Get(front.URL)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, body = %q", resp.StatusCode, body)
+			}
+			if string(body) != tc.replace {
+				t.Errorf("body = %q, want %q", body, tc.replace)
+			}
+			if resp.ContentLength != int64(len(tc.replace)) {
+				t.Errorf("Content-Length = %d, want %d", resp.ContentLength, len(tc.replace))
+			}
+			if got := resp.Header.Get("X-Upstream"); got != "kept" {
+				t.Errorf("X-Upstream = %q, want kept", got)
+			}
+		})
 	}
 }
