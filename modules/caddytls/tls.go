@@ -144,6 +144,7 @@ type TLS struct {
 	echRotateInterval  time.Duration
 	logger             *zap.Logger
 	events             *caddyevents.App
+	storage            certmagic.Storage
 
 	serverNames   map[string]serverNameRegistration
 	serverNamesMu *sync.Mutex
@@ -152,6 +153,7 @@ type TLS struct {
 	// and hashes of manually-loaded certificates
 	// (managing's value is an optional issuer key, for distinction)
 	managing, loaded map[string]string
+	loadedCerts      map[string]Certificate
 }
 
 // CaddyModule returns the Caddy module information.
@@ -171,8 +173,10 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	t.events = eventsAppIface.(*caddyevents.App)
 	t.ctx = ctx
 	t.logger = ctx.Logger()
+	t.storage = ctx.Storage()
 	repl := caddy.NewReplacer()
 	t.managing, t.loaded = make(map[string]string), make(map[string]string)
+	t.loadedCerts = make(map[string]Certificate)
 	t.serverNames = make(map[string]serverNameRegistration)
 	t.serverNamesMu = new(sync.Mutex)
 
@@ -253,18 +257,7 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	// provision so that other apps (such as http) can know which
 	// certificates have been manually loaded, and also so that
 	// commands like validate can be a better test
-	certCacheMu.RLock()
-	magic := certmagic.New(certCache, certmagic.Config{
-		Storage:        ctx.Storage(),
-		Logger:         t.logger,
-		OnEvent:        t.onEvent,
-		ShouldEmitFunc: t.events.ShouldEmit,
-		OCSP: certmagic.OCSPConfig{
-			DisableStapling: t.DisableOCSPStapling,
-		},
-		DisableStorageCheck: t.DisableStorageCheck,
-	})
-	certCacheMu.RUnlock()
+	magic := t.newCertMagicConfig()
 	for _, loader := range t.certificateLoaders {
 		certs, err := loader.LoadCertificates()
 		if err != nil {
@@ -276,6 +269,14 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 				return fmt.Errorf("caching unmanaged certificate: %v", err)
 			}
 			t.loaded[hash] = ""
+			existing := t.loadedCerts[hash]
+			existing.Certificate = cert.Certificate
+			for _, tag := range cert.Tags {
+				if !slices.Contains(existing.Tags, tag) {
+					existing.Tags = append(existing.Tags, tag)
+				}
+			}
+			t.loadedCerts[hash] = existing
 		}
 	}
 
@@ -529,57 +530,7 @@ func (t *TLS) Cleanup() error {
 	// being managed or loaded by the new config; if there is no more TLS app running,
 	// then stop cert maintenance and let the cert cache be GC'ed
 	if nextTLS, err := caddy.ActiveContext().AppIfConfigured("tls"); err == nil && nextTLS != nil {
-		nextTLSApp := nextTLS.(*TLS)
-
-		// compute which certificates were managed or loaded into the cert cache by this
-		// app instance (which is being stopped) that are not managed or loaded by the
-		// new app instance (which just started), and remove them from the cache
-		var noLongerManaged []certmagic.SubjectIssuer
-		var noLongerLoaded []string
-		reManage := make(map[string]struct{})
-		for subj, currentIssuerKey := range t.managing {
-			// It's a bit nuanced: managed certs can sometimes be different enough that we have to
-			// swap them out for a different one, even if they are for the same subject/domain.
-			// We consider "private" certs (internal CA/locally-trusted/etc) to be significantly
-			// distinct from "public" certs (production CAs/globally-trusted/etc) because of the
-			// implications when it comes to actual deployments: switching between an internal CA
-			// and a production CA, for example, is quite significant. Switching from one public CA
-			// to another, however, is not, and for our purposes we consider those to be the same.
-			// Anyway, if the next TLS app does not manage a cert for this name at all, definitely
-			// remove it from the cache. But if it does, and it's not the same kind of issuer/CA
-			// as we have, also remove it, so that it can swap it out for the right one.
-			if nextIssuerKey, ok := nextTLSApp.managing[subj]; !ok || nextIssuerKey != currentIssuerKey {
-				// next app is not managing a cert for this domain at all or is using a different issuer, so remove it
-				noLongerManaged = append(noLongerManaged, certmagic.SubjectIssuer{Subject: subj, IssuerKey: currentIssuerKey})
-
-				// then, if the next app is managing a cert for this name, but with a different issuer, re-manage it
-				if ok && nextIssuerKey != currentIssuerKey {
-					reManage[subj] = struct{}{}
-				}
-			}
-		}
-		for hash := range t.loaded {
-			if _, ok := nextTLSApp.loaded[hash]; !ok {
-				noLongerLoaded = append(noLongerLoaded, hash)
-			}
-		}
-
-		// remove the certs
-		certCacheMu.RLock()
-		certCache.RemoveManaged(noLongerManaged)
-		certCache.Remove(noLongerLoaded)
-		certCacheMu.RUnlock()
-
-		// give the new TLS app a "kick" to manage certs that it is configured for
-		// with its own configuration instead of the one we just evicted
-		if err := nextTLSApp.Manage(reManage); err != nil {
-			if c := t.logger.Check(zapcore.ErrorLevel, "re-managing unloaded certificates with new config"); c != nil {
-				c.Write(
-					zap.Strings("subjects", internal.MaxSizeSubjectsListForLog(reManage, 1000)),
-					zap.Error(err),
-				)
-			}
-		}
+		t.cleanupCertCache(nextTLS.(*TLS))
 	} else {
 		// no more TLS app running, so delete in-memory cert cache, if it was created yet
 		certCacheMu.RLock()
@@ -594,6 +545,99 @@ func (t *TLS) Cleanup() error {
 	}
 
 	return nil
+}
+
+func (t *TLS) newCertMagicConfig() *certmagic.Config {
+	var onEvent func(context.Context, string, map[string]any) error
+	var shouldEmit func(string) bool
+	if t.events != nil {
+		onEvent = t.onEvent
+		shouldEmit = t.events.ShouldEmit
+	}
+	certCacheMu.RLock()
+	defer certCacheMu.RUnlock()
+	return certmagic.New(certCache, certmagic.Config{
+		Storage:        t.storage,
+		Logger:         t.logger,
+		OnEvent:        onEvent,
+		ShouldEmitFunc: shouldEmit,
+		OCSP: certmagic.OCSPConfig{
+			DisableStapling: t.DisableOCSPStapling,
+		},
+		DisableStorageCheck: t.DisableStorageCheck,
+	})
+}
+
+func (t *TLS) cleanupCertCache(nextTLSApp *TLS) {
+	// compute which certificates were managed or loaded into the cert cache by this
+	// app instance (which is being stopped) that are not managed or loaded by the
+	// new app instance (which just started), and remove them from the cache
+	var noLongerManaged []certmagic.SubjectIssuer
+	var noLongerLoaded []string
+	var retagged []string
+	reManage := make(map[string]struct{})
+	for subj, currentIssuerKey := range t.managing {
+		if nextIssuerKey, ok := nextTLSApp.managing[subj]; !ok || nextIssuerKey != currentIssuerKey {
+			noLongerManaged = append(noLongerManaged, certmagic.SubjectIssuer{Subject: subj, IssuerKey: currentIssuerKey})
+			if ok && nextIssuerKey != currentIssuerKey {
+				reManage[subj] = struct{}{}
+			}
+		}
+	}
+	for hash := range t.loaded {
+		nextCert, ok := nextTLSApp.loadedCerts[hash]
+		if !ok {
+			noLongerLoaded = append(noLongerLoaded, hash)
+			continue
+		}
+		if !certTagsEqual(t.loadedCerts[hash].Tags, nextCert.Tags) {
+			retagged = append(retagged, hash)
+		}
+	}
+
+	// remove the certs
+	certCacheMu.RLock()
+	certCache.RemoveManaged(noLongerManaged)
+	certCache.Remove(noLongerLoaded)
+	if len(retagged) > 0 {
+		certCache.Remove(retagged)
+	}
+	certCacheMu.RUnlock()
+
+	if len(retagged) > 0 {
+		nextMagic := nextTLSApp.newCertMagicConfig()
+		for _, hash := range retagged {
+			nextCert := nextTLSApp.loadedCerts[hash]
+			if _, err := nextMagic.CacheUnmanagedTLSCertificate(nextTLSApp.ctx, nextCert.Certificate, nextCert.Tags); err != nil {
+				if c := t.logger.Check(zapcore.ErrorLevel, "re-caching reloaded certificate with updated tags"); c != nil {
+					c.Write(zap.String("hash", hash), zap.Error(err))
+				}
+			}
+		}
+	}
+
+	// give the new TLS app a "kick" to manage certs that it is configured for
+	// with its own configuration instead of the one we just evicted
+	if err := nextTLSApp.Manage(reManage); err != nil {
+		if c := t.logger.Check(zapcore.ErrorLevel, "re-managing unloaded certificates with new config"); c != nil {
+			c.Write(
+				zap.Strings("subjects", internal.MaxSizeSubjectsListForLog(reManage, 1000)),
+				zap.Error(err),
+			)
+		}
+	}
+}
+
+func certTagsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, tag := range a {
+		if !slices.Contains(b, tag) {
+			return false
+		}
+	}
+	return true
 }
 
 // Manage immediately begins managing subjects according to the
