@@ -173,6 +173,11 @@ func (ca *CA) Provision(ctx caddy.Context, id string, log *zap.Logger) error {
 		}
 
 		interCertChain, interKey, err = ca.loadOrGenIntermediate(rootCert, rootKey)
+		if err == nil {
+			// Renew before publishing the CA. PKI.Start also renews, but
+			// apps start in map order, so tls can sign a leaf first.
+			interCertChain, interKey, err = ca.renewIntermediateIfNeeded(rootCert, rootKey, interCertChain, interKey)
+		}
 	}
 	if err != nil {
 		return err
