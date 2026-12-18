@@ -1239,6 +1239,21 @@ func TestResolveImportGlob(t *testing.T) {
 	}
 }
 
+func TestImportSnippetStartingWithBlockAtTopLevelDoesNotPanic(t *testing.T) {
+	p := testParser(`
+		(s) {
+			{block}
+			respond "ok"
+		}
+
+		import s
+	`)
+	_, err := p.parseAll()
+	if err != nil {
+		t.Fatalf("unexpected parse error for {block} outside a site block: %v", err)
+	}
+}
+
 func testParser(input string) parser {
 	return parser{Dispenser: NewTestDispenser(input)}
 }
