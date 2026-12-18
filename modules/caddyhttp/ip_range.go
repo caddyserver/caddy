@@ -110,7 +110,7 @@ func CIDRExpressionToPrefix(expr string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, fmt.Errorf("parsing CIDR expression: '%s': %v", expr, err)
 		}
-		return prefix, nil
+		return unmapPrefix(prefix), nil
 	}
 
 	// Otherwise it's likely a single IP address
@@ -118,8 +118,13 @@ func CIDRExpressionToPrefix(expr string) (netip.Prefix, error) {
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("invalid IP address: '%s': %v", expr, err)
 	}
+	parsed = parsed.Unmap()
 	prefix := netip.PrefixFrom(parsed, parsed.BitLen())
 	return prefix, nil
+}
+
+func unmapPrefix(p netip.Prefix) netip.Prefix {
+	return internal.UnmapPrefix(p)
 }
 
 // Interface guards

@@ -215,6 +215,16 @@ func TestRemoteIPMatcher(t *testing.T) {
 			input:     "127.0.0.3:12345",
 			expect:    false,
 		},
+		{
+			ranges: []string{"127.0.0.1"},
+			input:  "[::ffff:127.0.0.1]:12345",
+			expect: true,
+		},
+		{
+			notRanges: []string{"127.0.0.1"},
+			input:     "[::ffff:127.0.0.1]:12345",
+			expect:    false,
+		},
 	} {
 		matcher := MatchRemoteIP{Ranges: tc.ranges, NotRanges: tc.notRanges}
 		err := matcher.Provision(ctx)
@@ -285,6 +295,11 @@ func TestLocalIPMatcher(t *testing.T) {
 			ranges: []string{"127.0.0.2"},
 			input:  "127.0.0.300",
 			expect: false,
+		},
+		{
+			ranges: []string{"127.0.0.2"},
+			input:  "[::ffff:127.0.0.2]:12345",
+			expect: true,
 		},
 	} {
 		matcher := MatchLocalIP{Ranges: tc.ranges}

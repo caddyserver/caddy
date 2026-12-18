@@ -297,6 +297,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				if err != nil {
 					return host, true // not an IP address
 				}
+				addr = addr.Unmap()
 				// extract the bits from the end of the placeholder (start after "/") then split on ","
 				bitsBoth := key[strings.Index(key, "/")+1:]
 				ipv4BitsStr, ipv6BitsStr, cutOK := strings.Cut(bitsBoth, ",")
