@@ -1027,6 +1027,7 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 		if b, ok := req.Body.(*bodyReadCloser); ok && b.body == nil {
 			req.ContentLength = readBytes
 			req.Header["Content-Length"] = []string{strconv.FormatInt(req.ContentLength, 10)}
+			req.TransferEncoding = nil
 		}
 	}
 
