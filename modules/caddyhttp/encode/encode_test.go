@@ -1,13 +1,19 @@
 package encode
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -508,5 +514,288 @@ func TestServeHTTPMultipleAcceptEncodingLines(t *testing.T) {
 	}
 	if ce := w.Header().Get("Content-Encoding"); ce != "br" {
 		t.Errorf("expected Content-Encoding br, got %q", ce)
+	}
+}
+
+type passthroughEncoder struct {
+	w io.Writer
+}
+
+func (e *passthroughEncoder) Write(p []byte) (int, error) { return e.w.Write(p) }
+func (e *passthroughEncoder) Close() error                { return nil }
+func (e *passthroughEncoder) Reset(w io.Writer)           { e.w = w }
+func (e *passthroughEncoder) Flush() error                { return nil }
+
+type statusCaptureWriter struct {
+	header   http.Header
+	statuses []int
+	body     bytes.Buffer
+}
+
+func (w *statusCaptureWriter) Header() http.Header { return w.header }
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.statuses = append(w.statuses, code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	return w.body.Write(p)
+}
+
+func TestInformationalResponsesNotDuplicated(t *testing.T) {
+	errBoom := errors.New("handler failed")
+
+	for _, tc := range []struct {
+		name         string
+		next         caddyhttp.HandlerFunc
+		wantErr      error
+		wantStatuses []int
+		wantEncoding string
+		wantBody     string
+	}{
+		{
+			name: "103 followed by implicit body write",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				w.Header().Add("Link", "</app.css>; rel=preload; as=style")
+				w.WriteHeader(http.StatusEarlyHints)
+				_, err := w.Write([]byte("hello world"))
+				return err
+			},
+			wantStatuses: []int{http.StatusEarlyHints},
+			wantEncoding: "br",
+			wantBody:     "hello world",
+		},
+		{
+			name: "103 followed by empty return",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.WriteHeader(http.StatusEarlyHints)
+				return nil
+			},
+			wantStatuses: []int{http.StatusEarlyHints},
+		},
+		{
+			name: "multiple 103 followed by implicit body write",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusEarlyHints)
+				_, err := w.Write([]byte("hello world"))
+				return err
+			},
+			wantStatuses: []int{http.StatusEarlyHints, http.StatusEarlyHints},
+			wantEncoding: "br",
+			wantBody:     "hello world",
+		},
+		{
+			name: "103 followed by explicit 200",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusOK)
+				_, err := w.Write([]byte("hello world"))
+				return err
+			},
+			wantStatuses: []int{http.StatusEarlyHints, http.StatusOK},
+			wantEncoding: "br",
+			wantBody:     "hello world",
+		},
+		{
+			name: "103 followed by 101 switching protocols",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				_, err := w.Write([]byte("raw upgrade bytes"))
+				return err
+			},
+			wantStatuses: []int{http.StatusEarlyHints, http.StatusSwitchingProtocols},
+			wantBody:     "raw upgrade bytes",
+		},
+		{
+			name: "101 switching protocols is terminal and unencoded",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusOK)
+				_, err := w.Write([]byte("raw upgrade bytes"))
+				return err
+			},
+			wantStatuses: []int{http.StatusSwitchingProtocols},
+			wantBody:     "raw upgrade bytes",
+		},
+		{
+			name: "101 switching protocols without body is not replayed on close",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				return nil
+			},
+			wantStatuses: []int{http.StatusSwitchingProtocols},
+		},
+		{
+			name: "103 followed by handler error does not replay 103",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.WriteHeader(http.StatusEarlyHints)
+				return errBoom
+			},
+			wantErr:      errBoom,
+			wantStatuses: []int{http.StatusEarlyHints},
+		},
+		{
+			name: "buffered final status ignores later 103, 101, and final statuses",
+			next: func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, err := w.Write([]byte("hello world"))
+				return err
+			},
+			wantStatuses: []int{http.StatusCreated},
+			wantEncoding: "br",
+			wantBody:     "hello world",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := new(Encode)
+			enc.MinLength = 1
+			enc.writerPools = map[string]*sync.Pool{
+				"br": {New: func() any { return new(passthroughEncoder) }},
+			}
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+			if err := enc.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("Accept-Encoding", "br")
+			w := &statusCaptureWriter{header: make(http.Header)}
+
+			err := enc.ServeHTTP(w, r, tc.next)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ServeHTTP() error = %v, want %v", err, tc.wantErr)
+			}
+			if !slices.Equal(w.statuses, tc.wantStatuses) {
+				t.Errorf("WriteHeader statuses = %v, want %v", w.statuses, tc.wantStatuses)
+			}
+			if got := w.Header().Get("Content-Encoding"); got != tc.wantEncoding {
+				t.Errorf("Content-Encoding = %q, want %q", got, tc.wantEncoding)
+			}
+			if w.body.String() != tc.wantBody {
+				t.Errorf("body = %q, want %q", w.body.String(), tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestInformationalResponseWireNotDuplicated(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		minLength    int
+		writeBody    bool
+		wantEncoding string
+		wantBody     string
+	}{
+		{
+			name:      "unencoded body",
+			minLength: 1024,
+			writeBody: true,
+			wantBody:  "hello world",
+		},
+		{
+			name:         "encoded body",
+			minLength:    1,
+			writeBody:    true,
+			wantEncoding: "br",
+			wantBody:     "hello world",
+		},
+		{
+			name:      "empty body",
+			minLength: 1024,
+			writeBody: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := new(Encode)
+			enc.MinLength = tc.minLength
+			enc.writerPools = map[string]*sync.Pool{
+				"br": {New: func() any { return new(passthroughEncoder) }},
+			}
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+			if err := enc.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+					w.Header().Set("Content-Type", "text/plain")
+					w.Header().Add("Link", "</app.css>; rel=preload; as=style")
+					w.WriteHeader(http.StatusEarlyHints)
+					if tc.writeBody {
+						_, err := w.Write([]byte("hello world"))
+						return err
+					}
+					return nil
+				})
+				if err := enc.ServeHTTP(w, r, next); err != nil {
+					t.Errorf("ServeHTTP() error = %v", err)
+				}
+			}))
+			defer srv.Close()
+
+			addr := strings.TrimPrefix(srv.URL, "http://")
+			conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			req := "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br\r\nConnection: close\r\n\r\n"
+			if _, err := conn.Write([]byte(req)); err != nil {
+				t.Fatal(err)
+			}
+
+			var sb strings.Builder
+			sc := bufio.NewScanner(conn)
+			for sc.Scan() {
+				sb.WriteString(sc.Text())
+				sb.WriteByte('\n')
+			}
+			if err := sc.Err(); err != nil {
+				t.Fatal(err)
+			}
+
+			raw := sb.String()
+			idx103 := strings.Index(raw, "HTTP/1.1 103 Early Hints")
+			idx200 := strings.Index(raw, "HTTP/1.1 200 OK")
+			if got := strings.Count(raw, "HTTP/1.1 103 Early Hints"); got != 1 {
+				t.Errorf("wire contained %d Early Hints blocks, want 1:\n%s", got, raw)
+			}
+			if got := strings.Count(raw, "HTTP/1.1 200 OK"); got != 1 {
+				t.Errorf("wire contained %d final 200 OK responses, want 1:\n%s", got, raw)
+			}
+			if idx103 == -1 || idx200 == -1 || idx103 > idx200 {
+				t.Errorf("expected 103 before 200:\n%s", raw)
+			}
+			if !strings.Contains(raw, "Link: </app.css>; rel=preload; as=style") {
+				t.Errorf("wire missing Link header:\n%s", raw)
+			}
+			if tc.wantEncoding != "" && !strings.Contains(raw, "Content-Encoding: "+tc.wantEncoding) {
+				t.Errorf("wire missing Content-Encoding %q:\n%s", tc.wantEncoding, raw)
+			}
+			if tc.wantEncoding == "" && strings.Contains(raw, "Content-Encoding:") {
+				t.Errorf("unexpected Content-Encoding header:\n%s", raw)
+			}
+			if tc.wantBody != "" && !strings.Contains(raw, tc.wantBody) {
+				t.Errorf("wire missing body %q:\n%s", tc.wantBody, raw)
+			}
+		})
 	}
 }
