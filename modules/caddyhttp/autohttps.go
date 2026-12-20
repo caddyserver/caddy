@@ -866,14 +866,14 @@ func (app *App) fillInACMEIssuer(acmeIssuer *caddytls.ACMEIssuer) error {
 // first, then our servers would fail to bind to them,
 // which would be bad, since CertMagic's bindings are
 // temporary and don't serve the user's sites!).
-func (app *App) automaticHTTPSPhase2() error {
-	if len(app.allCertDomains) == 0 {
+func (app *App) automaticHTTPSPhase2(manage func() error) error {
+	if manage == nil {
 		return nil
 	}
 	app.logger.Info("enabling automatic TLS certificate management",
 		zap.Strings("domains", internal.MaxSizeSubjectsListForLog(app.allCertDomains, 1000)),
 	)
-	err := app.tlsApp.Manage(app.allCertDomains)
+	err := manage()
 	if err != nil {
 		return fmt.Errorf("managing certificates for %d domains: %s", len(app.allCertDomains), err)
 	}

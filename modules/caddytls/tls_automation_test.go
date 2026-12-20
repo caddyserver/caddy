@@ -174,3 +174,39 @@ func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {
 	}
 	return tlsApp
 }
+
+// TestPrepareManagement checks that phase 2 uses the names selected before
+// serving, including the explicit automation override for wildcard coverage.
+func TestPrepareManagement(t *testing.T) {
+	// On-demand management records the names without starting issuance.
+	ap := &AutomationPolicy{magic: &certmagic.Config{OnDemand: new(certmagic.OnDemandConfig)}}
+	tlsApp := &TLS{
+		Automation:    &AutomationConfig{Policies: []*AutomationPolicy{ap}},
+		managing:      make(map[string]string),
+		automateNames: map[string]struct{}{"explicit.example.test": {}},
+	}
+	subjects := map[string]struct{}{
+		"*.example.test":        {},
+		"covered.example.test":  {},
+		"explicit.example.test": {},
+		"other.test":            {},
+	}
+	manage := tlsApp.PrepareManagement(subjects)
+	if len(tlsApp.managing) != 0 {
+		t.Fatal("preparation started certificate management")
+	}
+
+	// Discard the original input to catch regrouping during phase 2.
+	clear(subjects)
+	if err := manage(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"*.example.test", "explicit.example.test", "other.test"} {
+		if _, ok := tlsApp.managing[name]; !ok {
+			t.Errorf("missing managed name %q", name)
+		}
+	}
+	if _, ok := tlsApp.managing["covered.example.test"]; ok {
+		t.Error("wildcard-covered name was managed separately")
+	}
+}

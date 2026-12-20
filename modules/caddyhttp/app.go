@@ -484,6 +484,13 @@ func (app *App) Start() error {
 	// routed to ERROR so they remain visible at the default log level (#7923)
 	serverLogger := serverErrorLogger(app.logger.Named("stdlib"))
 
+	// Socket-activated listeners may already have TLS handshakes queued.
+	// Announce names before serving, but defer ACME work until phase 2.
+	var manage func() error
+	if len(app.allCertDomains) > 0 {
+		manage = app.tlsApp.PrepareManagement(app.allCertDomains)
+	}
+
 	for srvName, srv := range app.Servers {
 		srv.server = &http.Server{
 			ReadTimeout:       time.Duration(srv.ReadTimeout),
@@ -677,7 +684,7 @@ func (app *App) Start() error {
 
 	// finish automatic HTTPS by finally beginning
 	// certificate management
-	err := app.automaticHTTPSPhase2()
+	err := app.automaticHTTPSPhase2(manage)
 	if err != nil {
 		return fmt.Errorf("finalizing automatic HTTPS: %v", err)
 	}

@@ -603,6 +603,21 @@ func (t *TLS) Cleanup() error {
 // certain config parameters (with lots of subjects, computing
 // wildcard coverage over a slice can be highly inefficient).
 func (t *TLS) Manage(subjects map[string]struct{}) error {
+	return t.manage(t.namesByPolicy(subjects))
+}
+
+// PrepareManagement announces the certificates that will be managed so
+// handshakes can wait for their initial load. Call the returned function
+// once the listeners are serving to start management with the same groups.
+func (t *TLS) PrepareManagement(subjects map[string]struct{}) func() error {
+	groups := t.namesByPolicy(subjects)
+	for ap, names := range groups {
+		ap.magic.ExpectNames(names)
+	}
+	return func() error { return t.manage(groups) }
+}
+
+func (t *TLS) namesByPolicy(subjects map[string]struct{}) map[*AutomationPolicy][]string {
 	// for a large number of names, we can be more memory-efficient
 	// by making only one certmagic.Config for all the names that
 	// use that config, rather than calling ManageAsync once for
@@ -623,6 +638,10 @@ func (t *TLS) Manage(subjects map[string]struct{}) error {
 		policyToNames[ap] = append(policyToNames[ap], subj)
 	}
 
+	return policyToNames
+}
+
+func (t *TLS) manage(policyToNames map[*AutomationPolicy][]string) error {
 	// now that names are grouped by policy, we can simply make one
 	// certmagic.Config for each (potentially large) group of names
 	// and call ManageAsync just once for the whole batch
