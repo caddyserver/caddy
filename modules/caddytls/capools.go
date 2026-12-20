@@ -621,7 +621,7 @@ func (t *TLSConfig) makeTLSClientConfig(ctx caddy.Context) (*tls.Config, error) 
 	cfg.ServerName = repl.ReplaceKnown(t.ServerName, "")
 
 	// throw all security out the window
-	cfg.InsecureSkipVerify = t.InsecureSkipVerify
+	cfg.InsecureSkipVerify = t.InsecureSkipVerify //nolint:gosec // value is the operator's insecure_skip_verify setting
 
 	// only return a config if it's not empty
 	if reflect.DeepEqual(cfg, new(tls.Config)) {
