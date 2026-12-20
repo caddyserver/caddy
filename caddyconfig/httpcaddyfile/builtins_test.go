@@ -210,6 +210,18 @@ func TestRedirDirectiveSyntax(t *testing.T) {
 			expectError: false,
 		},
 		{
+			input: `:8080 {
+				redir /old.html /new.html permanent extra
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				redir /old.html /new.html 301 permanent
+			}`,
+			expectError: true,
+		},
+		{
 			// this is now allowed so a Location header
 			// can be written and consumed by JS
 			// in the case of XHR requests

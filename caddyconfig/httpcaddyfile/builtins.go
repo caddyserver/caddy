@@ -720,6 +720,12 @@ func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 		code = h.Val()
 	}
 
+	// there is no fourth argument; a stray token is a mistake in the config,
+	// not something to silently drop
+	if h.NextArg() {
+		return nil, h.Errf("unexpected extra argument: %s", h.Val())
+	}
+
 	var body string
 	var hdr http.Header
 	switch code {
