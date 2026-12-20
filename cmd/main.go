@@ -417,15 +417,16 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			return nil, fmt.Errorf("invalid value on line %d: whitespace before value: '%s'", lineNumber, val)
 		}
 
-		// remove any trailing comment after value
-		if commentStart, _, found := strings.Cut(val, "#"); found {
-			val = strings.TrimRight(commentStart, " \t")
+		// remove any trailing comment after value; a '#' that appears inside
+		// a quoted value is part of the value, not the start of a comment
+		if i := indexUnquotedHash(val); i >= 0 {
+			val = strings.TrimRight(val[:i], " \t")
 		}
 
 		// quoted value: support newlines
 		if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, "'") {
 			quote := string(val[0])
-			for !strings.HasSuffix(line, quote) || strings.HasSuffix(line, `\`+quote) {
+			for !strings.HasSuffix(val, quote) || strings.HasSuffix(val, `\`+quote) {
 				val = strings.ReplaceAll(val, `\`+quote, quote)
 				if !scanner.Scan() {
 					break
@@ -446,6 +447,30 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 	}
 
 	return envMap, nil
+}
+
+// indexUnquotedHash returns the index of the first '#' in val that is not
+// inside a single- or double-quoted section, or -1 if there is none.
+func indexUnquotedHash(val string) int {
+	var quote byte
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(val) {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '#':
+			return i
+		}
+	}
+	return -1
 }
 
 func printEnvironment() {

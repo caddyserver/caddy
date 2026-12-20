@@ -154,6 +154,24 @@ here"
 				"OTHER_KEY":  "Some Value",
 			},
 		},
+		{
+			input: `
+				KEY=value
+				HASH_IN_DOUBLE_QUOTES="abc#123"
+				HASH_IN_SINGLE_QUOTES='x # y'
+				QUOTED_THEN_COMMENT="quoted value" # trailing comment
+				UNQUOTED_WITH_COMMENT=plain#comment
+				OTHER_KEY=Some Value
+			`,
+			expect: map[string]string{
+				"KEY":                   "value",
+				"HASH_IN_DOUBLE_QUOTES": "abc#123",
+				"HASH_IN_SINGLE_QUOTES": "x # y",
+				"QUOTED_THEN_COMMENT":   "quoted value",
+				"UNQUOTED_WITH_COMMENT": "plain",
+				"OTHER_KEY":             "Some Value",
+			},
+		},
 	} {
 		actual, err := parseEnvFile(strings.NewReader(tc.input))
 		if err != nil && !tc.shouldErr {
