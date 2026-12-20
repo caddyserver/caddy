@@ -417,26 +417,26 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			return nil, fmt.Errorf("invalid value on line %d: whitespace before value: '%s'", lineNumber, val)
 		}
 
-		// remove any trailing comment after value; a '#' that appears inside
-		// a quoted value is part of the value, not the start of a comment
-		if i := indexUnquotedHash(val); i >= 0 {
-			val = strings.TrimRight(val[:i], " \t")
-		}
-
-		// quoted value: support newlines
+		// Only a leading quote starts a quoted value.
 		if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, "'") {
-			quote := string(val[0])
-			for !strings.HasSuffix(val, quote) || strings.HasSuffix(val, `\`+quote) {
-				val = strings.ReplaceAll(val, `\`+quote, quote)
+			quote := val[0]
+			startLine := lineNumber
+			var value strings.Builder
+			val = val[1:]
+			for !appendEnvLine(&value, val, quote) {
 				if !scanner.Scan() {
-					break
+					if err := scanner.Err(); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("unterminated quoted value starting on line %d", startLine)
 				}
 				lineNumber++
-				line = strings.ReplaceAll(scanner.Text(), `\`+quote, quote)
-				val += "\n" + line
+				value.WriteByte('\n')
+				val = scanner.Text()
 			}
-			val = strings.TrimPrefix(val, quote)
-			val = strings.TrimSuffix(val, quote)
+			val = value.String()
+		} else if before, _, found := strings.Cut(val, "#"); found {
+			val = strings.TrimRight(before, " \t")
 		}
 
 		envMap[key] = val
@@ -449,28 +449,28 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 	return envMap, nil
 }
 
-// indexUnquotedHash returns the index of the first '#' in val that is not
-// inside a single- or double-quoted section, or -1 if there is none.
-func indexUnquotedHash(val string) int {
-	var quote byte
-	for i := 0; i < len(val); i++ {
-		c := val[i]
-		if quote != 0 {
-			if c == '\\' && i+1 < len(val) {
+// appendEnvLine appends one line of a quoted value and reports whether
+// it found the closing quote, optionally followed by a comment.
+func appendEnvLine(value *strings.Builder, line string, quote byte) bool {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			if i+1 < len(line) {
 				i++
-			} else if c == quote {
-				quote = 0
+				// Only unescape the matching quote. Preserve backslash pairs.
+				if line[i] != quote {
+					value.WriteByte('\\')
+				}
 			}
-			continue
+		case quote:
+			rest := strings.TrimLeft(line[i+1:], " \t")
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return true
+			}
 		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '#':
-			return i
-		}
+		value.WriteByte(line[i])
 	}
-	return -1
+	return false
 }
 
 func printEnvironment() {
