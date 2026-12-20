@@ -669,7 +669,7 @@ func TestBuildEnvEscapedPathCannotSelectAnotherScript(t *testing.T) {
 func TestBuildEnvRootPlaceholderDotSegments(t *testing.T) {
 	t.Parallel()
 
-	root := filepath.FromSlash("/srv/tenants")
+	root := filepath.Join(t.TempDir(), "tenants")
 	for tenant, want := range map[string]string{
 		"a":          filepath.Join(root, "a"),
 		"a/b":        filepath.Join(root, "a", "b"),
