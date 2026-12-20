@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
@@ -579,5 +580,57 @@ func TestConnectionPolicyProtocolDefaults(t *testing.T) {
 				t.Fatalf("got min=%x max=%x, want min=%x max=%x", got.MinVersion, got.MaxVersion, tc.min, tc.max)
 			}
 		})
+	}
+}
+
+func TestConnectionPoliciesTLSConfigRegistersECHServerNames(t *testing.T) {
+	ctx, err := caddy.ProvisionContext(&caddy.Config{
+		AppsRaw: caddy.ModuleMap{
+			"tls": json.RawMessage(`{}`),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tlsAppIface, err := ctx.App("tls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsApp := tlsAppIface.(*TLS)
+	tlsApp.EncryptedClientHello = &ECH{
+		configsMu: new(sync.RWMutex),
+		configs: map[string][]echConfig{
+			"outer.example.com": {{ConfigID: 1}},
+		},
+	}
+
+	policy := sniPolicy("example.com", "Example.Net")
+	var nilSNI *MatchServerName
+	programmatic := &ConnectionPolicy{
+		matchers: []ConnectionMatcher{
+			nilSNI,
+			MatchServerName{"programmatic.example.org"},
+		},
+		ALPN: []string{"h2"},
+	}
+	policies := ConnectionPolicies{policy, programmatic}
+	if err := policies.Provision(ctx); err != nil {
+		t.Fatalf("provisioning policies: %v", err)
+	}
+	if _, ok := policy.matchers[0].(*MatchServerName); !ok {
+		t.Fatalf("expected provisioned SNI matcher to be *MatchServerName, got %T", policy.matchers[0])
+	}
+
+	_ = policies.TLSConfig(ctx)
+
+	got := tlsApp.alpnValuesForServerNames([]string{"example.com", "example.net", "programmatic.example.org"})
+	want := map[string][]string{
+		"example.com":              {"h2", "http/1.1"},
+		"example.net":              {"h2", "http/1.1"},
+		"programmatic.example.org": {"h2"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("registered ECH ALPN values = %#v, want %#v", got, want)
 	}
 }

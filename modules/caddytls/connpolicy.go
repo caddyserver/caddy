@@ -113,15 +113,8 @@ func (cp ConnectionPolicies) TLSConfig(ctx caddy.Context) *tls.Config {
 	indexLoop:
 		for i, p := range cp {
 			for _, m := range p.matchers {
-				// provisioned matchers are pointers, but a value may be used
-				// when policies are built programmatically, so accept both
-				var sni MatchServerName
-				switch v := m.(type) {
-				case *MatchServerName:
-					sni = *v
-				case MatchServerName:
-					sni = v
-				default:
+				sni, ok := matchServerName(m)
+				if !ok {
 					continue
 				}
 				if slices.ContainsFunc(sni, func(name string) bool {
@@ -183,7 +176,7 @@ func (cp ConnectionPolicies) TLSConfig(ctx caddy.Context) *tls.Config {
 				for _, p := range cp {
 					var echNames []string
 					for _, m := range p.matchers {
-						if sni, ok := m.(MatchServerName); ok {
+						if sni, ok := matchServerName(m); ok {
 							for _, name := range sni {
 								finalName := strings.ToLower(repl.ReplaceAll(name, ""))
 								echNames = append(echNames, finalName)
@@ -213,6 +206,22 @@ func (cp ConnectionPolicies) TLSConfig(ctx caddy.Context) *tls.Config {
 	}
 
 	return tlsCfg
+}
+
+// matchServerName extracts a MatchServerName from m whether it is stored as a
+// pointer (from provisioning) or a value (from programmatic construction).
+func matchServerName(m ConnectionMatcher) (MatchServerName, bool) {
+	switch v := m.(type) {
+	case *MatchServerName:
+		if v == nil {
+			return nil, false
+		}
+		return *v, true
+	case MatchServerName:
+		return v, true
+	default:
+		return nil, false
+	}
 }
 
 // policiesInOrder yields the policies of cp at the indices in a and b, both of
