@@ -33,6 +33,68 @@ func TestParseEnvFileComments(t *testing.T) {
 	}
 }
 
+func TestParseEnvFileSyntax(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"BOM and CRLF", "\ufeff# header\r\nKEY = value\r\n", "value"},
+		{"export whitespace", "\texport  \t KEY\t=\t '  value  ' # note", "  value  "},
+		{"empty", "KEY =  # empty", ""},
+		{"equals", "KEY=a=b==", "a=b=="},
+		{"duplicate", "KEY=first\nKEY=last", "last"},
+		{"literal", "KEY=" + `"$VAR ${VAR} $(command) \n"`, `$VAR ${VAR} $(command) \n`},
+		{"multiline spaces", "KEY = \"a  \r\n\r\n  b\" # note", "a  \n\n  b"},
+		{"escaped single quote", `KEY='don\'t # "trim"'`, `don't # "trim"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseEnvFile(strings.NewReader(tc.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if val, ok := got["KEY"]; !ok || val != tc.want || len(got) != 1 {
+				t.Errorf("got %q, want KEY=%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseEnvFileErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, location string
+	}{
+		{"missing equals", "secret", "line 3"},
+		{"empty key", " =secret", "line 3"},
+		{"tab in key", "bad\tsecret=value", "line 3"},
+		{"unterminated", "KEY='secret\nmore", "line 3"},
+		{"trailing text", "KEY=\"abc\nxyz\" secret\nNEXT=ok", "line 4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseEnvFile(strings.NewReader("A='one\ntwo'\n" + tc.input))
+			if got != nil || err == nil || !strings.Contains(err.Error(), tc.location) || strings.Contains(err.Error(), "secret") {
+				t.Errorf("got %q, %v; want a redacted error on %s and no assignments", got, err, tc.location)
+			}
+		})
+	}
+}
+
+func FuzzParseEnvFile(f *testing.F) {
+	for _, seed := range []string{"", "a#b", "a\n\nb", `a\"b`, " \t "} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		if len(value) > 16000 || strings.Contains(value, "\r") {
+			t.Skip()
+		}
+		// Keep backslashes literal by separating them from quotes.
+		value = strings.ReplaceAll(value, `\`, `\x`)
+		input := `KEY="` + strings.ReplaceAll(value, `"`, `\"`) + "\" # note\nNEXT=ok"
+		got, err := parseEnvFile(strings.NewReader(input))
+		if err != nil || got["KEY"] != value || got["NEXT"] != "ok" {
+			t.Fatalf("got %q, %v for %q", got, err, input)
+		}
+	})
+}
+
 func TestParseEnvFileUnterminatedQuote(t *testing.T) {
 	for _, input := range []string{"KEY=\"", "KEY='open\nNEXT=ok", "KEY=\"escaped\\\""} {
 		if _, err := parseEnvFile(strings.NewReader(input)); err == nil {
@@ -173,7 +235,7 @@ here"
 				WHITESPACE=   foo 
 				OTHER_KEY=Some Value
 			`,
-			shouldErr: true,
+			expect: map[string]string{"KEY": "value", "WHITESPACE": "foo", "OTHER_KEY": "Some Value"},
 		},
 		{
 			input: `

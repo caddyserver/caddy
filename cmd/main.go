@@ -378,52 +378,44 @@ func loadEnvFromFile(envFile string) error {
 	return nil
 }
 
-// parseEnvFile parses an env file from KEY=VALUE format.
-// It's pretty naive. Limited value quotation is supported,
-// but variable and command expansions are not supported.
+// parseEnvFile reads KEY=VALUE assignments with optional export prefixes.
+// Spaces and tabs around '=' are ignored. Outside quoted values, '#' starts
+// a comment. Values are literal (no expansion), and the last assignment wins.
 func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 	envMap := make(map[string]string)
-
 	scanner := bufio.NewScanner(envInput)
 	var lineNumber int
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
 		lineNumber++
-
-		// skip empty lines and lines starting with comment
+		line := scanner.Text()
+		if lineNumber == 1 {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
+		// Trailing spaces may belong to a multiline quoted value.
+		line = strings.TrimLeft(line, " \t")
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
-		// split line into key and value
-		before, after, isCut := strings.Cut(line, "=")
-		if !isCut {
-			return nil, fmt.Errorf("can't parse line %d; line should be in KEY=VALUE format", lineNumber)
+		key, val, err := splitEnvAssignment(line, lineNumber)
+		if err != nil {
+			return nil, err
 		}
-		key, val := before, after
-
-		// sometimes keys are prefixed by "export " so file can be sourced in bash; ignore it here
-		key = strings.TrimPrefix(key, "export ")
-
-		// validate key and value
-		if key == "" {
-			return nil, fmt.Errorf("missing or empty key on line %d", lineNumber)
-		}
-		if strings.Contains(key, " ") {
-			return nil, fmt.Errorf("invalid key on line %d: contains whitespace: %s", lineNumber, key)
-		}
-		if strings.HasPrefix(val, " ") || strings.HasPrefix(val, "\t") {
-			return nil, fmt.Errorf("invalid value on line %d: whitespace before value: '%s'", lineNumber, val)
-		}
-
-		// Only a leading quote starts a quoted value.
 		if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, "'") {
 			quote := val[0]
 			startLine := lineNumber
 			var value strings.Builder
 			val = val[1:]
-			for !appendEnvLine(&value, val, quote) {
+			for {
+				rest, closed := appendEnvLine(&value, val, quote)
+				if closed {
+					rest = strings.TrimLeft(rest, " \t")
+					if rest != "" && !strings.HasPrefix(rest, "#") {
+						return nil, fmt.Errorf("unexpected text after closing quote on line %d", lineNumber)
+					}
+					break
+				}
 				if !scanner.Scan() {
 					if err := scanner.Err(); err != nil {
 						return nil, err
@@ -435,23 +427,43 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 				val = scanner.Text()
 			}
 			val = value.String()
-		} else if before, _, found := strings.Cut(val, "#"); found {
-			val = strings.TrimRight(before, " \t")
+		} else {
+			val, _, _ = strings.Cut(val, "#")
+			val = strings.TrimRight(val, " \t")
 		}
-
 		envMap[key] = val
 	}
 
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-
 	return envMap, nil
 }
 
-// appendEnvLine appends one line of a quoted value and reports whether
-// it found the closing quote, optionally followed by a comment.
-func appendEnvLine(value *strings.Builder, line string, quote byte) bool {
+// splitEnvAssignment leaves trailing whitespace intact for quoted values.
+// Avoid including the input in errors since it may contain secrets.
+func splitEnvAssignment(line string, lineNumber int) (string, string, error) {
+	key, val, found := strings.Cut(line, "=")
+	if !found {
+		return "", "", fmt.Errorf("expected KEY=VALUE on line %d", lineNumber)
+	}
+	if strings.HasPrefix(key, "export ") || strings.HasPrefix(key, "export\t") {
+		key = strings.TrimLeft(key[len("export"):], " \t")
+	}
+	key = strings.TrimRight(key, " \t")
+	if key == "" {
+		return "", "", fmt.Errorf("missing key on line %d", lineNumber)
+	}
+	if strings.ContainsAny(key, " \t") {
+		return "", "", fmt.Errorf("whitespace in key on line %d", lineNumber)
+	}
+
+	return key, strings.TrimLeft(val, " \t"), nil
+}
+
+// appendEnvLine appends quoted content and returns any text after the
+// closing quote, reporting whether the quote was found.
+func appendEnvLine(value *strings.Builder, line string, quote byte) (rest string, closed bool) {
 	for i := 0; i < len(line); i++ {
 		switch line[i] {
 		case '\\':
@@ -463,14 +475,11 @@ func appendEnvLine(value *strings.Builder, line string, quote byte) bool {
 				}
 			}
 		case quote:
-			rest := strings.TrimLeft(line[i+1:], " \t")
-			if rest == "" || strings.HasPrefix(rest, "#") {
-				return true
-			}
+			return line[i+1:], true
 		}
 		value.WriteByte(line[i])
 	}
-	return false
+	return "", false
 }
 
 func printEnvironment() {
