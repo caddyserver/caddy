@@ -62,9 +62,12 @@ func (m VarsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 		keyExpanded := repl.ReplaceAll(k, "")
 		if valStr, ok := v.(string); ok {
 			if keyExpanded == "root" {
-				root, err := ExpandRoot(repl, valStr, "")
+				root, err := ExpandRoot(r, valStr, "")
 				if err != nil {
 					return Error(http.StatusBadRequest, err)
+				}
+				if hasParentSegment(root) {
+					r = r.WithContext(context.WithValue(r.Context(), validatedRootKey{}, root))
 				}
 				v = root
 			} else {

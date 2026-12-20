@@ -6,8 +6,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/caddyserver/caddy/v2"
 )
 
 func TestSanitizedPathJoin(t *testing.T) {
@@ -152,7 +150,7 @@ func TestSanitizedPathJoin(t *testing.T) {
 
 func TestExpandRoot(t *testing.T) {
 	t.Setenv("CADDY_TEST_ROOT", "../srv/../app")
-	repl := caddy.NewReplacer()
+	r, repl := newVarsTestRequest(t, "", nil, nil)
 
 	for i, tc := range []struct {
 		root    string
@@ -168,26 +166,26 @@ func TestExpandRoot(t *testing.T) {
 		{root: "/srv/{unknown}", want: "/srv/."},
 		{root: "/srv/../{v}", value: "a", want: "/srv/../a"},
 		{root: "/srv/{v}", value: "..", wantErr: true},
-		{root: "/srv/{v}", value: ".", wantErr: true},
+		{root: "/srv/{v}", value: ".", want: "/srv/."},
 		{root: "/srv/{v}", value: "../etc", wantErr: true},
 		{root: "/srv/{v}", value: "a/../..", wantErr: true},
-		{root: "/srv/{v}", value: "a/.", wantErr: true},
+		{root: "/srv/{v}", value: "a/.", want: "/srv/a/."},
 		{root: "/srv/{v}", value: "/..", wantErr: true},
 		{root: "/srv/{v}", value: []byte(".."), wantErr: true},
 		{root: "/srv/tenant-{v}", value: "/../x", wantErr: true},
 		{root: "{v}", value: "/srv/app", want: "/srv/app"},
-		{root: "{v}", value: "../../app", want: "../../app"},
-		{root: "{v}/public", value: "..", want: "../public"},
+		{root: "{v}", value: "../../app", wantErr: true},
+		{root: "{v}/public", value: "..", wantErr: true},
 		{root: "{v}", value: "/srv/../etc", wantErr: true},
 		{root: "{v}", value: "./..", wantErr: true},
 		{root: "{v}/{v}", value: "..", wantErr: true},
 		{root: "{env.CADDY_TEST_ROOT}/{v}", value: "a", want: "../srv/../app/a"},
 		{root: "/srv/{env.CADDY_TEST_ROOT}", want: "/srv/../srv/../app"},
-		{root: "{http.vars.root}/public", value: "/srv/../app", want: "/srv/../app/public"},
+		{root: "{http.vars.root}/public", value: "/srv/../app", wantErr: true},
 	} {
 		repl.Set("v", tc.value)
 		repl.Set("http.vars.root", tc.value)
-		got, err := ExpandRoot(repl, tc.root, ".")
+		got, err := ExpandRoot(r, tc.root, ".")
 		if tc.wantErr {
 			if err == nil {
 				t.Errorf("Test %d: ExpandRoot(%q) with %q = %q, want error", i, tc.root, tc.value, got)
@@ -207,10 +205,10 @@ func TestExpandRootWindowsDotSegments(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows trims trailing dots and spaces")
 	}
-	repl := caddy.NewReplacer()
-	for _, value := range []string{"...", ".. ", ". ", `a\..`, `..\x`} {
+	r, repl := newVarsTestRequest(t, "", nil, nil)
+	for _, value := range []string{"...", ".. ", `a\..`, `..\x`} {
 		repl.Set("v", value)
-		if got, err := ExpandRoot(repl, "C:/srv/{v}", "."); err == nil {
+		if got, err := ExpandRoot(r, "C:/srv/{v}", "."); err == nil {
 			t.Errorf("ExpandRoot with %q = %q, want error", value, got)
 		}
 	}

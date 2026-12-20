@@ -676,7 +676,7 @@ func TestBuildEnvRootPlaceholderDotSegments(t *testing.T) {
 		"..":         "",
 		"../private": "",
 		"a/../..":    "",
-		".":          "",
+		".":          root,
 	} {
 		t.Run(tenant, func(t *testing.T) {
 			t.Parallel()

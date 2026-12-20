@@ -158,6 +158,7 @@ func TestMatchVarsREDoesNotExpandResolvedValues(t *testing.T) {
 		})
 	}
 }
+
 // TestVarsMatchersTreatErrorsByType verifies the error handling split in the
 // vars matchers: only the request-body limit marker aborts request handling,
 // while unrelated errors are matched on their text exactly like before.
@@ -223,4 +224,51 @@ func TestVarsMatchersTreatErrorsByType(t *testing.T) {
 			t.Error("no regexp match should happen when the marker aborts")
 		}
 	})
+}
+
+func TestVarsRootExpansion(t *testing.T) {
+	t.Setenv("CADDY_TEST_ROOT", "../app")
+	for _, tc := range []struct {
+		name, base, root, want string
+	}{
+		{"literal root", "", "../app", "../app"},
+		{"environment root", "", "{env.CADDY_TEST_ROOT}", "../app"},
+		{"literal variable", "../app", "{http.vars.base}/public", ""},
+		{"header variable", "{http.request.header.X-Base}", "{http.vars.base}", ""},
+		{"nested variable", "{http.request.header.X-Base}", "{http.vars.alias}/public", ""},
+		{"environment via variable", "{env.CADDY_TEST_ROOT}", "{http.vars.base}", ""},
+		{"current directory", "./app", "{http.vars.alias}/public", "./app/public"},
+		{"ordinary variable", "app", "{http.vars.base}/public", "app/public"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := newVarsTestRequest(t, "", http.Header{"X-Base": {"../app"}}, nil)
+			next := HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })
+			for _, m := range []VarsMiddleware{{"base": tc.base}, {"alias": "{http.vars.base}"}} {
+				if err := m.ServeHTTP(nil, r, next); err != nil {
+					t.Fatal(err)
+				}
+			}
+			called := false
+			err := (VarsMiddleware{"root": tc.root}).ServeHTTP(nil, r, HandlerFunc(func(_ http.ResponseWriter, r *http.Request) error {
+				called = true
+				got, err := ExpandRoot(r, "{http.vars.root}", ".")
+				if err != nil || got != tc.want {
+					t.Errorf("got %q, %v; want %q", got, err, tc.want)
+				}
+				SetVar(r.Context(), "root", "../other")
+				if _, err := ExpandRoot(r, "{http.vars.root}", "."); err == nil {
+					t.Error("accepted unchecked replacement root")
+				}
+				return nil
+			}))
+			if tc.want == "" {
+				var herr HandlerError
+				if called || !errors.As(err, &herr) || herr.StatusCode != http.StatusBadRequest {
+					t.Fatalf("expected rejection before next handler, got %v", err)
+				}
+			} else if !called || err != nil {
+				t.Fatalf("expected next handler, got %v", err)
+			}
+		})
+	}
 }

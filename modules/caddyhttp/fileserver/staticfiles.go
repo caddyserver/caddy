@@ -303,7 +303,7 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 	filesToHide := fsrv.transformHidePaths(repl)
 
-	root, err := caddyhttp.ExpandRoot(repl, fsrv.Root, ".")
+	root, err := caddyhttp.ExpandRoot(r, fsrv.Root, ".")
 	if err != nil {
 		return caddyhttp.Error(http.StatusBadRequest, err)
 	}
