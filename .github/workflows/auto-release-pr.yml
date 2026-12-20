@@ -1,14 +1,11 @@
 name: Release Proposal Approval Tracker
 
-# pull_request_target (instead of pull_request) runs in the context of the
-# base branch, so runs for fork PRs don't sit waiting for workflow approval
-# and expire. That's safe here because these jobs never check out or run
-# code from the PR: the only checkout is of the base branch, for the shared
-# release proposal script.
 on:
   pull_request_review:
     types: [submitted, dismissed]
-  pull_request_target:
+  # Release proposals originate in this repository, so the tracker needs
+  # no privileged event for fork PRs.
+  pull_request:
     types: [labeled, unlabeled, synchronize, closed]
 
 permissions:
