@@ -344,3 +344,50 @@ func TestAutomationPolicyImplicitTailscaleManagersOnlyCatchAll(t *testing.T) {
 		t.Fatal("expected catch-all manager policy to remain outside tailscale-only special case")
 	}
 }
+
+func TestAutomationPolicyLoadBeforePermission(t *testing.T) {
+	const name = "managed.example.com"
+	for _, tc := range []struct {
+		name                              string
+		first, stored, managerOnly, allow bool
+		wantCert                          bool
+		wantCalls, wantIssues             int
+	}{
+		{name: "permission first", stored: true, wantCalls: 1},
+		{name: "storage first", stored: true, first: true, wantCert: true},
+		{name: "deny miss", first: true, wantCalls: 1},
+		{name: "allow miss", first: true, allow: true, wantCert: true, wantCalls: 1, wantIssues: 1},
+		{name: "manager miss cannot load", first: true, stored: true, managerOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := newAutomationTestIssuer(t, "test-issuer")
+			ap := AutomationPolicy{OnDemand: true, Issuers: []certmagic.Issuer{issuer}}
+			perm := &automationTestPermission{err: ErrPermissionDenied}
+			if tc.allow {
+				perm.err = nil
+			}
+			ond := &OnDemandConfig{LoadBeforePermission: tc.first, permission: perm}
+			if tc.managerOnly {
+				ond.permission = nil
+				ap.OnDemand = false
+				ap.hadExplicitManagers = true
+				ap.Managers = []certmagic.Manager{automationTestManager(func(context.Context, *tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil })}
+			}
+			cfg := automationTestConfig(t, &ap, &AutomationConfig{OnDemand: ond})
+			if tc.stored {
+				if err := cfg.ObtainCertSync(t.Context(), name); err != nil {
+					t.Fatal(err)
+				}
+				issuer.calls = 0
+			}
+			cert, err := automationTestGetCertificate(cfg, name)
+			hasCert := cert != nil && len(cert.Certificate) > 0
+			if (err == nil) != tc.wantCert || hasCert != tc.wantCert {
+				t.Fatalf("got certificate=%v, err=%v", hasCert, err)
+			}
+			if perm.calls != tc.wantCalls || issuer.calls != tc.wantIssues {
+				t.Fatalf("permission calls=%d, issuer calls=%d", perm.calls, issuer.calls)
+			}
+		})
+	}
+}

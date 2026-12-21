@@ -45,9 +45,15 @@ type OnDemandConfig struct {
 	// Deprecated. WILL BE REMOVED SOON. Use 'permission' instead with the `http` module.
 	Ask string `json:"ask,omitempty"`
 
+	// Try loading existing certificates from storage before asking permission.
+	// Only issuance and renewal require permission in this mode. This allows
+	// serving stored certificates even for names the module would deny, and
+	// exposes storage to lookups for arbitrary server names.
+	LoadBeforePermission bool `json:"load_before_permission,omitempty"`
+
 	// REQUIRED. A module that will determine whether a
 	// certificate is allowed to be loaded from storage
-	// or obtained from an issuer on demand.
+	// or obtained from an issuer on demand, subject to LoadBeforePermission.
 	PermissionRaw json.RawMessage `json:"permission,omitempty" caddy:"namespace=tls.permission inline_key=module"`
 	permission    OnDemandPermission
 }

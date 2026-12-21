@@ -291,3 +291,34 @@ func TestMergeACMEIssuers(t *testing.T) {
 		t.Fatalf("expected base roots to remain unchanged, got %v", base.TrustedRootsPEMFiles)
 	}
 }
+
+func TestOnDemandLoadBeforePermission(t *testing.T) {
+	for _, tc := range []struct {
+		body             string
+		enabled, invalid bool
+	}{
+		{"ask http://localhost/ask", false, false},
+		{"load_before_permission\nask http://localhost/ask", true, false},
+		{"ask http://localhost/ask\nload_before_permission", true, false},
+		{"permission http http://localhost/ask\nload_before_permission", true, false},
+		{"load_before_permission", false, true},
+		{"ask http://localhost/ask\nload_before_permission yes", false, true},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			opt, err := parseOptOnDemand(caddyfile.NewTestDispenser("on_demand_tls {\n"+tc.body+"\n}"), nil)
+			if tc.invalid {
+				if err == nil {
+					t.Error("expected invalid config")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			ond := opt.(*caddytls.OnDemandConfig)
+			if ond.LoadBeforePermission != tc.enabled || ond.PermissionRaw == nil {
+				t.Fatalf("unexpected config: %+v", ond)
+			}
+		})
+	}
+}
