@@ -3,9 +3,14 @@ package caddycmd
 import (
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
 )
 
 func TestParseEnvFileComments(t *testing.T) {
@@ -401,4 +406,73 @@ func Test_isCaddyfile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// watchTestApp reports its label each time a config containing it is started.
+type watchTestApp struct {
+	Label string `json:"label"`
+}
+
+var watchTestAppStarted = make(chan string, 10)
+
+func (watchTestApp) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "watch_test",
+		New: func() caddy.Module { return new(watchTestApp) },
+	}
+}
+
+func (a *watchTestApp) Start() error {
+	watchTestAppStarted <- a.Label
+	return nil
+}
+
+func (*watchTestApp) Stop() error { return nil }
+
+func TestWatchConfigFileKeepsWatchingAfterLoadError(t *testing.T) {
+	caddy.RegisterModule(watchTestApp{})
+	t.Cleanup(func() { _ = caddy.Stop() })
+
+	configFile := filepath.Join(t.TempDir(), "caddy.json")
+	writeConfig := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(configFile, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configWithLabel := func(label string) string {
+		return `{"admin": {"disabled": true, "config": {"persist": false}}, "apps": {"watch_test": {"label": "` + label + `"}}}`
+	}
+	expectReload := func(label string) {
+		t.Helper()
+		select {
+		case got := <-watchTestAppStarted:
+			if got != label {
+				t.Fatalf("expected config %q to be loaded, got %q", label, got)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("config %q was not loaded", label)
+		}
+	}
+
+	writeConfig(configWithLabel("initial"))
+	go watchConfigFile(configFile, "")
+	time.Sleep(500 * time.Millisecond) // let the watcher read the initial config
+
+	writeConfig(configWithLabel("first"))
+	expectReload("first")
+
+	// an invalid config must not end the watcher
+	writeConfig(`{"admin": `)
+	time.Sleep(2500 * time.Millisecond) // more than one polling interval
+	writeConfig(configWithLabel("second"))
+	expectReload("second")
+
+	// neither must a missing file; editors may briefly remove it when saving
+	if err := os.Remove(configFile); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	writeConfig(configWithLabel("third"))
+	expectReload("third")
 }
