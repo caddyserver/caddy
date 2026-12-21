@@ -1,10 +1,17 @@
 package caddytls
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/caddyserver/certmagic"
 	"go.uber.org/zap"
+
+	"github.com/caddyserver/caddy/v2"
 )
 
 func TestAutomationPolicyIDNIssuerSelection(t *testing.T) {
@@ -173,4 +180,46 @@ func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {
 		ap.magic.ShouldEmitFunc = func(string) bool { return false }
 	}
 	return tlsApp
+}
+
+// The deprecated ask endpoint must be set up before automation
+// policies, since those check if there's a permission module.
+func TestAskEndpointProtectsAutomationPolicies(t *testing.T) {
+	for _, loadBeforePermission := range []bool{false, true} {
+		t.Run(fmt.Sprintf("load_before_permission=%t", loadBeforePermission), func(t *testing.T) {
+			var asked atomic.Int32
+			ask := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				asked.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer ask.Close()
+
+			ctx, err := caddy.ProvisionContext(new(caddy.Config))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tlsApp := &TLS{Automation: &AutomationConfig{
+				OnDemand: &OnDemandConfig{Ask: ask.URL, LoadBeforePermission: loadBeforePermission},
+				Policies: []*AutomationPolicy{
+					{SubjectsRaw: []string{"managed.example.com"}, OnDemand: true},
+					{OnDemand: true}, // not allowed without permission module
+				},
+			}}
+			if err := tlsApp.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for i, ap := range tlsApp.Automation.Policies {
+				ond := ap.magic.OnDemand
+				if ond.LoadBeforeDecision != loadBeforePermission {
+					t.Errorf("policy %d: got LoadBeforeDecision=%t", i, ond.LoadBeforeDecision)
+				}
+				if err := ond.DecisionFunc(t.Context(), "managed.example.com"); !errors.Is(err, ErrPermissionDenied) {
+					t.Errorf("policy %d: got error %v, want %v", i, err, ErrPermissionDenied)
+				}
+			}
+			if n := asked.Load(); n != 2 {
+				t.Errorf("endpoint was asked %d times, want 2", n)
+			}
+		})
+	}
 }
