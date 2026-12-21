@@ -645,3 +645,160 @@ func TestServeHTTPFilesystemRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestPreferPrecompressedWithoutBase(t *testing.T) {
+	root := t.TempDir()
+	helloGZ := gzipBytes(t, []byte("hello compressed world"))
+	if err := os.WriteFile(filepath.Join(root, "hello.txt.gz"), helloGZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "secret.txt.gz"), gzipBytes(t, []byte("secret")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	indexGZ := gzipBytes(t, []byte("<h1>index</h1>"))
+	if err := os.WriteFile(filepath.Join(root, "dir", "index.html.gz"), indexGZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	newReq := func(method, target, acceptEncoding string) *http.Request {
+		r := httptest.NewRequest(method, target, nil)
+		if acceptEncoding != "" {
+			r.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		reqCtx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+		reqCtx = context.WithValue(reqCtx, caddyhttp.OriginalRequestCtxKey, *r)
+		return r.WithContext(reqCtx)
+	}
+
+	newServer := func(prefer bool, canonical *bool, passThru bool) *FileServer {
+		fsrv := &FileServer{
+			Root:                root,
+			Hide:                []string{"secret.txt"},
+			CanonicalURIs:       canonical,
+			PassThru:            passThru,
+			PrecompressedOrder:  []string{"gzip"},
+			PreferPrecompressed: prefer,
+		}
+		ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+		t.Cleanup(cancel)
+		if err := fsrv.Provision(ctx); err != nil {
+			t.Fatal(err)
+		}
+		fsrv.precompressors = map[string]encode.Precompressed{
+			"gzip": testPrecompressed{encoding: "gzip", suffix: ".gz"},
+		}
+		return fsrv
+	}
+
+	t.Run("disabled by default returns 404 without base file", func(t *testing.T) {
+		fsrv := newServer(false, nil, false)
+		w := httptest.NewRecorder()
+		err := fsrv.ServeHTTP(w, newReq(http.MethodGet, "/hello.txt", "gzip"), nil)
+		if he, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || he.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404, got %v", err)
+		}
+	})
+
+	t.Run("serves precompressed file without base file", func(t *testing.T) {
+		fsrv := newServer(true, nil, false)
+		w := httptest.NewRecorder()
+		if err := fsrv.ServeHTTP(w, newReq(http.MethodGet, "/hello.txt", "gzip"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("Content-Encoding = %q, want gzip", got)
+		}
+		if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+			t.Fatalf("Content-Type = %q, want text/plain*", got)
+		}
+		if got := w.Header().Get("Content-Length"); got != fmt.Sprintf("%d", len(helloGZ)) {
+			t.Fatalf("Content-Length = %q, want %d", got, len(helloGZ))
+		}
+		if !bytes.Equal(w.Body.Bytes(), helloGZ) {
+			t.Fatalf("body mismatch")
+		}
+	})
+
+	t.Run("head and range requests", func(t *testing.T) {
+		fsrv := newServer(true, nil, false)
+
+		hw := httptest.NewRecorder()
+		if err := fsrv.ServeHTTP(hw, newReq(http.MethodHead, "/hello.txt", "gzip"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if hw.Code != http.StatusOK || hw.Body.Len() != 0 {
+			t.Fatalf("HEAD status=%d bodyLen=%d", hw.Code, hw.Body.Len())
+		}
+
+		rr := newReq(http.MethodGet, "/hello.txt", "gzip")
+		rr.Header.Set("Range", "bytes=0-3")
+		rw := httptest.NewRecorder()
+		if err := fsrv.ServeHTTP(rw, rr, nil); err != nil {
+			t.Fatal(err)
+		}
+		if rw.Code != http.StatusPartialContent || !bytes.Equal(rw.Body.Bytes(), helloGZ[:4]) {
+			t.Fatalf("Range status=%d body=%x want %x", rw.Code, rw.Body.Bytes(), helloGZ[:4])
+		}
+	})
+
+	t.Run("unaccepted encoding returns 404 or falls through", func(t *testing.T) {
+		fsrv := newServer(true, nil, false)
+		err := fsrv.ServeHTTP(httptest.NewRecorder(), newReq(http.MethodGet, "/hello.txt", ""), nil)
+		if he, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || he.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404, got %v", err)
+		}
+
+		fsrvPass := newServer(true, nil, true)
+		var called bool
+		next := caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+			called = true
+			return nil
+		})
+		if err := fsrvPass.ServeHTTP(httptest.NewRecorder(), newReq(http.MethodGet, "/hello.txt", "br"), next); err != nil || !called {
+			t.Fatalf("expected pass_thru next call, called=%v err=%v", called, err)
+		}
+	})
+
+	t.Run("directory index and canonical redirect", func(t *testing.T) {
+		fsrv := newServer(true, nil, false)
+
+		wRedir := httptest.NewRecorder()
+		if err := fsrv.ServeHTTP(wRedir, newReq(http.MethodGet, "/dir", "gzip"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if wRedir.Code != http.StatusPermanentRedirect || wRedir.Header().Get("Location") != "/dir/" {
+			t.Fatalf("redirect status=%d loc=%q", wRedir.Code, wRedir.Header().Get("Location"))
+		}
+
+		wIdx := httptest.NewRecorder()
+		if err := fsrv.ServeHTTP(wIdx, newReq(http.MethodGet, "/dir/", "gzip"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if wIdx.Code != http.StatusOK || !bytes.Equal(wIdx.Body.Bytes(), indexGZ) {
+			t.Fatalf("index status=%d body mismatch", wIdx.Code)
+		}
+		if got := wIdx.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+			t.Fatalf("Content-Type = %q, want text/html*", got)
+		}
+	})
+
+	t.Run("respects hidden files and trailing slash", func(t *testing.T) {
+		fsrv := newServer(true, new(bool), false)
+
+		err := fsrv.ServeHTTP(httptest.NewRecorder(), newReq(http.MethodGet, "/secret.txt", "gzip"), nil)
+		if he, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || he.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for hidden file, got %v", err)
+		}
+
+		err = fsrv.ServeHTTP(httptest.NewRecorder(), newReq(http.MethodGet, "/hello.txt/", "gzip"), nil)
+		if he, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || he.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for trailing slash on file, got %v", err)
+		}
+	})
+}
