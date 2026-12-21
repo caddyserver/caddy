@@ -99,6 +99,35 @@ func TestStopPreviousConfigurationGracePeriod(t *testing.T) {
 	}
 }
 
+func TestStopForceClosesConnectionsAfterGracePeriod(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", http2), func(t *testing.T) {
+			app, response, release := appWithPendingResponse(t, http2)
+			defer release()
+			app.GracePeriod = caddy.Duration(50 * time.Millisecond)
+
+			if err := app.stop(false); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := io.ReadAll(response.Body)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("expected connection to be forcefully closed after grace period, but read succeeded")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("connection remained open after grace period expired")
+			}
+		})
+	}
+}
+
 func appWithPendingResponse(t *testing.T, http2 bool) (*App, *http.Response, func()) {
 	t.Helper()
 
