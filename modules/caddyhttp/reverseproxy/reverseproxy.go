@@ -30,6 +30,7 @@ import (
 	"net/netip"
 	"net/textproto"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -629,12 +630,16 @@ func (b *bodyNopCloserIfNotRead) Read(p []byte) (int, error) {
 
 	b.mu.Lock()
 	b.reading--
+	closed := b.closed
 	if n > 0 || (err != nil && err != io.EOF) {
 		b.consumed = true
 	} else if err == io.EOF && !b.consumed {
 		b.empty = true
 	}
 	b.mu.Unlock()
+	if err != nil && err != io.EOF && !closed {
+		return n, &clientBodyReadError{err: err}
+	}
 	return n, err
 }
 
@@ -930,6 +935,14 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	// upstream's health status
 	if term, ok := proxyErr.(terminalError); ok {
 		return true, term.error
+	}
+
+	// if the round trip failed because reading the client's request body
+	// failed (e.g. request_body max_size, read_body_idle timeout, or a
+	// client disconnect), the upstream is not at fault: don't strike its
+	// passive health and don't retry against another upstream
+	if _, ok := errors.AsType[*clientBodyReadError](proxyErr); ok {
+		return true, proxyErr
 	}
 
 	// remember this failure (if enabled); response-based retries
@@ -1985,6 +1998,24 @@ func statusError(err error) error {
 		return caddyhttp.Error(rre.statusCode, err)
 	}
 
+	// errors reading the client's request body are client-side failures,
+	// not upstream errors (see #8510)
+	if bodyErr, ok := errors.AsType[*clientBodyReadError](err); ok {
+		if he, ok := errors.AsType[caddyhttp.HandlerError](bodyErr.err); ok {
+			return caddyhttp.Error(he.StatusCode, bodyErr.err)
+		}
+		if _, ok := errors.AsType[*http.MaxBytesError](bodyErr.err); ok {
+			return caddyhttp.Error(http.StatusRequestEntityTooLarge, err)
+		}
+		if isTimeoutError(bodyErr.err) {
+			return caddyhttp.Error(http.StatusRequestTimeout, err)
+		}
+		if errors.Is(bodyErr.err, context.Canceled) || strings.Contains(bodyErr.err.Error(), "operation was canceled") {
+			return caddyhttp.Error(499, err)
+		}
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
+
 	// errors proxying usually mean there is a problem with the upstream(s)
 	statusCode := http.StatusBadGateway
 
@@ -2007,6 +2038,14 @@ func statusError(err error) error {
 		statusCode = 499
 	}
 	return caddyhttp.Error(statusCode, err)
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
 }
 
 // LoadBalancing has parameters related to load balancing.
@@ -2363,6 +2402,17 @@ func matcherSetReferencesResponse(matcherSet caddyhttp.MatcherSet) bool {
 type terminalError struct{ error }
 
 func (e terminalError) Unwrap() error { return e.error }
+
+// clientBodyReadError wraps a non-EOF error returned while reading the
+// downstream client's request body, allowing the proxy loop and status
+// mapping to distinguish client upload failures from upstream errors.
+type clientBodyReadError struct {
+	err error
+}
+
+func (e *clientBodyReadError) Error() string { return e.err.Error() }
+
+func (e *clientBodyReadError) Unwrap() error { return e.err }
 
 // retryableResponseError is returned when the upstream response matched
 // a retry_match entry, indicating the request should be retried with the
