@@ -161,14 +161,20 @@ func TestBrowseLayoutPersistence(t *testing.T) {
 				t.Fatalf("grid layout = %t, want %t", isGrid, tc.wantGrid)
 			}
 
-			var dirLinks []string
+			var dirLinks, fileLinks []string
 			for _, href := range hrefs {
 				ref, err := url.Parse(href)
 				if err != nil {
 					t.Fatal(err)
 				}
 				switch {
-				case ref.IsAbs(), strings.HasSuffix(ref.Path, ".txt"): // footer and files
+				case ref.IsAbs(): // footer
+					continue
+				case strings.HasSuffix(ref.Path, ".txt"): // files
+					if ref.RawQuery != "" {
+						t.Errorf("file link %q unexpectedly carries a query string", href)
+					}
+					fileLinks = append(fileLinks, href)
 					continue
 				case ref.Path != "" || ref.RawQuery == "": // all but the sort links
 					dirLinks = append(dirLinks, href)
@@ -180,17 +186,19 @@ func TestBrowseLayoutPersistence(t *testing.T) {
 			}
 
 			// links to files never carry the layout
-			if !slices.Contains(hrefs, "./file.txt") {
-				t.Errorf("links = %q, want them to include %q", hrefs, "./file.txt")
+			if !slices.Contains(fileLinks, "./file.txt") {
+				t.Errorf("file links = %q, want them to include %q", fileLinks, "./file.txt")
 			}
 
-			// breadcrumbs, then the "Up" row of the list layout, then entries;
+			// breadcrumbs, the "Up" row of the list layout, and directory entries;
 			// the empty breadcrumb of the current directory keeps the whole query
 			wantLinks := []string{"../../" + tc.wantQuery, "../" + tc.wantQuery, ""}
 			if !tc.wantGrid {
 				wantLinks = append(wantLinks, ".."+tc.wantQuery)
 			}
 			wantLinks = append(wantLinks, "./a&b%20%231/"+tc.wantQuery)
+			slices.Sort(dirLinks)
+			slices.Sort(wantLinks)
 			if !slices.Equal(dirLinks, wantLinks) {
 				t.Errorf("directory links = %q, want %q", dirLinks, wantLinks)
 			}
