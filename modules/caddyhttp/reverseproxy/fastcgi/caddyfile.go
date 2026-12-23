@@ -313,23 +313,30 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 
 	// if the index is turned off, we skip the redirect and try_files
 	if indexFile != "off" {
-		var dirRedir bool
 		dirIndex := "{http.request.uri.path}/" + indexFile
 
 		// if tryFiles wasn't overridden, use a reasonable default
 		if len(tryFiles) == 0 {
 			tryFiles = []string{"{http.request.uri.path}", dirIndex, indexFile}
-			dirRedir = true
-		} else {
-			dirRedir = slices.Contains(tryFiles, dirIndex)
 		}
 
-		if dirRedir {
+		rewriteMatcherSet := caddy.ModuleMap{
+			"file": h.JSON(fileserver.MatchFile{
+				TryFiles:  tryFiles,
+				SplitPath: extensions,
+			}),
+		}
+		rewriteHandler := caddyconfig.JSONModuleObject(rewrite.Rewrite{
+			URI: "{http.matchers.file.relative}",
+		}, "handler", "rewrite", nil)
+		rewriteRoute := caddyhttp.Route{
+			MatcherSetsRaw: []caddy.ModuleMap{rewriteMatcherSet},
+			HandlersRaw:    []json.RawMessage{rewriteHandler},
+		}
+
+		if dirIndexPos := slices.Index(tryFiles, dirIndex); dirIndexPos >= 0 {
 			// route to redirect to canonical path if index PHP file
 			redirMatcherSet := caddy.ModuleMap{
-				"file": h.JSON(fileserver.MatchFile{
-					TryFiles: []string{dirIndex},
-				}),
 				"not": h.JSON(caddyhttp.MatchNot{
 					MatcherSetsRaw: []caddy.ModuleMap{
 						{
@@ -338,7 +345,7 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 					},
 				}),
 			}
-			// The matcher above judges the cleaned request path, so the
+			// The file matcher judges the cleaned request path, so the
 			// Location must not echo the raw original path: a request for
 			// /%2Fevil.com%2F..%2Fsub matches <root>/sub/index.php but would
 			// redirect to //evil.com/../sub/, which browsers resolve to
@@ -355,24 +362,27 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 				HandlersRaw:    []json.RawMessage{caddyconfig.JSONModuleObject(redirHandler, "handler", "static_response", nil)},
 			}
 
-			routes = append(routes, redirRoute)
+			// {path} can't be a file when {path}/index.php exists, so with only
+			// {path} before it, the rewrite's matcher always finds the index and
+			// the redirect can reuse its result instead of looking it up again
+			if dirIndexPos == 1 && tryFiles[0] == "{http.request.uri.path}" {
+				redirMatcherSet["vars"] = h.JSON(caddyhttp.VarsMatcher{
+					"{http.matchers.file.index}": []string{strconv.Itoa(dirIndexPos)},
+				})
+				redirSubroute := caddyhttp.Subroute{Routes: caddyhttp.RouteList{redirRoute}}
+				rewriteRoute.HandlersRaw = []json.RawMessage{
+					caddyconfig.JSONModuleObject(redirSubroute, "handler", "subroute", nil),
+					rewriteHandler,
+				}
+			} else {
+				redirMatcherSet["file"] = h.JSON(fileserver.MatchFile{
+					TryFiles: []string{dirIndex},
+				})
+				routes = append(routes, redirRoute)
+			}
 		}
 
 		// route to rewrite to PHP index file
-		rewriteMatcherSet := caddy.ModuleMap{
-			"file": h.JSON(fileserver.MatchFile{
-				TryFiles:  tryFiles,
-				SplitPath: extensions,
-			}),
-		}
-		rewriteHandler := rewrite.Rewrite{
-			URI: "{http.matchers.file.relative}",
-		}
-		rewriteRoute := caddyhttp.Route{
-			MatcherSetsRaw: []caddy.ModuleMap{rewriteMatcherSet},
-			HandlersRaw:    []json.RawMessage{caddyconfig.JSONModuleObject(rewriteHandler, "handler", "rewrite", nil)},
-		}
-
 		routes = append(routes, rewriteRoute)
 	}
 
