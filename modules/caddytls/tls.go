@@ -279,6 +279,14 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		}
 	}
 
+	if t.Automation != nil && t.Automation.OnDemand != nil {
+		switch certmagic.DecisionPolicy(t.Automation.OnDemand.CheckPermission) {
+		case "", certmagic.DecideBeforeStorageLoad, certmagic.DecideAfterStorageLoad:
+		default:
+			return fmt.Errorf("on-demand TLS: unrecognized value for check_permission: %q", t.Automation.OnDemand.CheckPermission)
+		}
+	}
+
 	// on-demand permission module
 	if t.Automation != nil && t.Automation.OnDemand != nil && t.Automation.OnDemand.PermissionRaw != nil {
 		if t.Automation.OnDemand.Ask != "" {

@@ -440,11 +440,15 @@ func parseOptOnDemand(d *caddyfile.Dispenser, _ any) (any, error) {
 			}
 			ond.PermissionRaw = caddyconfig.JSONModuleObject(perm, "module", modName, nil)
 
-		case "load_before_permission":
-			if d.NextArg() {
+		case "check_permission":
+			if !d.AllArgs(&ond.CheckPermission) {
 				return nil, d.ArgErr()
 			}
-			ond.LoadBeforePermission = true
+			switch ond.CheckPermission {
+			case "before_storage_load", "after_storage_load":
+			default:
+				return nil, d.Errf("check_permission must be 'before_storage_load' or 'after_storage_load', not '%s'", ond.CheckPermission)
+			}
 
 		case "interval":
 			return nil, d.Errf("the on_demand_tls 'interval' option is no longer supported, remove it from your config")

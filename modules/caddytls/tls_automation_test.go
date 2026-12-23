@@ -1,10 +1,11 @@
 package caddytls
 
 import (
+	"cmp"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -185,8 +186,8 @@ func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {
 // The deprecated ask endpoint must be set up before automation
 // policies, since those check if there's a permission module.
 func TestAskEndpointProtectsAutomationPolicies(t *testing.T) {
-	for _, loadBeforePermission := range []bool{false, true} {
-		t.Run(fmt.Sprintf("load_before_permission=%t", loadBeforePermission), func(t *testing.T) {
+	for _, policy := range []string{"", "before_storage_load", "after_storage_load"} {
+		t.Run("check_permission="+policy, func(t *testing.T) {
 			var asked atomic.Int32
 			ask := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				asked.Add(1)
@@ -199,7 +200,7 @@ func TestAskEndpointProtectsAutomationPolicies(t *testing.T) {
 				t.Fatal(err)
 			}
 			tlsApp := &TLS{Automation: &AutomationConfig{
-				OnDemand: &OnDemandConfig{Ask: ask.URL, LoadBeforePermission: loadBeforePermission},
+				OnDemand: &OnDemandConfig{Ask: ask.URL, CheckPermission: policy},
 				Policies: []*AutomationPolicy{
 					{SubjectsRaw: []string{"managed.example.com"}, OnDemand: true},
 					{OnDemand: true}, // not allowed without permission module
@@ -210,8 +211,8 @@ func TestAskEndpointProtectsAutomationPolicies(t *testing.T) {
 			}
 			for i, ap := range tlsApp.Automation.Policies {
 				ond := ap.magic.OnDemand
-				if ond.LoadBeforeDecision != loadBeforePermission {
-					t.Errorf("policy %d: got LoadBeforeDecision=%t", i, ond.LoadBeforeDecision)
+				if want := cmp.Or(policy, "before_storage_load"); string(ond.DecisionPolicy) != want {
+					t.Errorf("policy %d: got DecisionPolicy %q, want %q", i, ond.DecisionPolicy, want)
 				}
 				if err := ond.DecisionFunc(t.Context(), "managed.example.com"); !errors.Is(err, ErrPermissionDenied) {
 					t.Errorf("policy %d: got error %v, want %v", i, err, ErrPermissionDenied)
@@ -221,5 +222,16 @@ func TestAskEndpointProtectsAutomationPolicies(t *testing.T) {
 				t.Errorf("endpoint was asked %d times, want 2", n)
 			}
 		})
+	}
+}
+
+func TestCheckPermissionUnrecognized(t *testing.T) {
+	ctx, err := caddy.ProvisionContext(new(caddy.Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsApp := &TLS{Automation: &AutomationConfig{OnDemand: &OnDemandConfig{CheckPermission: "never"}}}
+	if err := tlsApp.Provision(ctx); err == nil || !strings.Contains(err.Error(), "check_permission") {
+		t.Errorf("expected error for unrecognized value, got %v", err)
 	}
 }

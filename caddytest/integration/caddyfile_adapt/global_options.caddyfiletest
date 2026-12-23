@@ -19,7 +19,7 @@
 	admin off
 	on_demand_tls {
 		ask https://example.com
-		load_before_permission
+		check_permission after_storage_load
 	}
 	local_certs
 	key_type ed25519
@@ -70,7 +70,7 @@
 					}
 				],
 				"on_demand": {
-					"load_before_permission": true,
+					"check_permission": "after_storage_load",
 					"permission": {
 						"endpoint": "https://example.com",
 						"module": "http"
