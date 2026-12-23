@@ -24,6 +24,7 @@ import (
 	weakrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"reflect"
@@ -318,27 +319,16 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 				return nil, fmt.Errorf("unexpected proxy protocol version")
 			}
 
-			// The src and dst have to be of the same address family. As we don't know the original
-			// dst address (it's kind of impossible to know) and this address is generally of very
-			// little interest, we just set it to all zeros.
-			var destAddr net.Addr
-			switch {
-			case proxyProtocolInfo.AddrPort.Addr().Is4():
-				destAddr = &net.TCPAddr{
-					IP: net.IPv4zero,
-				}
-			case proxyProtocolInfo.AddrPort.Addr().Is6():
-				destAddr = &net.TCPAddr{
-					IP: net.IPv6zero,
-				}
-			default:
+			srcAddr := proxyProtocolInfo.AddrPort.Addr().Unmap()
+			if !srcAddr.IsValid() {
 				return nil, fmt.Errorf("unexpected remote addr type in proxy protocol info")
 			}
 			sourceAddr := &net.TCPAddr{
-				IP:   proxyProtocolInfo.AddrPort.Addr().AsSlice(),
+				IP:   srcAddr.AsSlice(),
 				Port: int(proxyProtocolInfo.AddrPort.Port()),
-				Zone: proxyProtocolInfo.AddrPort.Addr().Zone(),
+				Zone: srcAddr.Zone(),
 			}
+			destAddr := proxyProtocolDestAddr(ctx, conn, srcAddr)
 			header := proxyproto.HeaderProxyFromAddrs(proxyv, sourceAddr, destAddr)
 
 			// retain the log message structure
@@ -976,6 +966,54 @@ func decodeBase64DERCert(certStr string) (*x509.Certificate, error) {
 
 	// parse the DER-encoded certificate
 	return x509.ParseCertificate(derBytes)
+}
+
+// proxyProtocolDestAddr selects a destination address for the PROXY protocol header
+// matching the address family of srcAddr. It prefers the dialed upstream address
+// (conn.RemoteAddr()), then the local address the client connected to
+// (http.LocalAddrContextKey), and falls back to an unspecified address of the
+// matching family when neither has a compatible IP address.
+func proxyProtocolDestAddr(ctx context.Context, conn net.Conn, srcAddr netip.Addr) *net.TCPAddr {
+	candidates := make([]net.Addr, 0, 2)
+	if conn != nil {
+		candidates = append(candidates, conn.RemoteAddr())
+	}
+	if localAddr, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil {
+		candidates = append(candidates, localAddr)
+	}
+	for _, candidate := range candidates {
+		ap, ok := addrToIPPort(candidate)
+		if !ok {
+			continue
+		}
+		ip := ap.Addr().Unmap()
+		if ip.Is4() == srcAddr.Is4() && ip.Is6() == srcAddr.Is6() {
+			return &net.TCPAddr{
+				IP:   ip.AsSlice(),
+				Port: int(ap.Port()),
+				Zone: ip.Zone(),
+			}
+		}
+	}
+	if srcAddr.Is4() {
+		return &net.TCPAddr{IP: net.IPv4zero}
+	}
+	return &net.TCPAddr{IP: net.IPv6zero}
+}
+
+func addrToIPPort(addr net.Addr) (netip.AddrPort, bool) {
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.AddrPort(), a.AddrPort().IsValid()
+	case *net.UDPAddr:
+		return a.AddrPort(), a.AddrPort().IsValid()
+	default:
+		ap, err := netip.ParseAddrPort(addr.String())
+		return ap, err == nil && ap.IsValid()
+	}
 }
 
 // Interface guards
