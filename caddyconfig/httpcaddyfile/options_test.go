@@ -292,17 +292,19 @@ func TestMergeACMEIssuers(t *testing.T) {
 	}
 }
 
-func TestOnDemandLoadBeforePermission(t *testing.T) {
+func TestOnDemandCheckPermission(t *testing.T) {
 	for _, tc := range []struct {
-		body             string
-		enabled, invalid bool
+		body, want string
+		invalid    bool
 	}{
-		{"ask http://localhost/ask", false, false},
-		{"load_before_permission\nask http://localhost/ask", true, false},
-		{"ask http://localhost/ask\nload_before_permission", true, false},
-		{"permission http http://localhost/ask\nload_before_permission", true, false},
-		{"load_before_permission", false, true},
-		{"ask http://localhost/ask\nload_before_permission yes", false, true},
+		{body: "ask http://localhost/ask"},
+		{body: "check_permission after_storage_load\nask http://localhost/ask", want: "after_storage_load"},
+		{body: "ask http://localhost/ask\ncheck_permission before_storage_load", want: "before_storage_load"},
+		{body: "permission http http://localhost/ask\ncheck_permission after_storage_load", want: "after_storage_load"},
+		{body: "check_permission after_storage_load", invalid: true},
+		{body: "ask http://localhost/ask\ncheck_permission", invalid: true},
+		{body: "ask http://localhost/ask\ncheck_permission never", invalid: true},
+		{body: "ask http://localhost/ask\ncheck_permission after_storage_load yes", invalid: true},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			opt, err := parseOptOnDemand(caddyfile.NewTestDispenser("on_demand_tls {\n"+tc.body+"\n}"), nil)
@@ -316,7 +318,7 @@ func TestOnDemandLoadBeforePermission(t *testing.T) {
 				t.Fatal(err)
 			}
 			ond := opt.(*caddytls.OnDemandConfig)
-			if ond.LoadBeforePermission != tc.enabled || ond.PermissionRaw == nil {
+			if ond.CheckPermission != tc.want || ond.PermissionRaw == nil {
 				t.Fatalf("unexpected config: %+v", ond)
 			}
 		})

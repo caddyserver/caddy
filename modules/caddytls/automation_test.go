@@ -345,7 +345,7 @@ func TestAutomationPolicyImplicitTailscaleManagersOnlyCatchAll(t *testing.T) {
 	}
 }
 
-func TestAutomationPolicyLoadBeforePermission(t *testing.T) {
+func TestAutomationPolicyCheckPermission(t *testing.T) {
 	const name = "managed.example.com"
 	for _, tc := range []struct {
 		name                              string
@@ -366,7 +366,10 @@ func TestAutomationPolicyLoadBeforePermission(t *testing.T) {
 			if tc.allow {
 				perm.err = nil
 			}
-			ond := &OnDemandConfig{LoadBeforePermission: tc.first, permission: perm}
+			ond := &OnDemandConfig{permission: perm}
+			if tc.first {
+				ond.CheckPermission = "after_storage_load"
+			}
 			if tc.managerOnly {
 				ond.permission = nil
 				ap.OnDemand = false

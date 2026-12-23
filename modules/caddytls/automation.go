@@ -348,9 +348,13 @@ func (ap *AutomationPolicy) makeCertMagicConfig(tlsApp *TLS, issuers []certmagic
 			// allow on-demand to be enabled but only for the purpose of the Managers; issuance won't be allowed from Issuers
 			tlsApp.logger.Warn("on-demand TLS can only get certificates from the configured external manager(s) because no ask endpoint / permission module is specified")
 		}
+		decisionPolicy := certmagic.DecideBeforeStorageLoad
+		// A manager-only policy must still stop before storage on a miss.
+		if hasPermission && tlsApp.Automation.OnDemand.CheckPermission != "" {
+			decisionPolicy = certmagic.DecisionPolicy(tlsApp.Automation.OnDemand.CheckPermission)
+		}
 		ond = &certmagic.OnDemandConfig{
-			// A manager-only policy must still stop before storage on a miss.
-			LoadBeforeDecision: hasPermission && tlsApp.Automation.OnDemand.LoadBeforePermission,
+			DecisionPolicy: decisionPolicy,
 			DecisionFunc: func(ctx context.Context, name string) error {
 				// CertMagic tries Managers before this callback. After a manager miss,
 				// unprotected policies must not fall through to storage or issuance.
