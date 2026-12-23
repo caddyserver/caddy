@@ -1,17 +1,21 @@
 package reverseproxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/pires/go-proxyproto"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -414,5 +418,134 @@ func TestTLSConfigRejectsUnknownCurve(t *testing.T) {
 	tc := &TLSConfig{Curves: []string{"X25519"}}
 	if _, err := tc.MakeTLSClientConfig(ctx); err == nil {
 		t.Fatal("expected an error for an unknown curve, got nil")
+	}
+}
+
+func TestHTTPTransport_DialContext_ProxyProtocolDestinationAddr(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	clientAddrPort := netip.MustParseAddrPort("192.0.2.10:40000")
+
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			t.Cleanup(func() { ln.Close() })
+
+			type headerResult struct {
+				hdr *proxyproto.Header
+				err error
+			}
+			resultCh := make(chan headerResult, 1)
+			go func() {
+				srvConn, err := ln.Accept()
+				if err != nil {
+					resultCh <- headerResult{err: err}
+					return
+				}
+				defer srvConn.Close()
+				_ = srvConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				hdr, err := proxyproto.Read(bufio.NewReader(srvConn))
+				resultCh <- headerResult{hdr: hdr, err: err}
+			}()
+
+			dialCtx := context.WithValue(context.Background(), caddyhttp.VarsCtxKey, make(map[string]any))
+			caddyhttp.SetVar(dialCtx, proxyProtocolInfoVarKey, ProxyProtocolInfo{AddrPort: clientAddrPort})
+
+			rt, err := (&HTTPTransport{ProxyProtocol: version}).NewTransport(ctx)
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+			conn, err := rt.DialContext(dialCtx, "tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("DialContext: %v", err)
+			}
+			t.Cleanup(func() { conn.Close() })
+
+			res := <-resultCh
+			if res.err != nil {
+				t.Fatalf("proxyproto.Read: %v", res.err)
+			}
+			if res.hdr.SourceAddr.String() != clientAddrPort.String() {
+				t.Errorf("SourceAddr = %v, want %v", res.hdr.SourceAddr, clientAddrPort)
+			}
+			if res.hdr.DestinationAddr.String() != ln.Addr().String() {
+				t.Errorf("DestinationAddr = %v, want %v", res.hdr.DestinationAddr, ln.Addr().String())
+			}
+		})
+	}
+}
+
+type stubRemoteAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c stubRemoteAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestProxyProtocolDestAddr(t *testing.T) {
+	v4Src := netip.MustParseAddr("192.0.2.10")
+	v6Src := netip.MustParseAddr("2001:db8::10")
+
+	tests := []struct {
+		name      string
+		src       netip.Addr
+		remote    net.Addr
+		localAddr net.Addr
+		want      string
+	}{
+		{
+			name:   "ipv4 prefers dialed upstream remote addr",
+			src:    v4Src,
+			remote: &net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 80},
+			want:   "192.0.2.20:80",
+		},
+		{
+			name:   "ipv6 prefers dialed upstream remote addr",
+			src:    v6Src,
+			remote: &net.TCPAddr{IP: net.ParseIP("2001:db8::20"), Port: 8080},
+			want:   "[2001:db8::20]:8080",
+		},
+		{
+			name:   "ipv4 unmaps ipv4-mapped ipv6 remote addr",
+			src:    v4Src,
+			remote: &net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.20"), Port: 80},
+			want:   "192.0.2.20:80",
+		},
+		{
+			name:      "falls back to local addr when remote family mismatches",
+			src:       v4Src,
+			remote:    &net.TCPAddr{IP: net.ParseIP("::1"), Port: 8080},
+			localAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443},
+			want:      "192.0.2.1:443",
+		},
+		{
+			name:   "falls back to ipv4 zero for unix socket without local addr",
+			src:    v4Src,
+			remote: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"},
+			want:   "0.0.0.0:0",
+		},
+		{
+			name:   "falls back to ipv6 zero when no ipv6 candidate exists",
+			src:    v6Src,
+			remote: &net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 80},
+			want:   "[::]:0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tt.localAddr != nil {
+				ctx = context.WithValue(ctx, http.LocalAddrContextKey, tt.localAddr)
+			}
+			got := proxyProtocolDestAddr(ctx, stubRemoteAddrConn{remote: tt.remote}, tt.src)
+			if got.String() != tt.want {
+				t.Errorf("proxyProtocolDestAddr() = %q, want %q", got.String(), tt.want)
+			}
+		})
 	}
 }
