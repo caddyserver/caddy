@@ -838,3 +838,90 @@ func TestListenQUICWebTransportCapability(t *testing.T) {
 		})
 	}
 }
+
+func TestListenIPv4AndIPv6Wildcards(t *testing.T) {
+	cases := []struct {
+		name      string
+		network   string
+		host1     string
+		host2     string
+		wantPref1 string
+		wantPref2 string
+	}{
+		{name: "udp-0.0.0.0-and-::", network: "udp", host1: "0.0.0.0", host2: "::", wantPref1: "0.0.0.0:", wantPref2: "[::]:"},
+		{name: "udp-::-and-0.0.0.0", network: "udp", host1: "::", host2: "0.0.0.0", wantPref1: "[::]:", wantPref2: "0.0.0.0:"},
+		{name: "udp-127.0.0.1-and-::", network: "udp", host1: "127.0.0.1", host2: "::", wantPref1: "127.0.0.1:", wantPref2: "[::]:"},
+		{name: "udp-0.0.0.0-and-::1", network: "udp", host1: "0.0.0.0", host2: "::1", wantPref1: "0.0.0.0:", wantPref2: "[::1]:"},
+		{name: "tcp-0.0.0.0-and-::", network: "tcp", host1: "0.0.0.0", host2: "::", wantPref1: "0.0.0.0:", wantPref2: "[::]:"},
+	}
+
+	listenerAddr := func(t *testing.T, ln any) string {
+		t.Helper()
+		switch l := ln.(type) {
+		case net.PacketConn:
+			return l.LocalAddr().String()
+		case net.Listener:
+			return l.Addr().String()
+		default:
+			t.Fatalf("unexpected listener type %T", ln)
+			return ""
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var port uint
+			if tc.network == "udp" {
+				probe, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatalf("probe udp port: %v", err)
+				}
+				port = uint(probe.LocalAddr().(*net.UDPAddr).Port)
+				_ = probe.Close()
+			} else {
+				probe, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatalf("probe tcp port: %v", err)
+				}
+				port = uint(probe.Addr().(*net.TCPAddr).Port)
+				_ = probe.Close()
+			}
+
+			na1 := NetworkAddress{Network: tc.network, Host: tc.host1, StartPort: port, EndPort: port}
+			na2 := NetworkAddress{Network: tc.network, Host: tc.host2, StartPort: port, EndPort: port}
+
+			ln1, err := na1.Listen(context.Background(), 0, net.ListenConfig{})
+			if err != nil {
+				t.Fatalf("first Listen(%s/%s:%d): %v", tc.network, tc.host1, port, err)
+			}
+			defer func() {
+				if c, ok := ln1.(interface{ Close() error }); ok {
+					_ = c.Close()
+				}
+			}()
+
+			ln2, err := na2.Listen(context.Background(), 0, net.ListenConfig{})
+			if err != nil {
+				t.Fatalf("second Listen(%s/%s:%d): %v", tc.network, tc.host2, port, err)
+			}
+			defer func() {
+				if c, ok := ln2.(interface{ Close() error }); ok {
+					_ = c.Close()
+				}
+			}()
+
+			if got := listenerAddr(t, ln1); !strings.HasPrefix(got, tc.wantPref1) {
+				t.Errorf("first listener bound to %q, want prefix %q", got, tc.wantPref1)
+			}
+			if got := listenerAddr(t, ln2); !strings.HasPrefix(got, tc.wantPref2) {
+				t.Errorf("second listener bound to %q, want prefix %q", got, tc.wantPref2)
+			}
+			if got := ListenerUsage(na1.Network, na1.JoinHostPort(0)); got != 1 {
+				t.Errorf("ListenerUsage(%s, %s) = %d, want 1", na1.Network, na1.JoinHostPort(0), got)
+			}
+			if got := ListenerUsage(na2.Network, na2.JoinHostPort(0)); got != 1 {
+				t.Errorf("ListenerUsage(%s, %s) = %d, want 1", na2.Network, na2.JoinHostPort(0), got)
+			}
+		})
+	}
+}

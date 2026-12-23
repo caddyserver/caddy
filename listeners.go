@@ -177,10 +177,24 @@ func (na NetworkAddress) listen(ctx context.Context, portOffset uint, config net
 		}
 
 		if ln == nil && err == nil {
+			// Go's net package widens "tcp"/"udp" with an explicit unspecified IP
+			// (0.0.0.0 or ::) into a dual-stack socket, which causes 0.0.0.0 and
+			// :: to collide on the same port. Narrow to the requested IP family.
+			network := na.Network
+			if network == "tcp" || network == "udp" {
+				if ip, parseErr := netip.ParseAddr(na.Host); parseErr == nil && ip.IsUnspecified() {
+					if ip.Is4() {
+						network += "4"
+					} else if ip.Is6() {
+						network += "6"
+					}
+				}
+			}
+
 			// otherwise, create a new listener
 			lnKey := listenerKey(na.Network, address)
-			ln, err = internal.WithBindCapability(na.Network, address, func() (any, error) {
-				return listenReusable(ctx, lnKey, na.Network, address, config)
+			ln, err = internal.WithBindCapability(network, address, func() (any, error) {
+				return listenReusable(ctx, lnKey, network, address, config)
 			})
 		}
 	}
