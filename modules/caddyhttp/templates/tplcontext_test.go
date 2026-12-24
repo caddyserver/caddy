@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -126,25 +127,58 @@ func TestHTTPIncludeRecursion(t *testing.T) {
 		}
 	})
 
-	t.Run("does not inject internal recursion header into virtual request", func(t *testing.T) {
+	t.Run("does not pass spoofed header to virtual request", func(t *testing.T) {
 		tplContext := getContextOrFail(t)
-		var gotHeader string
+		var gotHeader []string
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotHeader = r.Header.Get("Caddy-Templates-Include")
+			gotHeader = r.Header.Values(recursionPreventionHeader)
 			w.Write([]byte("ok"))
 		})
 		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, http.Handler(h))
 		tplContext.Req = tplContext.Req.WithContext(ctx)
+		tplContext.Req.Header[recursionPreventionHeader] = []string{"2", "spoofed"}
 
-		got, err := tplContext.funcHTTPInclude("/partial")
-		if err != nil {
+		if _, err := tplContext.funcHTTPInclude("/partial"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got != "ok" {
-			t.Fatalf("got %q, want %q", got, "ok")
+		if want := []string{recursionToken + "1"}; !slices.Equal(gotHeader, want) {
+			t.Fatalf("got header %q, want %q", gotHeader, want)
 		}
-		if gotHeader != "" {
-			t.Fatalf("expected no Caddy-Templates-Include header on virtual request, got %q", gotHeader)
+		if got := tplContext.Req.Header.Get(recursionPreventionHeader); got != "2" {
+			t.Fatalf("original request header was changed to %q", got)
+		}
+	})
+
+	t.Run("loop through a proxy stops at depth 3", func(t *testing.T) {
+		tplContext := getContextOrFail(t)
+		calls := 0
+		var h http.Handler
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls > 10 {
+				http.Error(w, "runaway recursion", http.StatusInternalServerError)
+				return
+			}
+			// only the headers survive being proxied, not the context
+			proxied := httptest.NewRequest(http.MethodGet, r.URL.String(), nil)
+			proxied.Header = r.Header.Clone()
+			subCtx := TemplateContext{
+				Root:       tplContext.Root,
+				Req:        proxied.WithContext(context.WithValue(proxied.Context(), caddyhttp.ServerCtxKey, h)),
+				RespHeader: WrappedHeader{make(http.Header)},
+			}
+			if _, err := subCtx.funcHTTPInclude("/loop"); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
+		})
+		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, h)
+		tplContext.Req = tplContext.Req.WithContext(ctx)
+
+		if _, err := tplContext.funcHTTPInclude("/loop"); err == nil {
+			t.Fatal("expected recursion error, got nil")
+		}
+		if calls != 3 {
+			t.Fatalf("expected virtual request to stop at depth 3, got %d calls", calls)
 		}
 	})
 
