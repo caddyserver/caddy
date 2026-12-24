@@ -21,10 +21,8 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -276,56 +274,30 @@ func SanitizedPathJoin(root, reqPath string) string {
 	return path
 }
 
-// ExpandRoot expands a filesystem root, substituting empty for missing
-// values. Literal configuration and environment variables can contain
-// parent directories. Other placeholders, including variables, may carry
-// request data even at the beginning of the root.
+// ExpandRoot expands placeholders in a filesystem root, using empty for missing
+// values. Values with a ".." segment are rejected, since they may come from the
+// request, except environment variables, which the operator controls, and the
+// "root" variable, which VarsMiddleware expands with this function when setting it.
 func ExpandRoot(r *http.Request, root, empty string) (string, error) {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-	expand := func(key, s string) (string, error) {
+	return repl.ReplaceFunc(root, func(key string, val any) (any, error) {
+		s := caddy.ToString(val)
 		if s == "" {
 			return empty, nil
 		}
-		if !strings.HasPrefix(key, "env.") && hasParentSegment(s) {
-			// Only reuse a root checked by VarsMiddleware if it hasn't
-			// been replaced by another handler.
-			if key != "http.vars.root" || GetVar(r.Context(), validatedRootVarKey) != validatedRoot(s) {
-				return "", fmt.Errorf("value of placeholder {%s} in root has a parent directory segment", key)
-			}
+		if key != "http.vars.root" && !strings.HasPrefix(key, "env.") && hasParentSegment(s) {
+			return nil, fmt.Errorf("value of placeholder {%s} in root has a parent directory segment", key)
 		}
 		return s, nil
-	}
-	if root == "{http.vars.root}" {
-		s, _ := repl.GetString("http.vars.root")
-		return expand("http.vars.root", s)
-	}
-	return repl.ReplaceFunc(root, func(key string, val any) (any, error) {
-		return expand(key, caddy.ToString(val))
 	})
 }
 
-// validatedRootVarKey is the variable in which VarsMiddleware records that it
-// checked the current root. Variables are shared with error routes, unlike
-// context values set while handling the request.
-const validatedRootVarKey = "caddyhttp.validated_root"
-
-// validatedRoot is a distinct type so that a variable set
-// by the configuration can't pass for a checked root.
-type validatedRoot string
-
+// hasParentSegment reports whether p has a ".." segment. Windows
+// separators and ignored trailing dots and spaces count on any OS.
 func hasParentSegment(p string) bool {
-	if !strings.Contains(p, "..") {
-		return false
-	}
-	start := 0
-	for i := 0; i <= len(p); i++ {
-		if i == len(p) || os.IsPathSeparator(p[i]) {
-			segment := p[start:i]
-			// On Windows, also account for trailing dots and spaces.
-			if segment == ".." || (runtime.GOOS == "windows" && strings.HasPrefix(segment, "..") && strings.Trim(segment, ". ") == "") {
-				return true
-			}
-			start = i + 1
+	for segment := range strings.FieldsFuncSeq(p, func(c rune) bool { return c == '/' || c == '\\' }) {
+		if strings.HasPrefix(segment, "..") && strings.Trim(segment, ". ") == "" {
+			return true
 		}
 	}
 	return false

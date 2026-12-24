@@ -66,9 +66,6 @@ func (m VarsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 				if err != nil {
 					return Error(http.StatusBadRequest, err)
 				}
-				if hasParentSegment(root) {
-					vars[validatedRootVarKey] = validatedRoot(root)
-				}
 				v = root
 			} else {
 				v = repl.ReplaceAll(valStr, "")

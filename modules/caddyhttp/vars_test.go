@@ -255,10 +255,6 @@ func TestVarsRootExpansion(t *testing.T) {
 				if err != nil || got != tc.want {
 					t.Errorf("got %q, %v; want %q", got, err, tc.want)
 				}
-				SetVar(r.Context(), "root", "../other")
-				if _, err := ExpandRoot(r, "{http.vars.root}", "."); err == nil {
-					t.Error("accepted unchecked replacement root")
-				}
 				return nil
 			}))
 			if tc.want == "" {

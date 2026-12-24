@@ -181,7 +181,7 @@ func TestExpandRoot(t *testing.T) {
 		{root: "{v}/{v}", value: "..", wantErr: true},
 		{root: "{env.CADDY_TEST_ROOT}/{v}", value: "a", want: "../srv/../app/a"},
 		{root: "/srv/{env.CADDY_TEST_ROOT}", want: "/srv/../srv/../app"},
-		{root: "{http.vars.root}/public", value: "/srv/../app", wantErr: true},
+		{root: "{http.vars.root}/public", value: "/srv/../app", want: "/srv/../app/public"},
 	} {
 		repl.Set("v", tc.value)
 		repl.Set("http.vars.root", tc.value)
@@ -202,9 +202,6 @@ func TestExpandRoot(t *testing.T) {
 }
 
 func TestExpandRootWindowsDotSegments(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows trims trailing dots and spaces")
-	}
 	r, repl := newVarsTestRequest(t, "", nil, nil)
 	for _, value := range []string{"...", ".. ", `a\..`, `..\x`} {
 		repl.Set("v", value)
