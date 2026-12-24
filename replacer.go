@@ -75,8 +75,7 @@ type Replacer struct {
 //
 // EXPERIMENTAL: Subject to change or removal.
 func (r *Replacer) WithoutFile() *Replacer {
-	// The copy shares the original's static map, so it must share its mutex
-	// too: a fresh nil mapMutex makes any Set on the copy panic. See #8447.
+	// the copy shares the static map, so it must share its mutex too
 	rep := &Replacer{static: r.static, mapMutex: r.mapMutex}
 	for _, v := range r.providers {
 		if _, ok := v.(fileReplacementProvider); ok {
