@@ -44,6 +44,10 @@ func TestCELFileRuntimeLiterals(t *testing.T) {
 		{"literal error code", `file({input})`, "=404", "/=404", true},
 		{"runtime concat", `file({input} + '.txt')`, "/secret*", "", false},
 		{"runtime map concat", `file({'try_files': [{input} + '.txt']})`, "/secret*", "", false},
+		{"runtime concat with static glob", `file({input} + '*.txt')`, "/sec", "/secret.txt", runtime.GOOS != "windows"},
+		{"runtime glob with static glob", `file({input} + '*.txt')`, "/s*", "", false},
+		{"runtime concat with static placeholder", `file('/\{env.CADDY_CEL_FILE_TEST}' + {input})`, "", "/secret.txt", true},
+		{"runtime root concat", `file({'root': {http.vars.root} + {input}, 'try_files': ['secret.txt']})`, "/{env.CADDY_CEL_FILE_TEST}-root/[literal]", "/secret.txt", true},
 		{"runtime list", `file({'try_files': [{input}]})`, "/secret*.txt", "", false},
 		{"mixed list static glob", `file({'try_files': [{input}, '/s*.txt']})`, "/missing", "/secret.txt", runtime.GOOS != "windows"},
 		{"mixed args static template", `file({input}, '\{env.CADDY_CEL_FILE_TEST}')`, "/missing", "/secret.txt", true},
@@ -77,5 +81,21 @@ func TestCELFileRuntimeLiterals(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCELFileRootRejectsParentSegment(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+	m := caddyhttp.MatchExpression{Expr: `file({'root': {http.vars.root} + {input}, 'try_files': ['secret.txt']})`}
+	if err := m.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/", nil)
+	repl := caddyhttp.NewTestReplacer(req)
+	repl.Set("http.vars.root", t.TempDir())
+	repl.Set("input", "/..")
+	if matched, err := m.MatchWithError(req); err == nil || matched {
+		t.Fatalf("matched=%v, error=%v; want an error", matched, err)
 	}
 }
