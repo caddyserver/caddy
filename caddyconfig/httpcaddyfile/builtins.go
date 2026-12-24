@@ -98,6 +98,7 @@ func parseBind(h Helper) ([]ConfigValue, error) {
 //	    }
 //	    alpn                          <values...>
 //	    load                          <paths...>
+//	    watch
 //	    ca                            <acme_ca_endpoint>
 //	    ca_root                       <pem_file>
 //	    key_type                      [ed25519|p256|p384|rsa2048|rsa4096]
@@ -131,6 +132,7 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 	var onDemand bool
 	var reusePrivateKeys bool
 	var forceAutomate bool
+	var watch bool
 	var renewalWindowRatio float64
 
 	// Track which DNS challenge options are set
@@ -255,6 +257,13 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 
 		case "load":
 			folderLoader = append(folderLoader, h.RemainingArgs()...)
+
+		case "watch":
+			// only makes sense if this directive is loading certificate files
+			if len(firstLine) != 2 {
+				return nil, h.Err("watch requires certificate and key file arguments")
+			}
+			watch = true
 
 		case "ca":
 			arg := h.RemainingArgs()
@@ -517,6 +526,11 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 
 	// certificate loaders
 	if len(fileLoader) > 0 {
+		if watch {
+			for i := range fileLoader {
+				fileLoader[i].Watch = true
+			}
+		}
 		configVals = append(configVals, ConfigValue{
 			Class: "tls.cert_loader",
 			Value: fileLoader,

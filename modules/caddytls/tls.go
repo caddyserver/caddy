@@ -23,6 +23,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -152,6 +153,14 @@ type TLS struct {
 	// and hashes of manually-loaded certificates
 	// (managing's value is an optional issuer key, for distinction)
 	managing, loaded map[string]string
+
+	// loadedMu guards loaded, which is written by certificate
+	// file watchers while the app is running.
+	loadedMu *sync.Mutex
+
+	// watchers for certificates loaded from files that the user
+	// asked to watch for changes
+	certWatchers []*certWatcher
 }
 
 // CaddyModule returns the Caddy module information.
@@ -175,6 +184,7 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	t.managing, t.loaded = make(map[string]string), make(map[string]string)
 	t.serverNames = make(map[string]serverNameRegistration)
 	t.serverNamesMu = new(sync.Mutex)
+	t.loadedMu = new(sync.Mutex)
 
 	// set up default DNS module, if any, and make sure it implements all the
 	// common libdns interfaces, since it could be used for a variety of things
@@ -270,12 +280,22 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return fmt.Errorf("loading certificates: %v", err)
 		}
-		for _, cert := range certs {
+		for i, cert := range certs {
 			hash, err := magic.CacheUnmanagedTLSCertificate(ctx, cert.Certificate, cert.Tags)
 			if err != nil {
 				return fmt.Errorf("caching unmanaged certificate: %v", err)
 			}
-			t.loaded[hash] = ""
+			t.addLoadedCert(hash)
+
+			// if this certificate was loaded from files that the
+			// user wants watched, reload it into the cache when
+			// the files change
+			if fl, ok := loader.(FileLoader); ok && fl[i].Watch {
+				err = t.watchCertificateFiles(ctx, magic, fl[i], hash)
+				if err != nil {
+					return fmt.Errorf("watching certificate files: %v", err)
+				}
+			}
 		}
 	}
 
@@ -368,6 +388,66 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	}
 
 	return nil
+}
+
+// watchCertificateFiles starts a watcher that reloads the certificate
+// loaded from pair into the cache when the certificate or key file
+// changes on disk. The previous certificate is removed from the cache
+// once the new one has been cached. The watcher is stopped when the
+// app is stopped.
+func (t *TLS) watchCertificateFiles(ctx context.Context, magic *certmagic.Config, pair CertKeyFilePair, hash string) error {
+	reload := func() error {
+		certs, err := FileLoader{pair}.LoadCertificates()
+		if err != nil {
+			return err
+		}
+		newHash, err := magic.CacheUnmanagedTLSCertificate(ctx, certs[0].Certificate, certs[0].Tags)
+		if err != nil {
+			return fmt.Errorf("caching unmanaged certificate: %v", err)
+		}
+		if newHash == hash {
+			return nil
+		}
+		certCacheMu.RLock()
+		if certCache != nil {
+			certCache.Remove([]string{hash})
+		}
+		certCacheMu.RUnlock()
+		t.removeLoadedCert(hash)
+		t.addLoadedCert(newHash)
+		hash = newHash
+		return nil
+	}
+	// watch the directories containing the certificate and key files,
+	// not the files themselves: renewal tools often replace files with
+	// an atomic rename, and Kubernetes configmap volumes update files
+	// by swapping symlinks, so a watch on the file itself would be
+	// lost; watching the directory always sees the change
+	watcher, err := newCertWatcher(
+		[]string{filepath.Dir(pair.Certificate), filepath.Dir(pair.Key)},
+		certWatchDebounce,
+		reload,
+		t.logger,
+	)
+	if err != nil {
+		return err
+	}
+	t.certWatchers = append(t.certWatchers, watcher)
+	return nil
+}
+
+// addLoadedCert records the hash of a manually-loaded certificate.
+func (t *TLS) addLoadedCert(hash string) {
+	t.loadedMu.Lock()
+	t.loaded[hash] = ""
+	t.loadedMu.Unlock()
+}
+
+// removeLoadedCert forgets the hash of a manually-loaded certificate.
+func (t *TLS) removeLoadedCert(hash string) {
+	t.loadedMu.Lock()
+	delete(t.loaded, hash)
+	t.loadedMu.Unlock()
 }
 
 // Validate validates t's configuration.
@@ -503,6 +583,13 @@ func (t *TLS) Start() error {
 
 // Stop stops the TLS module and cleans up any allocations.
 func (t *TLS) Stop() error {
+	// stop the certificate file watchers, and wait for any reload
+	// in progress to finish, so they don't outlive this app
+	for _, watcher := range t.certWatchers {
+		watcher.stop()
+	}
+	t.certWatchers = nil
+
 	// cancel all background goroutines (storage cleaner, ECH rotation/publication, etc.)
 	if t.bgCancel != nil {
 		t.bgCancel()
@@ -558,11 +645,15 @@ func (t *TLS) Cleanup() error {
 				}
 			}
 		}
+		t.loadedMu.Lock()
+		nextTLSApp.loadedMu.Lock()
 		for hash := range t.loaded {
 			if _, ok := nextTLSApp.loaded[hash]; !ok {
 				noLongerLoaded = append(noLongerLoaded, hash)
 			}
 		}
+		nextTLSApp.loadedMu.Unlock()
+		t.loadedMu.Unlock()
 
 		// remove the certs
 		certCacheMu.RLock()
@@ -938,7 +1029,10 @@ func (t *TLS) HasCertificateForSubject(subject string) bool {
 	certCacheMu.RUnlock()
 	for _, cert := range allMatchingCerts {
 		// check if the cert is manually loaded by this config
-		if _, ok := t.loaded[cert.Hash()]; ok {
+		t.loadedMu.Lock()
+		_, ok := t.loaded[cert.Hash()]
+		t.loadedMu.Unlock()
+		if ok {
 			return true
 		}
 		// check if the cert is automatically managed by this config
