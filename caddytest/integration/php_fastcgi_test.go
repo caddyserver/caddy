@@ -16,7 +16,7 @@ import (
 
 func TestPHPFastCGICanonicalPathRedirect(t *testing.T) {
 	root := t.TempDir()
-	for _, name := range []string{"index.php", "dir/index.php", "hello.php", "robots.txt"} {
+	for _, name := range []string{"index.php", "dir/index.php", "both.php", "both/index.php", "hello.php", "robots.txt"} {
 		file := filepath.Join(root, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			t.Fatal(err)
@@ -41,8 +41,7 @@ func TestPHPFastCGICanonicalPathRedirect(t *testing.T) {
 		"default":            "",
 		"glob index":         "index inde[x].php",
 		"explicit try_files": "try_files {path} {path}/index.php index.php",
-		// the index exists, but isn't the entry that the rewrite picks
-		"index after another entry": "try_files {path} {path}/ {path}/index.php index.php",
+		"index after script": "try_files {path} {path}.php {path}/index.php index.php",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if name == "glob index" && runtime.GOOS == "windows" {
@@ -67,7 +66,14 @@ func TestPHPFastCGICanonicalPathRedirect(t *testing.T) {
 				return http.ErrUseLastResponse
 			}
 
+			// only redirect to a directory if its index is the entry that matched
+			bothLocation, bothScript := "./both/", ""
+			if name == "index after script" {
+				bothLocation, bothScript = "", "both.php"
+			}
+
 			for path, want := range map[string]struct{ location, script string }{
+				"/both":                  {location: bothLocation, script: bothScript},
 				"/dir":                   {location: "./dir/"},
 				"/dir?a=b":               {location: "./dir/?a=b"},
 				"//example.com/..%2fdir": {location: "./..%2fdir/"},
