@@ -874,7 +874,7 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	repl.Set("http.reverse_proxy.upstream.port", dialInfo.Port)
 	repl.Set("http.reverse_proxy.upstream.requests", upstream.Host.NumRequests())
 	repl.Set("http.reverse_proxy.upstream.max_requests", upstream.MaxRequests)
-	repl.Set("http.reverse_proxy.upstream.fails", upstream.Host.Fails())
+	repl.Set("http.reverse_proxy.upstream.fails", upstream.Fails())
 
 	// mutate request headers according to this upstream;
 	// because we're in a retry loop, we have to copy headers
@@ -1761,6 +1761,7 @@ func (h Handler) provisionUpstream(upstream *Upstream, dynamic bool) {
 	} else {
 		upstream.fillHost()
 	}
+	upstream.dynamic = dynamic
 
 	// give it the circuit breaker, if any
 	upstream.cb = h.CB
@@ -1899,12 +1900,12 @@ func (h *Handler) recordUpstreamRoundTrip(di DialInfo, repl *caddy.Replacer, sta
 	if h.HealthChecks != nil && h.HealthChecks.Passive != nil {
 		for _, badStatus := range h.HealthChecks.Passive.UnhealthyStatus {
 			if caddyhttp.StatusCodeMatches(status, badStatus) {
-				h.countFailure(di.Upstream)
+				h.countResponseFailure(di.Upstream)
 			}
 		}
 		if h.HealthChecks.Passive.UnhealthyLatency > 0 &&
 			duration >= time.Duration(h.HealthChecks.Passive.UnhealthyLatency) {
-			h.countFailure(di.Upstream)
+			h.countResponseFailure(di.Upstream)
 		}
 	}
 }
