@@ -16,10 +16,21 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 type recordCB struct {
@@ -430,4 +441,233 @@ func TestDynamicUpstreamMaxRequestsFromUnhealthyRequestCount(t *testing.T) {
 	if !u.Full() {
 		t.Error("upstream should be full at UnhealthyRequestCount concurrent requests")
 	}
+}
+
+type failingClientBody struct {
+	err error
+}
+
+func (f failingClientBody) Read([]byte) (int, error) { return 0, f.err }
+
+type blockingClientBody struct {
+	started chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingClientBody) Read([]byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.closed
+	return 0, net.ErrClosed
+}
+
+func (b *blockingClientBody) Close() error {
+	select {
+	case <-b.closed:
+	default:
+		close(b.closed)
+	}
+	return nil
+}
+
+func newPassiveProxyHandler(t *testing.T, retries int, addrs ...string) (*Handler, []*Upstream, func()) {
+	t.Helper()
+	h, cancel := newPassiveHandler(t, 1, time.Minute)
+	h.logger = zap.NewNop()
+	h.LoadBalancing = &LoadBalancing{
+		Retries:         retries,
+		SelectionPolicy: &RoundRobinSelection{},
+	}
+	upstreams := make([]*Upstream, 0, len(addrs))
+	cleanups := make([]func(), 0, len(addrs))
+	for _, addr := range addrs {
+		u, cleanup := provisionedStaticUpstream(t, h, addr)
+		upstreams = append(upstreams, u)
+		cleanups = append(cleanups, cleanup)
+	}
+	h.Upstreams = upstreams
+	return h, upstreams, func() {
+		for _, cleanup := range cleanups {
+			cleanup()
+		}
+		cancel()
+	}
+}
+
+func TestClientBodyReadErrorsDoNotCountAgainstUpstream(t *testing.T) {
+	tests := []struct {
+		name           string
+		bodyErr        error
+		requestBuffers int64
+		wantStatus     int
+	}{
+		{
+			name:       "request_body max_size",
+			bodyErr:    caddyhttp.Error(http.StatusRequestEntityTooLarge, &http.MaxBytesError{Limit: 1024}),
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			name:       "body read deadline exceeded",
+			bodyErr:    os.ErrDeadlineExceeded,
+			wantStatus: http.StatusRequestTimeout,
+		},
+		{
+			name:       "wrapped readfrom timeout",
+			bodyErr:    &net.OpError{Op: "readfrom", Net: "tcp", Err: os.ErrDeadlineExceeded},
+			wantStatus: http.StatusRequestTimeout,
+		},
+		{
+			name:       "unexpected EOF",
+			bodyErr:    io.ErrUnexpectedEOF,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "partial request_buffers then max_size",
+			bodyErr:        caddyhttp.Error(http.StatusRequestEntityTooLarge, &http.MaxBytesError{Limit: 1024}),
+			requestBuffers: 4,
+			wantStatus:     http.StatusRequestEntityTooLarge,
+		},
+		{
+			name:           "partial request_buffers then timeout",
+			bodyErr:        os.ErrDeadlineExceeded,
+			requestBuffers: 4,
+			wantStatus:     http.StatusRequestTimeout,
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			addr1 := "10.9.1." + string(rune('1'+i)) + ":80"
+			addr2 := "10.9.2." + string(rune('1'+i)) + ":80"
+			h, upstreams, cleanup := newPassiveProxyHandler(t, 1, addr1, addr2)
+			defer cleanup()
+			h.RequestBuffers = tc.requestBuffers
+
+			var attempts int
+			h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				attempts++
+				_, err := io.Copy(io.Discard, r.Body)
+				return nil, &net.OpError{Op: "readfrom", Net: "tcp", Err: err}
+			})
+
+			var body io.Reader = failingClientBody{err: tc.bodyErr}
+			if tc.requestBuffers > 0 {
+				body = io.MultiReader(strings.NewReader("abcd"), body)
+			}
+			req := httptest.NewRequest(http.MethodPost, "http://example.com/", body)
+			req.ContentLength = -1
+			req = prepareTestRequest(req)
+
+			err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+				return nil
+			}))
+			he, ok := errors.AsType[caddyhttp.HandlerError](err)
+			if !ok {
+				t.Fatalf("expected caddyhttp.HandlerError, got %T: %v", err, err)
+			}
+			if he.StatusCode != tc.wantStatus {
+				t.Errorf("status = %d, want %d (err=%v)", he.StatusCode, tc.wantStatus, err)
+			}
+			if attempts != 1 {
+				t.Errorf("attempts = %d, want 1 (must not retry client body read error)", attempts)
+			}
+			for j, u := range upstreams {
+				if got := u.Host.Fails(); got != 0 {
+					t.Errorf("upstream[%d] fails = %d, want 0", j, got)
+				}
+			}
+		})
+	}
+}
+
+func TestUpstreamFailuresStillCountAgainstUpstream(t *testing.T) {
+	t.Run("upstream error with readable body", func(t *testing.T) {
+		h, upstreams, cleanup := newPassiveProxyHandler(t, 0, "10.9.3.1:80")
+		defer cleanup()
+
+		upstreamErr := errors.New("upstream closed connection")
+		h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("unexpected body read error: %v", err)
+			}
+			return nil, upstreamErr
+		})
+
+		req := prepareTestRequest(httptest.NewRequest(http.MethodPost, "http://example.com/", strings.NewReader("payload")))
+		err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+			return nil
+		}))
+		he, ok := errors.AsType[caddyhttp.HandlerError](err)
+		if !ok {
+			t.Fatalf("expected caddyhttp.HandlerError, got %T: %v", err, err)
+		}
+		if he.StatusCode != http.StatusBadGateway {
+			t.Errorf("status = %d, want %d", he.StatusCode, http.StatusBadGateway)
+		}
+		if got := upstreams[0].Host.Fails(); got != 1 {
+			t.Errorf("fails = %d, want 1", got)
+		}
+	})
+
+	t.Run("upstream timeout", func(t *testing.T) {
+		h, upstreams, cleanup := newPassiveProxyHandler(t, 0, "10.9.3.2:80")
+		defer cleanup()
+
+		h.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+		})
+
+		req := prepareTestRequest(httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+			return nil
+		}))
+		he, ok := errors.AsType[caddyhttp.HandlerError](err)
+		if !ok {
+			t.Fatalf("expected caddyhttp.HandlerError, got %T: %v", err, err)
+		}
+		if he.StatusCode != http.StatusGatewayTimeout {
+			t.Errorf("status = %d, want %d", he.StatusCode, http.StatusGatewayTimeout)
+		}
+		if got := upstreams[0].Host.Fails(); got != 1 {
+			t.Errorf("fails = %d, want 1", got)
+		}
+	})
+
+	t.Run("upstream failure interrupting blocked body read", func(t *testing.T) {
+		h, upstreams, cleanup := newPassiveProxyHandler(t, 0, "10.9.3.3:80")
+		defer cleanup()
+
+		body := &blockingClientBody{
+			started: make(chan struct{}),
+			closed:  make(chan struct{}),
+		}
+		h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			readErr := make(chan error, 1)
+			go func() {
+				_, err := r.Body.Read(make([]byte, 16))
+				readErr <- err
+			}()
+			<-body.started
+			_ = r.Body.Close()
+			return nil, <-readErr
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/", body)
+		req.ContentLength = -1
+		req = prepareTestRequest(req)
+
+		err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+			return nil
+		}))
+		he, ok := errors.AsType[caddyhttp.HandlerError](err)
+		if !ok {
+			t.Fatalf("expected caddyhttp.HandlerError, got %T: %v", err, err)
+		}
+		if he.StatusCode != http.StatusBadGateway {
+			t.Errorf("status = %d, want %d (err=%v)", he.StatusCode, http.StatusBadGateway, err)
+		}
+		if got := upstreams[0].Host.Fails(); got != 1 {
+			t.Errorf("fails = %d, want 1", got)
+		}
+	})
 }
