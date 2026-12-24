@@ -337,9 +337,13 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 					"{http.matchers.file.index}": []string{strconv.Itoa(i)},
 				}),
 				"not": h.JSON(caddyhttp.MatchNot{
-					MatcherSetsRaw: []caddy.ModuleMap{{
-						"path": h.JSON(caddyhttp.MatchPath{"*/"}),
-					}},
+					MatcherSetsRaw: []caddy.ModuleMap{
+						{"path": h.JSON(caddyhttp.MatchPath{"*/"})},
+						// with a remainder, the match is a script in the requested path, not the index
+						{"vars_regexp": h.JSON(caddyhttp.MatchVarsRE{
+							"{http.matchers.file.remainder}": &caddyhttp.MatchRegexp{Pattern: "."},
+						})},
+					},
 				}),
 			}
 			// The file matcher judges the cleaned request path, so the
