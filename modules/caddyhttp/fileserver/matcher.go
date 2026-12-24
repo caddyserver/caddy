@@ -115,8 +115,6 @@ type MatchFile struct {
 
 	logger *zap.Logger
 
-	celLiteralRoot  bool
-	celLiteralFS    bool
 	celLiteralFiles map[int]bool
 }
 
@@ -178,8 +176,8 @@ func (m *MatchFile) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //	expression file({http.request.uri.path}, '/index.php')
 //	expression file({'root': '/srv', 'try_files': [{http.request.uri.path}, '/index.php'], 'try_policy': 'first_exist', 'split_path': ['.php']})
 //
-// Runtime strings are literal paths; static strings retain placeholder and glob
-// expansion. A concatenation involving runtime data is also a literal path.
+// Placeholder values are literal paths; static strings retain placeholder and
+// glob expansion, including when concatenated with placeholders.
 func (MatchFile) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 	requestType := cel.ObjectType("http.Request")
 
@@ -211,21 +209,30 @@ func (MatchFile) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 			SplitPath:  values["split_path"],
 			FileSystem: fsName,
 		}
+		// keep placeholders in place of their values, so they're
+		// expanded the same way as outside of an expression
 		mapping := data.(traits.Mapper)
-		if v, found := mapping.Find(types.String("root")); found {
-			m.celLiteralRoot = root != "" && caddyhttp.CELMatcherIsLiteral(v)
+		if v, found := mapping.Find(types.String("root")); found && root != "" {
+			m.Root, _ = caddyhttp.CELMatcherTemplate(v)
 		}
-		if v, found := mapping.Find(types.String("fs")); found {
-			m.celLiteralFS = fsName != "" && caddyhttp.CELMatcherIsLiteral(v)
+		if v, found := mapping.Find(types.String("fs")); found && fsName != "" {
+			m.FileSystem, _ = caddyhttp.CELMatcherTemplate(v)
 		}
 		if v, found := mapping.Find(types.String("try_files")); found {
 			m.celLiteralFiles = make(map[int]bool)
+			files := []ref.Val{v}
 			if list, ok := v.(traits.Lister); ok {
+				files = nil
 				for i := types.Int(0); i < list.Size().(types.Int); i++ {
-					m.celLiteralFiles[int(i)] = caddyhttp.CELMatcherIsLiteral(list.Get(i))
+					files = append(files, list.Get(i))
 				}
-			} else {
-				m.celLiteralFiles[0] = caddyhttp.CELMatcherIsLiteral(v)
+			}
+			for i, file := range files {
+				template, literal := caddyhttp.CELMatcherTemplate(file)
+				if !literal {
+					m.TryFiles[i] = template
+				}
+				m.celLiteralFiles[i] = literal
 			}
 		}
 
@@ -360,20 +367,13 @@ func (m MatchFile) MatchWithError(r *http.Request) (bool, error) {
 func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-	root := m.Root
-	if !m.celLiteralRoot {
-		var err error
-		root, err = caddyhttp.ExpandRoot(r, root, ".")
-		if err != nil {
-			return false, caddyhttp.Error(http.StatusBadRequest, err)
-		}
+	root, err := caddyhttp.ExpandRoot(r, m.Root, ".")
+	if err != nil {
+		return false, caddyhttp.Error(http.StatusBadRequest, err)
 	}
 	root = filepath.Clean(root)
 
-	fsName := m.FileSystem
-	if !m.celLiteralFS {
-		fsName = repl.ReplaceAll(fsName, "")
-	}
+	fsName := repl.ReplaceAll(m.FileSystem, "")
 
 	fileSystem, ok := m.fsmap.Get(fsName)
 	if !ok {
