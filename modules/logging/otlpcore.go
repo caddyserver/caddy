@@ -17,6 +17,7 @@ package logging
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
@@ -93,8 +95,8 @@ func (OTLPCore) CaddyModule() caddy.ModuleInfo {
 }
 
 // Provision sets up the core.
-func (c *OTLPCore) Provision(ctx caddy.Context) error {
-	provider, err := globalLoggerProvider.acquire(ctx)
+func (c *OTLPCore) Provision(_ caddy.Context) error {
+	provider, err := globalLoggerProvider.acquire()
 	if err != nil {
 		return err
 	}
@@ -181,17 +183,25 @@ func (c *otlpCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 // prepare applies the field filters the way FilterEncoder does, and
 // links the record to the span whose IDs the tracing handler logged.
 func (c *otlpCore) prepare(fields []zapcore.Field) []zapcore.Field {
-	prepared := make([]zapcore.Field, len(fields), len(fields)+1)
-	copy(prepared, fields)
+	prepared := fields
+	if len(c.filters) > 0 {
+		prepared = slices.Clone(fields)
+	}
 	for _, filters := range c.filters {
 		for i, f := range prepared {
-			if filter, ok := filters[f.Key]; ok {
-				prepared[i] = filter.Filter(f)
-			} else if marsh, ok := f.Interface.(zapcore.ObjectMarshaler); ok && f.Type == zapcore.ObjectMarshalerType {
-				prepared[i].Interface = logObjectMarshalerWrapper{
-					enc:   FilterEncoder{Fields: filters, keyPrefix: f.Key + ">"},
-					marsh: marsh,
-				}
+			_, render := filters[f.Key]
+			//exhaustive:ignore
+			switch f.Type {
+			case zapcore.SkipType, zapcore.NamespaceType:
+				continue
+			case zapcore.ObjectMarshalerType, zapcore.InlineMarshalerType:
+				render = true
+			case zapcore.ErrorType:
+				// the bridge maps raw errors to exception attributes, so only render filtered ones
+				render = filtersError(filters, f.Key)
+			}
+			if render {
+				prepared[i] = zap.Inline(filteredField{f, filters})
 			}
 		}
 	}
@@ -212,13 +222,34 @@ func (c *otlpCore) prepare(fields []zapcore.Field) []zapcore.Field {
 	if traceID.IsValid() && spanID.IsValid() {
 		spanCtx := trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID})
 		// the bridge takes the record's span from a context field, which encoders skip
-		prepared = append(prepared, zapcore.Field{
+		prepared = append(slices.Clip(prepared), zapcore.Field{
 			Type:      zapcore.SkipType,
 			Interface: trace.ContextWithSpanContext(context.Background(), spanCtx),
 		})
 	}
 
 	return prepared
+}
+
+// filteredField filters the values that a field renders to, rather than its raw value.
+type filteredField struct {
+	field   zapcore.Field
+	filters map[string]LogFieldFilter
+}
+
+func (ff filteredField) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	ff.field.AddTo(FilterEncoder{Fields: ff.filters, wrapped: asEncoder(enc)})
+	return nil
+}
+
+// filtersError reports whether filters apply to any of the fields zap renders an error to.
+func filtersError(filters map[string]LogFieldFilter, key string) bool {
+	for _, suffix := range []string{"", "Verbose", "Causes"} {
+		if _, ok := filters[key+suffix]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 var globalLoggerProvider = loggerProvider{shutdownTimeout: 5 * time.Second}
@@ -232,7 +263,7 @@ type loggerProvider struct {
 	shutdownTimeout time.Duration
 }
 
-func (p *loggerProvider) acquire(ctx context.Context) (*sdklog.LoggerProvider, error) {
+func (p *loggerProvider) acquire() (*sdklog.LoggerProvider, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -246,15 +277,18 @@ func (p *loggerProvider) acquire(ctx context.Context) (*sdklog.LoggerProvider, e
 			return nil, fmt.Errorf("building OTLP logs resource: %w", err)
 		}
 
-		exporter, err := autoexport.NewLogExporter(ctx)
+		// exporters can keep their context, which must not pin the config that created them
+		exporter, err := autoexport.NewLogExporter(context.Background())
 		if err != nil {
 			return nil, fmt.Errorf("creating OTLP log exporter: %w", err)
 		}
 
-		p.provider = sdklog.NewLoggerProvider(
-			sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
-			sdklog.WithResource(res),
-		)
+		opts := []sdklog.LoggerProviderOption{sdklog.WithResource(res)}
+		// without a processor, the core is disabled and entries aren't encoded
+		if !autoexport.IsNoneLogExporter(exporter) {
+			opts = append(opts, sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)))
+		}
+		p.provider = sdklog.NewLoggerProvider(opts...)
 	}
 	p.users++
 

@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -33,9 +34,11 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/internal"
 )
 
 type otlpCollector struct {
@@ -189,6 +192,112 @@ func TestOTLPCoreAppliesFieldFilters(t *testing.T) {
 	}
 	if !reflect.DeepEqual(request, map[string]string{"remote_ip": "REDACTED", "host": "example.com"}) {
 		t.Errorf("unexpected request attribute %v", request)
+	}
+}
+
+func TestOTLPCoreFiltersRenderedValues(t *testing.T) {
+	collector := newOTLPCollector(t)
+	core := provisionOTLPCore(t)
+	err := core.ConfigureFromLogEncoder(&FilterEncoder{Fields: map[string]LogFieldFilter{
+		"ip":    &HashFilter{},
+		"error": &HashFilter{},
+		"user":  DeleteFilter{},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := zap.New(core)
+	logger.Info("filtered",
+		zap.Stringer("ip", net.ParseIP("192.0.2.1")),
+		zap.Error(errors.New("secret")),
+		zap.Inline(testObject{"user": "kevin", "host": "example.com"}),
+	)
+	logger.Info("unfiltered", zap.NamedError("cause", errors.New("visible")))
+	if err := core.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+
+	for msg, want := range map[string]map[string]string{
+		"filtered":   {"ip": hash("192.0.2.1"), "error": hash("secret"), "host": "example.com"},
+		"unfiltered": {"cause": "visible"},
+	} {
+		rec, _ := collector.record(msg)
+		if rec == nil {
+			t.Fatalf("expected the %s record to be exported", msg)
+		}
+		got := map[string]string{}
+		for _, kv := range rec.GetAttributes() {
+			got[kv.GetKey()] = kv.GetValue().GetStringValue()
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got attributes %v, want %v", msg, got, want)
+		}
+	}
+}
+
+// Whatever the type of a field, OTLP must not export what the log's format hides.
+func TestOTLPCoreFiltersLikeFilterEncoder(t *testing.T) {
+	regexpFilter := &RegexpFilter{RawRegexp: "nomatch"}
+	if err := regexpFilter.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	collector := newOTLPCollector(t)
+	core := provisionOTLPCore(t)
+	err := core.ConfigureFromLogEncoder(&FilterEncoder{
+		Fields: map[string]LogFieldFilter{
+			"tokens":    DeleteFilter{},
+			"user":      DeleteFilter{},
+			"reflected": &HashFilter{},
+			"namespace": DeleteFilter{},
+		},
+		wrapped: &FilterEncoder{Fields: map[string]LogFieldFilter{
+			"tokens": regexpFilter,
+			"user":   &ReplaceFilter{Value: "REDACTED"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zap.New(core).Info("filtered",
+		zap.Array("tokens", internal.LoggableStringArray{"secret"}),
+		zap.String("user", "kevin"),
+		zap.Reflect("reflected", "secret"),
+		zap.Namespace("namespace"),
+		zap.String("msg", "kept"),
+	)
+	if err := core.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, _ := collector.record("filtered")
+	if rec == nil {
+		t.Fatal("expected the record to be exported")
+	}
+	attrs := map[string]*commonpb.AnyValue{}
+	for _, kv := range rec.GetAttributes() {
+		attrs[kv.GetKey()] = kv.GetValue()
+	}
+	if len(attrs) != 2 {
+		t.Errorf("expected the deleted fields to stay deleted, got %v", attrs)
+	}
+	if got := attrs["reflected"].GetStringValue(); got != hash("secret") {
+		t.Errorf("expected the reflected value to be hashed, got %q", got)
+	}
+	if ns := attrs["namespace"].GetKvlistValue().GetValues(); len(ns) != 1 || ns[0].GetKey() != "msg" {
+		t.Errorf("expected the namespace to be kept, got %v", ns)
+	}
+}
+
+func TestOTLPCoreNoneExporterDisablesCore(t *testing.T) {
+	t.Setenv("OTEL_LOGS_EXPORTER", "none")
+	core := provisionOTLPCore(t)
+	if core.Enabled(zapcore.ErrorLevel) {
+		t.Error("expected the core to be disabled")
+	}
+	if err := core.Cleanup(); err != nil {
+		t.Fatal(err)
 	}
 }
 
