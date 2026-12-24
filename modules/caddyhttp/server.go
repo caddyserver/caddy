@@ -35,7 +35,7 @@ import (
 	"github.com/caddyserver/certmagic"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
-	h3qlog "github.com/quic-go/quic-go/http3/qlog"
+	"github.com/quic-go/quic-go/qlog"
 	"github.com/quic-go/webtransport-go"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -642,7 +642,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// being silently overwritten by the first read/write.
 	rc := http.NewResponseController(w)
 	var readHardDeadline, writeHardDeadline time.Time
-	if s.ReadTimeout > 0 {
+	// There is no body read to bound when net/http already supplied NoBody.
+	// Installing a synthetic deadline here can cancel a bodyless request
+	// after its handler explicitly clears the connection read deadline.
+	if s.ReadTimeout > 0 && r.Body != http.NoBody {
 		readHardDeadline = start.Add(time.Duration(s.ReadTimeout))
 	}
 	if s.WriteTimeout > 0 {
@@ -991,7 +994,7 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 		if err != nil {
 			hostname = r.Host // OK; probably lacked port
 		}
-		if !strings.EqualFold(r.TLS.ServerName, hostname) {
+		if !asciiEqualFold(r.TLS.ServerName, hostname) {
 			err := fmt.Errorf("strict host matching: TLS ServerName (%s) and HTTP Host (%s) values differ",
 				r.TLS.ServerName, hostname)
 			r.Close = true
@@ -999,6 +1002,32 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 		}
 	}
 	return next.ServeHTTP(w, r)
+}
+
+// asciiEqualFold reports whether s and t are equal, ASCII-case-insensitively.
+// The server name and the host are compared with it rather than with
+// strings.EqualFold, which folds Unicode: U+017F and U+212A are equal to 's'
+// and 'k' there, but caddytls matches connection policies on ASCII-lowercased
+// names and punycodes a server name that is not ASCII, so an SNI value holding
+// either rune selects a policy for a different name than it folds onto here.
+func asciiEqualFold(s, t string) bool {
+	if len(s) != len(t) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if asciiLower(s[i]) != asciiLower(t[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiLower returns the ASCII lowercase version of b.
+func asciiLower(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 // listenersUseAnyPortOtherThan returns true if there are any
@@ -1237,11 +1266,12 @@ func (s *Server) http3ServerForListener(h3ln http3.QUICListener) *http3.Server {
 // buildHTTP3Server constructs the http3.Server used by this server for
 // HTTP/3. When WebTransport is enabled, the server is additionally
 // configured for WebTransport: WT enablement is advertised in SETTINGS,
-// DATAGRAMs are enabled, QUIC stream-reset partial delivery is enabled,
-// and a ConnContext hook stashes the *quic.Conn in each request's context
-// so handlers can call webtransport.Server.Upgrade. When disabled, none of
-// those modifications are applied and the returned server is
-// bit-for-bit identical to the pre-WebTransport implementation.
+// DATAGRAMs are enabled, QUIC stream-reset partial delivery and explicit
+// stream-credit release are enabled, and a ConnContext hook stashes the
+// *quic.Conn in each request's context so handlers can call
+// webtransport.Server.Upgrade. When disabled, none of those modifications
+// are applied and the returned server is bit-for-bit identical to the
+// pre-WebTransport implementation.
 func (s *Server) buildHTTP3Server(tlsCfg *tls.Config) *http3.Server {
 	return s.buildHTTP3ServerWithWebTransport(tlsCfg, s.webTransportEnabled())
 }
@@ -1250,7 +1280,7 @@ func (s *Server) buildHTTP3ServerWithWebTransport(tlsCfg *tls.Config, enableWT b
 	qc := &quic.Config{
 		Versions:          []quic.Version{quic.Version1, quic.Version2},
 		InitialPacketSize: 1200,
-		Tracer:            h3qlog.DefaultConnectionTracer,
+		Tracer:            qlog.DefaultConnectionTracer,
 	}
 	h3 := &http3.Server{
 		Handler:        s,
@@ -1261,6 +1291,7 @@ func (s *Server) buildHTTP3ServerWithWebTransport(tlsCfg *tls.Config, enableWT b
 	}
 	if enableWT {
 		qc.EnableStreamResetPartialDelivery = true
+		qc.RequireStreamCreditRelease = true
 		// Stash the conn before ConfigureHTTP3Server wraps ConnContext, so
 		// ServeHTTP can attribute the request to this raw connection.
 		h3.ConnContext = func(ctx context.Context, c *quic.Conn) context.Context {
