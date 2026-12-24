@@ -70,6 +70,59 @@ func TestHTTPInclude(t *testing.T) {
 	}
 }
 
+// headerRecorder records the headers of the virtual request it is given.
+type headerRecorder struct{ header http.Header }
+
+func (h *headerRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.header = r.Header.Clone()
+	w.Write([]byte("ok"))
+}
+
+func TestHTTPIncludeClientIPHeaders(t *testing.T) {
+	for i, test := range []struct {
+		trusted bool
+		expect  string
+	}{
+		{trusted: false, expect: ""},
+		{trusted: true, expect: "10.1.2.3"},
+	} {
+		tplContext := getContextOrFail(t)
+		recorder := new(headerRecorder)
+		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, http.Handler(recorder))
+		ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{
+			caddyhttp.TrustedProxyVarKey: test.trusted,
+		})
+		tplContext.Req = tplContext.Req.WithContext(ctx)
+		tplContext.Req.Header.Set("X-Forwarded-For", "10.1.2.3")
+
+		if _, err := tplContext.funcHTTPInclude("/foo/bar"); err != nil {
+			t.Fatalf("Test %d: got error: %v", i, err)
+		}
+		if actual := recorder.header.Get("X-Forwarded-For"); actual != test.expect {
+			t.Errorf("Test %d: expected X-Forwarded-For %q but got %q", i, test.expect, actual)
+		}
+	}
+}
+
+func TestClientIPHeaders(t *testing.T) {
+	for i, test := range []struct {
+		handler http.Handler
+		expect  []string
+	}{
+		{handler: new(headerRecorder), expect: []string{"X-Forwarded-For"}},
+		{handler: new(caddyhttp.Server), expect: []string{"X-Forwarded-For"}},
+		{
+			handler: &caddyhttp.Server{ClientIPHeaders: []string{"CF-Connecting-IP"}},
+			expect:  []string{"CF-Connecting-IP"},
+		},
+	} {
+		actual := clientIPHeaders(test.handler)
+		if !reflect.DeepEqual(actual, test.expect) {
+			t.Errorf("Test %d: expected %v but got %v", i, test.expect, actual)
+		}
+	}
+}
+
 func TestMarkdown(t *testing.T) {
 	tplContext := getContextOrFail(t)
 
@@ -721,6 +774,7 @@ func initTestContext() (TemplateContext, error) {
 		RespHeader: WrappedHeader{make(http.Header)},
 	}, nil
 }
+
 // TestFuncPlaceholderPropagatesOnlyBodyLimitMarker verifies that the template
 // placeholder function aborts only on the request-body limit marker and keeps
 // rendering unrelated errors as text, exactly like before.
