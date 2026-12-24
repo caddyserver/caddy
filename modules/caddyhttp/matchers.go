@@ -497,6 +497,9 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 			// the pattern may be meant to match repeated slashes, so keep
 			// them too, unless that hides which path handlers will use
 			reqPathForPattern := CleanPath(escapedPath, mergeSlashes)
+			if reqPathForPattern == resolvedPath {
+				continue // already compared
+			}
 			if p, hiddenDots := resolveEscapedPath(reqPathForPattern); !hiddenDots && p == resolvedPath &&
 				m.matchPatternWithEscapeSequence(reqPathForPattern, matchPattern) {
 				return true, nil
@@ -562,6 +565,12 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 // leaves all other escapes as they are. It also reports whether p had any dot
 // segments.
 func resolveEscapedPath(p string) (resolved string, hadDots bool) {
+	// fast path: nothing to resolve
+	if strings.HasPrefix(p, "/") && !slices.ContainsFunc([]string{"//", "/.", "%2f", "%2F", "%2e", "%2E"},
+		func(s string) bool { return strings.Contains(p, s) }) {
+		return p, false
+	}
+
 	// split at escaped slashes too, but mark them to restore them later;
 	// an escaped path can't contain a NUL byte
 	var segments []string
