@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -125,14 +126,41 @@ type canSetKeepAliveConfig interface {
 	SetKeepAliveConfig(config net.KeepAliveConfig) error
 }
 
+type deadlineListener interface {
+	SetDeadline(time.Time) error
+}
+
 func (fcl *fakeCloseListener) Accept() (net.Conn, error) {
+	fcl.sharedListener.deadlineMu.Lock()
 	// if the listener is already "closed", return error
 	if fcl.closed.Load() {
+		fcl.sharedListener.deadlineMu.Unlock()
 		return nil, fakeClosedErr(fcl)
 	}
+	if fcl.sharedListener.acceptors == nil {
+		fcl.sharedListener.acceptors = make(map[*fakeCloseListener]int)
+	}
+	fcl.sharedListener.acceptors[fcl]++
+	fcl.sharedListener.deadlineMu.Unlock()
 
 	// call underlying accept
 	conn, err := fcl.sharedListener.Accept()
+
+	fcl.sharedListener.deadlineMu.Lock()
+	if count := fcl.sharedListener.acceptors[fcl] - 1; count > 0 {
+		fcl.sharedListener.acceptors[fcl] = count
+	} else {
+		delete(fcl.sharedListener.acceptors, fcl)
+	}
+	closed := fcl.closed.Load()
+	keepDeadline := fcl.sharedListener.hasClosedAcceptorLocked()
+	if !keepDeadline {
+		// Clear any past deadline once no closed sibling still needs to observe it,
+		// so surviving listeners resume blocking on Accept().
+		_ = fcl.sharedListener.clearDeadlineLocked()
+	}
+	fcl.sharedListener.deadlineMu.Unlock()
+
 	if err == nil {
 		// if 0, do nothing, Go's default is already set
 		// and if the connection allows setting KeepAlive, set it
@@ -147,25 +175,17 @@ func (fcl *fakeCloseListener) Accept() (net.Conn, error) {
 
 	// since Accept() returned an error, it may be because our reference to
 	// the listener (this fakeCloseListener) may have been closed, i.e. the
-	// server is shutting down; in that case, we need to clear the deadline
-	// that we set when Close() was called, and return a non-temporary and
-	// non-timeout error value to the caller, masking the "true" error, so
-	// that server loops / goroutines won't retry, linger, and leak
-	if fcl.closed.Load() {
-		// we dereference the sharedListener explicitly even though it's embedded
-		// so that it's clear in the code that side-effects are shared with other
-		// users of this listener, not just our own reference to it; we also don't
-		// do anything with the error because all we could do is log it, but we
-		// explicitly assign it to nothing so we don't forget it's there if needed
-		_ = fcl.sharedListener.clearDeadline()
-
+	// server is shutting down; in that case, mask any timeout error with a
+	// non-temporary, non-timeout error value so server loops exit cleanly
+	if closed {
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 			return nil, fakeClosedErr(fcl)
 		}
-	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-		// still open: this timeout is a past deadline a sibling set in Close(),
-		// clear it so the server loop resumes instead of spinning on it
-		_ = fcl.sharedListener.clearDeadline()
+	} else if keepDeadline {
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			// Yield so the closed sibling can exit Accept() and clear the deadline.
+			runtime.Gosched()
+		}
 	}
 
 	return nil, err
@@ -184,7 +204,11 @@ func (fcl *fakeCloseListener) Close() error {
 		// file). But we can set the deadline in the past,
 		// and this is kind of cheating, but it works, and
 		// it apparently even works on Windows.
-		_ = fcl.sharedListener.setDeadline()
+		fcl.sharedListener.deadlineMu.Lock()
+		if fcl.sharedListener.acceptors[fcl] > 0 {
+			_ = fcl.sharedListener.setDeadlineLocked()
+		}
+		fcl.sharedListener.deadlineMu.Unlock()
 		_, _ = listenerPool.Delete(fcl.sharedListener.key)
 	}
 	return nil
@@ -198,34 +222,45 @@ type sharedListener struct {
 	key        string // uniquely identifies this listener
 	deadline   bool   // whether a deadline is currently set
 	deadlineMu sync.Mutex
+	// acceptors tracks active Accept() calls per fakeCloseListener so a
+	// surviving sibling does not clear a past deadline before a closed
+	// sibling exits Accept().
+	acceptors map[*fakeCloseListener]int
 }
 
-func (sl *sharedListener) clearDeadline() error {
-	var err error
-	sl.deadlineMu.Lock()
-	if sl.deadline {
-		switch ln := sl.Listener.(type) {
-		case *net.TCPListener:
-			err = ln.SetDeadline(time.Time{})
+func (sl *sharedListener) hasClosedAcceptorLocked() bool {
+	for acceptor, count := range sl.acceptors {
+		if count > 0 && acceptor.closed.Load() {
+			return true
 		}
-		sl.deadline = false
 	}
-	sl.deadlineMu.Unlock()
+	return false
+}
+
+func (sl *sharedListener) clearDeadlineLocked() error {
+	if !sl.deadline {
+		return nil
+	}
+	var err error
+	if ln, ok := sl.Listener.(deadlineListener); ok {
+		err = ln.SetDeadline(time.Time{})
+	}
+	sl.deadline = false
 	return err
 }
 
-func (sl *sharedListener) setDeadline() error {
-	timeInPast := time.Now().Add(-1 * time.Minute)
-	var err error
-	sl.deadlineMu.Lock()
-	if !sl.deadline {
-		switch ln := sl.Listener.(type) {
-		case *net.TCPListener:
-			err = ln.SetDeadline(timeInPast)
-		}
+func (sl *sharedListener) setDeadlineLocked() error {
+	if sl.deadline {
+		return nil
+	}
+	ln, ok := sl.Listener.(deadlineListener)
+	if !ok {
+		return nil
+	}
+	err := ln.SetDeadline(time.Now().Add(-1 * time.Minute))
+	if err == nil {
 		sl.deadline = true
 	}
-	sl.deadlineMu.Unlock()
 	return err
 }
 
