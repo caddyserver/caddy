@@ -83,6 +83,17 @@ func TestMatchPathEscapedPatternResolvesPath(t *testing.T) {
 		{"/bands%2F%*", "/bandsX%2Fone", false},
 		{"/bands%2F%*", "/bandsX%2Fone/two", false},
 
+		// an escaped trailing slash stays escaped
+		{"/bands/%*/%*", "/bands/AC%2F", false},
+		{"/uploads/%*", "/uploads%2F", true},
+
+		// dot segments don't hide repeated slashes
+		{"/proxy/https%3A%2F%2F%*", "/proxy/https%3A%2F%2Fexample.com%2F%2e%2Fpic", true},
+		{"/proxy/https%3A%2F%2F%*", "/proxy/https%3A%2F%2Fexample.com/x/%2e%2e/pic", true},
+		{"/proxy/https%3A%2F%2F%*", "/proxy/https%3A%2F%2Fexample.com%2Fpic%2F%2F.", true},
+		{"/proxy/https%3A%2F%2F%*", "/proxy/https%3A%2F%2Fexample.com%2Fx%2F%2F..%2Fpic", true},
+		{"/proxy/https%3A%2F%2F%*", "/proxy/https%3A%2F%2F..%2F..%2Fuploads/shell.php", false},
+
 		// double escapes are not dot segments
 		{"/uploads/%*", "/x/%252e%252e/uploads/shell.php", false},
 
