@@ -101,6 +101,8 @@ type (
 	// will match `/bands/AC%2fDC/` whereas `/bands/*/` will not. Note that a
 	// pattern ending in a bare trailing wildcard, such as `/bands/*`, is a
 	// prefix match in normalized space, so it does match `/bands/AC%2fDC`.
+	// Likewise, a pattern whose only wildcard is a trailing `%*` is a prefix
+	// match: `/bands/%*` matches `/bands/AC%2fDC/albums`.
 	//
 	// This matcher is fast, so it does not support regular expressions or
 	// capture groups. For slower but more powerful matching, use the
@@ -484,12 +486,27 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 				matchPattern = windowsEscapedPathSeparatorRepl.Replace(matchPattern)
 				escapedPath = normalizeWindowsEscapedPath(escapedPath)
 			}
-			reqPathForPattern := CleanPath(escapedPath, mergeSlashes)
-			if m.matchPatternWithEscapeSequence(reqPathForPattern, matchPattern) {
+
+			// escapes can hide slashes and dot segments from CleanPath, but
+			// handlers decode the path first, so match what they will use
+			resolvedPath, _ := resolveEscapedPath(escapedPath)
+			if m.matchPatternWithEscapeSequence(resolvedPath, matchPattern) {
 				return true, nil
 			}
 
-			// doing prefix/suffix/substring matches doesn't make sense
+			// the pattern may be meant to match repeated slashes, so keep
+			// them too, unless that hides which path handlers will use
+			reqPathForPattern := CleanPath(escapedPath, mergeSlashes)
+			if reqPathForPattern == resolvedPath {
+				continue // already compared
+			}
+			if p, hiddenDots := resolveEscapedPath(reqPathForPattern); !hiddenDots && p == resolvedPath &&
+				m.matchPatternWithEscapeSequence(reqPathForPattern, matchPattern) {
+				return true, nil
+			}
+
+			// prefix matches are handled above; doing suffix/substring
+			// matches doesn't make sense
 			continue
 		}
 
@@ -542,6 +559,47 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 	}
 	return false, nil
 }
+
+// resolveEscapedPath resolves dot segments and merges repeated slashes in an
+// escaped path even if they are escaped, as handlers do after decoding it, and
+// leaves all other escapes as they are. It also reports whether p had any dot
+// segments.
+func resolveEscapedPath(p string) (resolved string, hadDots bool) {
+	// fast path: nothing to resolve
+	if strings.HasPrefix(p, "/") && !slices.ContainsFunc([]string{"//", "/.", "%2f", "%2F", "%2e", "%2E"},
+		func(s string) bool { return strings.Contains(p, s) }) {
+		return p, false
+	}
+
+	// split at escaped slashes too, but mark them to restore them later;
+	// an escaped path can't contain a NUL byte
+	var segments []string
+	trailingSlash := ""
+	for segment := range strings.SplitSeq(escapedSlashRepl.Replace(p), "/") {
+		trailingSlash = ""
+		switch escapedDotRepl.Replace(strings.TrimPrefix(segment, "\x00")) {
+		case "":
+			trailingSlash = "/"
+		case ".":
+			hadDots = true
+		case "..":
+			hadDots = true
+			segments = segments[:max(len(segments)-1, 0)]
+		default:
+			segments = append(segments, segment)
+		}
+	}
+	if len(segments) == 0 {
+		return "/", hadDots
+	}
+	resolved = "/" + strings.TrimPrefix(strings.Join(segments, "/"), "\x00") + trailingSlash
+	return strings.ReplaceAll(resolved, "/\x00", "%2F"), hadDots
+}
+
+var (
+	escapedSlashRepl = strings.NewReplacer("%2f", "/\x00", "%2F", "/\x00")
+	escapedDotRepl   = strings.NewReplacer("%2e", ".", "%2E", ".")
+)
 
 func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) bool {
 	escapedPath = lowerPath(escapedPath)
@@ -661,8 +719,15 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 	matchPath = strings.ReplaceAll(matchPath, "%*", "*")
 
 	// ignore error here because we can't handle it anyway
-	matches, _ := path.Match(matchPath, lowerPath(sb.String()))
-	return matches
+	comparePath := lowerPath(sb.String())
+	if matches, _ := path.Match(matchPath, comparePath); matches {
+		return true
+	}
+
+	// a trailing wildcard is a prefix match if it is the only one, as in
+	// patterns without escapes; path.Match alone would stop at a slash
+	prefix, isPrefix := strings.CutSuffix(matchPath, "*")
+	return isPrefix && !strings.Contains(prefix, "*") && strings.HasPrefix(comparePath, prefix)
 }
 
 // lowerPath lowercases Unicode text without replacing invalid UTF-8 path bytes.
@@ -802,7 +867,7 @@ func normalizeWindowsEscapedPath(p string) string {
 	start := 0
 	flush := func(end int) {
 		seg := p[start:end]
-		if seg != "." && seg != ".." {
+		if dots := escapedDotRepl.Replace(seg); dots != "." && dots != ".." {
 			seg = trimWindowsEscapedTrailingDotSpace(seg)
 		}
 		sb.WriteString(seg)
