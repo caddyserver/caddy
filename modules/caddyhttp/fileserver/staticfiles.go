@@ -174,6 +174,11 @@ type FileServer struct {
 	PrecompressedOrder []string `json:"precompressed_order,omitempty"`
 	precompressors     map[string]encode.Precompressed
 
+	// If true, precompressed sidecar files can be served even when the
+	// uncompressed base file does not exist on disk. By default, this is
+	// false so requests for missing files fail fast without extra stat calls.
+	PreferPrecompressed bool `json:"prefer_precompressed,omitempty"`
+
 	// List of file extensions to try to read Etags from.
 	// If set, file Etags will be read from sidecar files
 	// with any of these suffixes, instead of generating
@@ -329,17 +334,24 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 	}
 
 	// get information about the file
+	hasBase := true
 	info, err := fs.Stat(fileSystem, filename)
 	if err != nil {
 		err = fsrv.mapDirOpenError(fileSystem, err, filename)
 		if errors.Is(err, fs.ErrNotExist) {
-			return fsrv.notFound(w, r, next)
+			if preInfo, ok := fsrv.findPrecompressed(fileSystem, filename, filesToHide, r); ok {
+				info = preInfo
+				hasBase = false
+			} else {
+				return fsrv.notFound(w, r, next)
+			}
 		} else if errors.Is(err, fs.ErrInvalid) {
 			return caddyhttp.Error(http.StatusBadRequest, err)
 		} else if errors.Is(err, fs.ErrPermission) {
 			return caddyhttp.Error(http.StatusForbidden, err)
+		} else {
+			return caddyhttp.Error(http.StatusInternalServerError, err)
 		}
-		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
 
 	// if the request mapped to a directory, see if
@@ -362,7 +374,12 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 			indexInfo, err := fs.Stat(fileSystem, indexPath)
 			if err != nil {
-				continue
+				var ok bool
+				indexInfo, ok = fsrv.findPrecompressed(fileSystem, indexPath, filesToHide, r)
+				if !ok {
+					continue
+				}
+				hasBase = false
 			}
 
 			// don't rewrite the request path to append
@@ -531,6 +548,9 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 	// no precompressed file found, use the actual file
 	if file == nil {
+		if !hasBase {
+			return fsrv.notFound(w, r, next)
+		}
 		if c := fsrv.logger.Check(zapcore.DebugLevel, "opening file"); c != nil {
 			c.Write(zap.String("filename", filename))
 		}
@@ -873,6 +893,30 @@ func (fsrv *FileServer) getEtagFromFile(fileSystem fs.FS, filename string) (stri
 		return string(etag), nil
 	}
 	return "", nil
+}
+
+// findPrecompressed checks whether an acceptable, non-hidden precompressed
+// sidecar file exists for filename when PreferPrecompressed is enabled.
+func (fsrv *FileServer) findPrecompressed(fileSystem fs.FS, filename string, filesToHide []string, r *http.Request) (fs.FileInfo, bool) {
+	if !fsrv.PreferPrecompressed || len(fsrv.precompressors) == 0 {
+		return nil, false
+	}
+	for _, ae := range encode.AcceptedEncodings(r, fsrv.PrecompressedOrder) {
+		precompress, ok := fsrv.precompressors[ae]
+		if !ok {
+			continue
+		}
+		compressedFilename := filename + precompress.Suffix()
+		if fileHidden(compressedFilename, filesToHide) {
+			continue
+		}
+		compressedInfo, err := fs.Stat(fileSystem, compressedFilename)
+		if err != nil || compressedInfo.IsDir() {
+			continue
+		}
+		return compressedInfo, true
+	}
+	return nil, false
 }
 
 // redirect performs a redirect to a given path. The 'toPath' parameter

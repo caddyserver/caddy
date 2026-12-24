@@ -7,6 +7,11 @@ file_server {
 file_server {
 	precompressed
 }
+
+file_server {
+	precompressed gzip
+	prefer_precompressed
+}
 ----------
 {
 	"apps": {
@@ -50,6 +55,19 @@ file_server {
 										"zstd",
 										"gzip"
 									]
+								},
+								{
+									"handler": "file_server",
+									"hide": [
+										"./Caddyfile"
+									],
+									"precompressed": {
+										"gzip": {}
+									},
+									"precompressed_order": [
+										"gzip"
+									],
+									"prefer_precompressed": true
 								}
 							]
 						}
