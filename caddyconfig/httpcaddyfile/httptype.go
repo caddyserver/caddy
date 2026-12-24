@@ -591,14 +591,32 @@ func (st *ServerType) serversFromPairings(
 		// have the same host bound to the same interface (listener
 		// address), otherwise their routes will improperly be added
 		// to the same server (see issue #4635)
-		for j, sblock1 := range p.serverBlocks {
-			for _, key := range sblock1.block.GetKeysText() {
-				for k, sblock2 := range p.serverBlocks {
-					if k == j {
-						continue
-					}
-					if slices.Contains(sblock2.block.GetKeysText(), key) {
-						return nil, fmt.Errorf("ambiguous site definition: %s", key)
+		owners := make(map[string]int, len(p.serverBlocks))
+		ambiguous := false
+		for j, sblock := range p.serverBlocks {
+			for _, key := range sblock.block.GetKeysText() {
+				if owner, ok := owners[key]; ok && owner != j {
+					ambiguous = true
+					break
+				}
+				owners[key] = j
+			}
+			if ambiguous {
+				break
+			}
+		}
+		if ambiguous {
+			// rescan in block order so the reported key is the same
+			// as it was when this scan was unconditional
+			for j, sblock1 := range p.serverBlocks {
+				for _, key := range sblock1.block.GetKeysText() {
+					for k, sblock2 := range p.serverBlocks {
+						if k == j {
+							continue
+						}
+						if slices.Contains(sblock2.block.GetKeysText(), key) {
+							return nil, fmt.Errorf("ambiguous site definition: %s", key)
+						}
 					}
 				}
 			}
