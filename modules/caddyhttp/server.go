@@ -666,6 +666,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Logger:            s.logger,
 			DrainDeadline:     r.ProtoMajor == 1 && r.ContentLength != 0,
 			ClearBetweenReads: r.ProtoMajor == 2,
+			OnTimeout: func() {
+				if r.ProtoMajor == 1 {
+					w.Header().Set("Connection", "close")
+					r.Close = true
+				}
+			},
 		}
 		defer idleReader.HandlerDone()
 		r.Body = idleReader
