@@ -82,6 +82,12 @@ func (st *ServerType) mapAddressToProtocolToServerBlocks(originalServerBlocks []
 ) (map[string]map[string][]serverBlock, error) {
 	addrToProtocolToServerBlocks := map[string]map[string][]serverBlock{}
 
+	_, behindProxy := options["behind_proxy"]
+	httpsPort := strconv.Itoa(caddyhttp.DefaultHTTPSPort)
+	if hsport, ok := options["https_port"]; ok {
+		httpsPort = strconv.Itoa(hsport.(int))
+	}
+
 	type keyWithParsedKey struct {
 		key       caddyfile.Token
 		parsedKey Address
@@ -100,6 +106,11 @@ func (st *ServerType) mapAddressToProtocolToServerBlocks(originalServerBlocks []
 				return nil, fmt.Errorf("parsing key: %v", err)
 			}
 			parsedKey = parsedKey.Normalize()
+
+			// the proxy terminates TLS, so only serve HTTPS when explicitly asked to
+			if behindProxy && parsedKey.Scheme == "" && parsedKey.Port != httpsPort && !sblock.hasDirective("tls") {
+				parsedKey.Scheme = "http"
+			}
 
 			// a key can have multiple listener addresses if there are multiple
 			// arguments to the 'bind' directive (although they will all have
