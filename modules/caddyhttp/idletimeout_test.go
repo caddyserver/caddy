@@ -1635,6 +1635,109 @@ func TestIdleTimeoutWriterRestoresHardDeadline(t *testing.T) {
 	}
 }
 
+func TestIdleTimeoutReaderDisable(t *testing.T) {
+	t.Run("clears armed idle deadline and preserves hard ceiling", func(t *testing.T) {
+		hard := time.Now().Add(time.Minute)
+		rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		r := &IdleTimeoutReader{
+			ReadCloser: io.NopCloser(strings.NewReader("abcd")),
+			Ctrl:       http.NewResponseController(rec),
+			Deadline:   IdleDeadline{Timeout: time.Hour, HardDeadline: hard},
+			Logger:     zap.NewNop(),
+		}
+
+		_, err := r.Read(make([]byte, 1))
+		require.NoError(t, err)
+		require.Len(t, rec.snapshot(), 1)
+
+		restore := r.Disable()
+		deadlines := rec.snapshot()
+		require.Len(t, deadlines, 2)
+		assert.Equal(t, hard, deadlines[1])
+
+		_, err = r.Read(make([]byte, 1))
+		require.NoError(t, err)
+		assert.Len(t, rec.snapshot(), 2)
+
+		restore()
+		deadlines = rec.snapshot()
+		require.Len(t, deadlines, 3)
+		assert.Equal(t, hard, deadlines[2])
+	})
+
+	t.Run("positive override re-enables while disabled", func(t *testing.T) {
+		rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		r := &IdleTimeoutReader{
+			ReadCloser: io.NopCloser(strings.NewReader("abcd")),
+			Ctrl:       http.NewResponseController(rec),
+			Deadline:   IdleDeadline{Timeout: time.Hour},
+			Logger:     zap.NewNop(),
+		}
+
+		restoreDisable := r.Disable()
+		restoreInner := r.Override(time.Minute, 0)
+		_, err := r.Read(make([]byte, 1))
+		require.NoError(t, err)
+		deadlines := rec.snapshot()
+		require.Len(t, deadlines, 1)
+		assert.False(t, deadlines[0].IsZero())
+
+		restoreInner()
+		deadlines = rec.snapshot()
+		require.Len(t, deadlines, 2)
+		assert.True(t, deadlines[1].IsZero())
+
+		restoreDisable()
+	})
+
+	t.Run("does not re-arm after EOF while disabled", func(t *testing.T) {
+		rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		r := &IdleTimeoutReader{
+			ReadCloser: io.NopCloser(strings.NewReader("ab")),
+			Ctrl:       http.NewResponseController(rec),
+			Deadline:   IdleDeadline{Timeout: time.Hour},
+			Logger:     zap.NewNop(),
+		}
+
+		_, err := r.Read(make([]byte, 1))
+		require.NoError(t, err)
+		restore := r.Disable()
+		_, err = io.Copy(io.Discard, r)
+		require.NoError(t, err)
+		count := len(rec.snapshot())
+		restore()
+		assert.Len(t, rec.snapshot(), count)
+	})
+}
+
+func TestIdleTimeoutWriterDisable(t *testing.T) {
+	hard := time.Now().Add(time.Minute)
+	rec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	w := &IdleTimeoutWriter{
+		ResponseWriterWrapper: &ResponseWriterWrapper{ResponseWriter: rec},
+		Ctrl:                  http.NewResponseController(rec),
+		Deadline:              IdleDeadline{Timeout: time.Hour, HardDeadline: hard},
+		Logger:                zap.NewNop(),
+	}
+
+	_, err := w.Write([]byte("a"))
+	require.NoError(t, err)
+	require.Len(t, rec.deadlines, 1)
+
+	restore := w.Disable()
+	require.Len(t, rec.deadlines, 2)
+	assert.Equal(t, hard, rec.deadlines[1])
+
+	_, err = w.Write([]byte("b"))
+	require.NoError(t, err)
+	require.NoError(t, w.FlushError())
+	assert.Len(t, rec.deadlines, 2)
+
+	restore()
+	require.Len(t, rec.deadlines, 3)
+	assert.Equal(t, hard, rec.deadlines[2])
+}
+
 func TestIdleDeadlineMinRateLargeTransfer(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	const gb = 1_000_000_000
