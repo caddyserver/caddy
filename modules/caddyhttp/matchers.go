@@ -656,6 +656,9 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 
 			// if not a wildcard ("%*"), compare literally; consume next two bytes of pattern
 			if len(matchPath) >= iPattern+3 && matchPath[iPattern+1] != '*' {
+				if escapedPathCh == "" {
+					return false
+				}
 				sb.WriteString(escapedPathCh)
 				iPath += pathChLen
 				iPattern += 2

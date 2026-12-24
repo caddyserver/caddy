@@ -79,6 +79,10 @@ func TestMatchPathEscapedPatternResolvesPath(t *testing.T) {
 		{"/ok/%*", "/ok/a/..%2f..%2fuploads/shell.php", false},
 		{"/bands/%*/%*", "/bands/AC%2FDC/T.N.T/x", false},
 
+		// an escape in the pattern only matches the same escape
+		{"/bands%2F%*", "/bandsX%2Fone", false},
+		{"/bands%2F%*", "/bandsX%2Fone/two", false},
+
 		// double escapes are not dot segments
 		{"/uploads/%*", "/x/%252e%252e/uploads/shell.php", false},
 
