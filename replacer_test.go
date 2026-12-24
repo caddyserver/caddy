@@ -486,6 +486,25 @@ func TestReplacerNewWithoutFile(t *testing.T) {
 	}
 }
 
+// The copy shares the original's variables, so it needs the same mutex to change them.
+func TestReplacerWithoutFileSharesVariables(t *testing.T) {
+	rep := NewReplacer()
+	rep.Set("a", "1")
+	rep.Set("b1", "2")
+	rep.Set("keep", "3")
+
+	noFile := rep.WithoutFile()
+	noFile.Set("c", "4")
+	noFile.Delete("a")
+	noFile.DeleteByPrefix("b")
+
+	for key, want := range map[string]any{"a": nil, "b1": nil, "keep": "3", "c": "4"} {
+		if got, _ := rep.Get(key); got != want {
+			t.Errorf("%s: got %v, want %v", key, got, want)
+		}
+	}
+}
+
 func TestReplacerTimeNowRFC3339(t *testing.T) {
 	originalNowFunc := nowFunc
 	t.Cleanup(func() { nowFunc = originalNowFunc })
