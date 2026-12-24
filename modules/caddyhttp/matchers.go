@@ -101,6 +101,8 @@ type (
 	// will match `/bands/AC%2fDC/` whereas `/bands/*/` will not. Note that a
 	// pattern ending in a bare trailing wildcard, such as `/bands/*`, is a
 	// prefix match in normalized space, so it does match `/bands/AC%2fDC`.
+	// Likewise, a pattern whose only wildcard is a trailing `%*` is a prefix
+	// match: `/bands/%*` matches `/bands/AC%2fDC/albums`.
 	//
 	// This matcher is fast, so it does not support regular expressions or
 	// capture groups. For slower but more powerful matching, use the
@@ -500,7 +502,8 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 				return true, nil
 			}
 
-			// doing prefix/suffix/substring matches doesn't make sense
+			// prefix matches are handled above; doing suffix/substring
+			// matches doesn't make sense
 			continue
 		}
 
@@ -707,8 +710,15 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 	matchPath = strings.ReplaceAll(matchPath, "%*", "*")
 
 	// ignore error here because we can't handle it anyway
-	matches, _ := path.Match(matchPath, lowerPath(sb.String()))
-	return matches
+	comparePath := lowerPath(sb.String())
+	if matches, _ := path.Match(matchPath, comparePath); matches {
+		return true
+	}
+
+	// a trailing wildcard is a prefix match if it is the only one, as in
+	// patterns without escapes; path.Match alone would stop at a slash
+	prefix, isPrefix := strings.CutSuffix(matchPath, "*")
+	return isPrefix && !strings.Contains(prefix, "*") && strings.HasPrefix(comparePath, prefix)
 }
 
 // lowerPath lowercases Unicode text without replacing invalid UTF-8 path bytes.

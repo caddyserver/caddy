@@ -68,6 +68,17 @@ func TestMatchPathEscapedPatternResolvesPath(t *testing.T) {
 		{"/ok/%*", "/ok/%2e%2e/uploads/shell.php", false},
 		{"/api%2f%*", "/api%2f..%2fsecret.txt", false},
 
+		// a lone trailing wildcard is a prefix match, across slashes
+		{"/uploads/%*", "/uploads/shell.php/x", true},
+		{"/uploads/%*", "/uploads/a/b/c", true},
+		{"/uploads/%*", "/x/%2e%2e/uploads/shell.php%2Fx", true},
+		{"/adm%20panel/*", "/adm%20panel/sub/tool.php", true},
+		{"/uploads/%*", "/uploads", false},
+		{"/uploads/%*", "/uploadsx/shell.php", false},
+		{"/ok/%*", "/ok/a/../../uploads/shell.php", false},
+		{"/ok/%*", "/ok/a/..%2f..%2fuploads/shell.php", false},
+		{"/bands/%*/%*", "/bands/AC%2FDC/T.N.T/x", false},
+
 		// double escapes are not dot segments
 		{"/uploads/%*", "/x/%252e%252e/uploads/shell.php", false},
 

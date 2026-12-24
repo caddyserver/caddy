@@ -59,9 +59,11 @@ func TestEscapedPathRulesMatchServedFile(t *testing.T) {
 				"http://localhost:9080/uploads/shell.php":                          http.StatusForbidden,
 				"http://localhost:9080/x/%2e%2e/uploads/shell.php":                 http.StatusForbidden,
 				"http://localhost:9080/dirindex/x%2f..%2f..%2fuploads%2fshell.php": http.StatusForbidden,
+				"http://localhost:9080/uploads/shell.php/x":                        http.StatusForbidden,
 				"http://localhost:9080/%2Fuploads/shell.php":                       http.StatusForbidden,
 				"http://localhost:9080/%2Fadm%20panel/tool.php":                    http.StatusForbidden,
 				"http://127.0.0.1:9080/ok/page.php":                                http.StatusOK,
+				"http://127.0.0.1:9080/ok/x/..%2f..%2fuploads%2fshell.php":         http.StatusForbidden,
 				"http://127.0.0.1:9080/ok/..%2fuploads%2fshell.php":                http.StatusForbidden,
 			} {
 				req, err := http.NewRequest(http.MethodGet, target, nil)
