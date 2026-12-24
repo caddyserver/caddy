@@ -607,6 +607,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An absolute-form target without a path means "/" (RFC 9110 section 4.2.3),
+	// and is forwarded as such, so match it as such. CONNECT targets have no path.
+	if r.URL.Path == "" && r.Method != http.MethodConnect {
+		r.URL.Path = "/"
+	}
+
 	// Count HTTP/3 requests on connections ServeQUICConn owns. http3.Server
 	// does not track those, so shutdown uses this to tell an idle keepalive
 	// from work that still has to drain.
