@@ -886,8 +886,11 @@ func redirect(w http.ResponseWriter, r *http.Request, toPath string) error {
 	}
 	// preserve the query string if present
 	toURL.RawQuery = r.URL.RawQuery
-	// escape the path so it can be safely included in the Location header.
-	http.Redirect(w, r, toURL.String(), http.StatusPermanentRedirect) //nolint:gosec // toPath is a same-origin path and leading // is stripped above
+
+	// String escapes the path, including backslashes, which browsers treat
+	// as slashes. With leading double slashes also stripped above, the
+	// redirect always stays on the same origin.
+	http.Redirect(w, r, toURL.String(), http.StatusPermanentRedirect) //nolint:gosec
 	return nil
 }
 
