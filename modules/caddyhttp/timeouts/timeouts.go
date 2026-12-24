@@ -38,7 +38,8 @@ type Timeouts struct {
 	// How long to allow a read from the request body to stall before
 	// aborting the connection, reset on every successful read (like the
 	// server-wide read_idle_timeout, but scoped to routes matching this
-	// handler). If zero, the server-wide setting applies.
+	// handler). If zero, the server-wide setting applies. If negative,
+	// the idle timeout is disabled for matching requests.
 	// EXPERIMENTAL. Subject to change/removal.
 	ReadTimeout time.Duration `json:"read_timeout,omitempty"`
 
@@ -52,7 +53,8 @@ type Timeouts struct {
 	// How long to allow a write to the client to stall before aborting
 	// the connection, reset on every successful write (like the
 	// server-wide write_idle_timeout, but scoped to routes matching this
-	// handler). If zero, the server-wide setting applies.
+	// handler). If zero, the server-wide setting applies. If negative,
+	// the idle timeout is disabled for matching requests.
 	// EXPERIMENTAL. Subject to change/removal.
 	WriteTimeout time.Duration `json:"write_timeout,omitempty"`
 
@@ -87,7 +89,7 @@ func (t *Timeouts) Provision(ctx caddy.Context) error {
 }
 
 func (t Timeouts) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	if t.ReadTimeout <= 0 && t.WriteTimeout <= 0 {
+	if t.ReadTimeout == 0 && t.WriteTimeout == 0 {
 		return next.ServeHTTP(w, r)
 	}
 
@@ -100,10 +102,14 @@ func (t Timeouts) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	var rc *http.ResponseController
 	start := time.Now()
 
-	if t.ReadTimeout > 0 && r.Body != nil {
+	if t.ReadTimeout != 0 && r.Body != nil {
 		if idleReader != nil {
-			defer idleReader.Override(t.ReadTimeout, t.ReadMinRate)()
-		} else {
+			if t.ReadTimeout < 0 {
+				defer idleReader.Disable()()
+			} else {
+				defer idleReader.Override(t.ReadTimeout, t.ReadMinRate)()
+			}
+		} else if t.ReadTimeout > 0 {
 			//nolint:bodyclose
 			rc = http.NewResponseController(w)
 			idleReader = &caddyhttp.IdleTimeoutReader{
@@ -123,10 +129,14 @@ func (t Timeouts) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			wrapped = true
 		}
 	}
-	if t.WriteTimeout > 0 {
+	if t.WriteTimeout != 0 {
 		if idleWriter != nil {
-			defer idleWriter.Override(t.WriteTimeout, t.WriteMinRate, t.MaxWriteChunk)()
-		} else {
+			if t.WriteTimeout < 0 {
+				defer idleWriter.Disable()()
+			} else {
+				defer idleWriter.Override(t.WriteTimeout, t.WriteMinRate, t.MaxWriteChunk)()
+			}
+		} else if t.WriteTimeout > 0 {
 			if rc == nil {
 				//nolint:bodyclose
 				rc = http.NewResponseController(w)
