@@ -5,6 +5,9 @@
 {{ if $enableCsp -}}
   {{- .RespHeader.Set "Content-Security-Policy" $csp -}}
 {{ end -}}
+{{/* Links to other directories repeat the layout so that it survives navigation.
+     The current directory's breadcrumb is empty, so it keeps the query anyway. */}}{{ $layoutQuery := "" -}}
+{{ with .Layout }}{{ $layoutQuery = print "?layout=" . }}{{ end -}}
 {{- define "icon"}}
 	{{- if .IsDir}}
 		{{- if .IsSymlink}}
@@ -788,7 +791,7 @@ footer {
 		<div class="wrapper">
 			<div class="breadcrumbs">Folder Path</div>
 				<h1>
-					{{range $i, $crumb := .Breadcrumbs}}<a href="{{html $crumb.Link}}">{{html $crumb.Text}}</a>{{if ne $i 0}}/{{end}}{{end}}
+					{{range $i, $crumb := .Breadcrumbs}}<a href="{{html $crumb.Link}}{{if $crumb.Link}}{{$layoutQuery}}{{end}}">{{html $crumb.Text}}</a>{{if ne $i 0}}/{{end}}{{end}}
 				</h1>
 			</div>
 		</header>
@@ -924,7 +927,7 @@ footer {
 				{{- if eq .Layout "grid"}}
 				{{- range .Items}}
 				<div class="entry">
-					<a href="{{html .URL}}" title='{{html (.HumanModTime "January 2, 2006 at 15:04:05")}}'>
+					<a href="{{html .URL}}{{if .IsDir}}{{$layoutQuery}}{{end}}" title='{{html (.HumanModTime "January 2, 2006 at 15:04:05")}}'>
 						{{template "icon" .}}
 						<div class="name">{{html .Name}}</div>
 						<div class="size">{{.HumanSize}}</div>
@@ -1045,7 +1048,7 @@ footer {
 					<tr>
 						<td></td>
 						<td>
-							<a href="..">
+							<a href="..{{$layoutQuery}}">
 								<svg xmlns="http://www.w3.org/2000/svg" class="icon icon-tabler icon-tabler-corner-left-up" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
 									<path stroke="none" d="M0 0h24v24H0z" fill="none"/>
 									<path d="M18 18h-6a3 3 0 0 1 -3 -3v-10l-4 4m8 0l-4 -4"/>
@@ -1062,7 +1065,7 @@ footer {
 					<tr class="file">
 						<td></td>
 						<td>
-							<a href="{{html .URL}}">
+							<a href="{{html .URL}}{{if .IsDir}}{{$layoutQuery}}{{end}}">
 								{{template "icon" .}}
 								{{- if not .SymlinkPath}}
 								<span class="name">{{html .Name}}</span>
