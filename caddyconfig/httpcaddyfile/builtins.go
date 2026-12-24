@@ -100,7 +100,7 @@ func parseBind(h Helper) ([]ConfigValue, error) {
 //	    load                          <paths...>
 //	    ca                            <acme_ca_endpoint>
 //	    ca_root                       <pem_file>
-//	    key_type                      [ed25519|p256|p384|rsa2048|rsa4096]
+//	    key_type                      [ed25519|p256|p384|rsa2048|rsa3072|rsa4096]
 //	    dns                           [<provider_name> [...]]    (required, though, if DNS is not configured as global option)
 //	    propagation_delay             <duration>
 //	    propagation_timeout           <duration>
