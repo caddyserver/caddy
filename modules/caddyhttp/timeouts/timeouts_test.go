@@ -348,3 +348,133 @@ func TestTimeoutsRearmReadDeadlineHTTP2(t *testing.T) {
 	require.Equal(t, 2, resp.ProtoMajor)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
+
+type writeDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *writeDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	return nil
+}
+
+func TestTimeoutsDisableServerWide(t *testing.T) {
+	const serverTimeout = time.Hour
+
+	t.Run("clears and restores server-wide read and write timeouts", func(t *testing.T) {
+		readRec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		writeRec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("abcd"))
+		reader := &caddyhttp.IdleTimeoutReader{
+			ReadCloser: req.Body,
+			Ctrl:       http.NewResponseController(readRec),
+			Deadline:   caddyhttp.IdleDeadline{Start: time.Now(), Timeout: serverTimeout},
+			Logger:     zap.NewNop(),
+		}
+		req.Body = reader
+		writer := &caddyhttp.IdleTimeoutWriter{
+			ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: writeRec},
+			Ctrl:                  http.NewResponseController(writeRec),
+			Deadline:              caddyhttp.IdleDeadline{Start: time.Now(), Timeout: serverTimeout},
+			Logger:                zap.NewNop(),
+		}
+		req = req.WithContext(caddyhttp.ContextWithIdleTimeouts(req.Context(), reader, writer))
+
+		// Arm both deadlines before entering the route.
+		_, err := reader.Read(make([]byte, 1))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("a"))
+		require.NoError(t, err)
+		require.Len(t, readRec.deadlines, 1)
+		require.Len(t, writeRec.deadlines, 1)
+
+		tm := Timeouts{ReadTimeout: -time.Second, WriteTimeout: -time.Second, logger: zap.NewNop()}
+		err = tm.ServeHTTP(writer, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			assert.Same(t, writer, w)
+			assert.Same(t, reader, r.Body)
+			assert.True(t, readRec.deadlines[len(readRec.deadlines)-1].IsZero(), "armed read deadline should be cleared on entry")
+			assert.True(t, writeRec.deadlines[len(writeRec.deadlines)-1].IsZero(), "armed write deadline should be cleared on entry")
+
+			readCount := len(readRec.deadlines)
+			writeCount := len(writeRec.deadlines)
+			_, err := r.Body.Read(make([]byte, 1))
+			require.NoError(t, err)
+			_, err = w.Write([]byte("b"))
+			require.NoError(t, err)
+			require.NoError(t, writer.FlushError())
+			assert.Len(t, readRec.deadlines, readCount, "read must not arm an idle deadline while disabled")
+			assert.Len(t, writeRec.deadlines, writeCount, "write/flush must not arm an idle deadline while disabled")
+			return nil
+		}))
+		require.NoError(t, err)
+
+		// Server-wide settings and armed deadlines are restored on exit.
+		assert.Equal(t, serverTimeout, writer.Deadline.Timeout)
+		assert.WithinRange(t, readRec.deadlines[len(readRec.deadlines)-1], time.Now().Add(serverTimeout-time.Second), time.Now().Add(serverTimeout))
+		assert.WithinRange(t, writeRec.deadlines[len(writeRec.deadlines)-1], time.Now().Add(serverTimeout-time.Second), time.Now().Add(serverTimeout))
+	})
+
+	t.Run("negative timeouts without enclosing wrapper are a no-op", func(t *testing.T) {
+		rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+		origBody := req.Body
+		tm := Timeouts{ReadTimeout: -time.Second, WriteTimeout: -time.Second, logger: zap.NewNop()}
+		err := tm.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			assert.Same(t, rec, w)
+			assert.Equal(t, origBody, r.Body)
+			return nil
+		}))
+		require.NoError(t, err)
+		assert.Empty(t, rec.deadlines)
+	})
+}
+
+func TestTimeoutsDisableReadTimeoutHTTP2(t *testing.T) {
+	const serverTimeout = 100 * time.Millisecond
+	const pause = 300 * time.Millisecond
+
+	tm := Timeouts{ReadTimeout: -time.Second, logger: zap.NewNop()}
+	srv := httptest.NewUnstartedServer(noError(caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reader := &caddyhttp.IdleTimeoutReader{
+			ReadCloser: r.Body,
+			Ctrl:       http.NewResponseController(w),
+			Deadline:   caddyhttp.IdleDeadline{Start: time.Now(), Timeout: serverTimeout},
+			Logger:     zap.NewNop(),
+		}
+		defer reader.HandlerDone()
+		r.Body = reader
+		r = r.WithContext(caddyhttp.ContextWithIdleTimeouts(r.Context(), reader, nil))
+
+		// Arm the server-wide deadline before entering the route.
+		if _, err := io.ReadFull(r.Body, make([]byte, 8)); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return nil
+		}
+		return tm.ServeHTTP(w, r, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			time.Sleep(pause)
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				w.WriteHeader(http.StatusRequestTimeout)
+				return nil
+			}
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}))
+	})))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write(make([]byte, 8))
+		time.Sleep(pause + 100*time.Millisecond)
+		_, _ = pw.Write(make([]byte, 8))
+		_ = pw.Close()
+	}()
+	resp, err := srv.Client().Post(srv.URL, "application/octet-stream", pr)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, 2, resp.ProtoMajor)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
