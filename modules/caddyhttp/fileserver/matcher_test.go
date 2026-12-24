@@ -818,6 +818,15 @@ func TestLiteralGlobNameMatchesOnlyAsFallback(t *testing.T) {
 			matched:      true,
 			expectedPath: "/a[b].txt",
 		},
+		{
+			// the remainder isn't globbed, but it is escaped like the rest
+			tryFiles:          []string{"{http.request.uri.path}"},
+			policy:            tryPolicyFirstExistFallback,
+			path:              "/absent.php/a[b]",
+			matched:           true,
+			expectedPath:      "/absent.php",
+			expectedRemainder: "/a[b]",
+		},
 	} {
 		m := &MatchFile{
 			fsmap:     &filesystems.FileSystemMap{},
