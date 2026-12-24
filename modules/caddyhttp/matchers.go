@@ -578,7 +578,11 @@ func resolveEscapedPath(p string, mergeSlashes, mergeEscapedSlashes bool) string
 		}
 	}
 	for i, segment := range segments {
-		switch escapedDotRepl.Replace(strings.TrimPrefix(segment, "\x00")) {
+		name := strings.TrimPrefix(segment, "\x00")
+		if strings.Contains(name, "%") { // Replace always allocates
+			name = escapedDotRepl.Replace(name)
+		}
+		switch name {
 		case ".":
 			if i == last {
 				trimEmpty()
