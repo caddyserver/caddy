@@ -279,6 +279,14 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		}
 	}
 
+	if t.Automation != nil && t.Automation.OnDemand != nil {
+		switch certmagic.DecisionPolicy(t.Automation.OnDemand.CheckPermission) {
+		case "", certmagic.DecideBeforeStorageLoad, certmagic.DecideAfterStorageLoad:
+		default:
+			return fmt.Errorf("on-demand TLS: unrecognized value for check_permission: %q", t.Automation.OnDemand.CheckPermission)
+		}
+	}
+
 	// on-demand permission module
 	if t.Automation != nil && t.Automation.OnDemand != nil && t.Automation.OnDemand.PermissionRaw != nil {
 		if t.Automation.OnDemand.Ask != "" {
@@ -289,6 +297,22 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 			return fmt.Errorf("loading on-demand TLS permission module: %v", err)
 		}
 		t.Automation.OnDemand.permission = val.(OnDemandPermission)
+	}
+
+	// run replacer on ask URL (for environment variables) -- return errors to prevent surprises (#5036)
+	// (do this before provisioning automation policies, since they check if there's a permission module)
+	if t.Automation != nil && t.Automation.OnDemand != nil && t.Automation.OnDemand.Ask != "" {
+		t.Automation.OnDemand.Ask, err = repl.ReplaceOrErr(t.Automation.OnDemand.Ask, true, true)
+		if err != nil {
+			return fmt.Errorf("preparing 'ask' endpoint: %v", err)
+		}
+		perm := PermissionByHTTP{
+			Endpoint: t.Automation.OnDemand.Ask,
+		}
+		if err := perm.Provision(ctx); err != nil {
+			return fmt.Errorf("provisioning 'ask' module: %v", err)
+		}
+		t.Automation.OnDemand.permission = perm
 	}
 
 	// automation/management policies
@@ -321,21 +345,6 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return fmt.Errorf("provisioning automation policy %d: %v", i, err)
 		}
-	}
-
-	// run replacer on ask URL (for environment variables) -- return errors to prevent surprises (#5036)
-	if t.Automation != nil && t.Automation.OnDemand != nil && t.Automation.OnDemand.Ask != "" {
-		t.Automation.OnDemand.Ask, err = repl.ReplaceOrErr(t.Automation.OnDemand.Ask, true, true)
-		if err != nil {
-			return fmt.Errorf("preparing 'ask' endpoint: %v", err)
-		}
-		perm := PermissionByHTTP{
-			Endpoint: t.Automation.OnDemand.Ask,
-		}
-		if err := perm.Provision(ctx); err != nil {
-			return fmt.Errorf("provisioning 'ask' module: %v", err)
-		}
-		t.Automation.OnDemand.permission = perm
 	}
 
 	// session ticket ephemeral keys (STEK) service and provider
