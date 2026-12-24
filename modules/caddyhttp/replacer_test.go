@@ -69,6 +69,34 @@ func TestTLSPlaceholdersWithoutTLS(t *testing.T) {
 	}
 }
 
+func TestTLSClientPlaceholdersWithoutClientCert(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		ServerName:        "example.com",
+		CipherSuite:       tls.TLS_AES_256_GCM_SHA384,
+	}
+	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
+	repl := NewTestReplacer(req)
+	for _, field := range []string{
+		"client.fingerprint", "client.public_key", "client.public_key_sha256",
+		"client.issuer", "client.serial", "client.subject",
+		"client.certificate_pem", "client.certificate_der_base64",
+	} {
+		t.Run(field, func(t *testing.T) {
+			key := "http.request.tls." + field
+			value, known := repl.Get(key)
+			if !known || caddy.ToString(value) != "" {
+				t.Fatalf("Get(%q) = %v, %v; want empty, known", key, value, known)
+			}
+			if got := repl.ReplaceKnown("before-{"+key+"}-after", ""); got != "before--after" {
+				t.Fatalf("replacement = %q, want %q", got, "before--after")
+			}
+		})
+	}
+}
+
 func TestUnknownTLSPlaceholdersRemainLiteral(t *testing.T) {
 	for _, state := range []*tls.ConnectionState{nil, {ServerName: "example.com"}} {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
