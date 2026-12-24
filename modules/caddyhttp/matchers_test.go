@@ -16,15 +16,18 @@ package caddyhttp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"runtime"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
 
 func TestHostMatcher(t *testing.T) {
@@ -1484,15 +1487,33 @@ func TestMethodMatcher(t *testing.T) {
 			expect:   true,
 		},
 		{
-			scenario: "match lowercase get after Provision uppercases it",
+			scenario: "do not match lowercase get against uppercase GET",
 			match:    MatchMethod{"get"},
 			input:    http.MethodGet,
+			expect:   false,
+		},
+		{
+			scenario: "do not match uppercase GET against lowercase get",
+			match:    MatchMethod{"GET"},
+			input:    "get",
+			expect:   false,
+		},
+		{
+			scenario: "match lowercase extension method",
+			match:    MatchMethod{"foo"},
+			input:    "foo",
 			expect:   true,
 		},
 		{
-			scenario: "match mixed case Post after Provision uppercases it",
-			match:    MatchMethod{"Post"},
-			input:    http.MethodPost,
+			scenario: "do not match lowercase extension method against uppercase request",
+			match:    MatchMethod{"foo"},
+			input:    "FOO",
+			expect:   false,
+		},
+		{
+			scenario: "match mixed-case extension method",
+			match:    MatchMethod{"FooBar"},
+			input:    "FooBar",
 			expect:   true,
 		},
 		{
@@ -1502,16 +1523,13 @@ func TestMethodMatcher(t *testing.T) {
 			expect:   false,
 		},
 		{
-			scenario: "match one of multiple methods",
-			match:    MatchMethod{"get", "post"},
-			input:    http.MethodPost,
+			scenario: "match one of multiple methods preserving case",
+			match:    MatchMethod{"GET", "foo"},
+			input:    "foo",
 			expect:   true,
 		},
 	} {
 		req := &http.Request{Method: tc.input}
-		if err := tc.match.Provision(caddy.Context{}); err != nil {
-			t.Errorf("Test %d %v: provisioning failed: %v", i, tc.scenario, err)
-		}
 		actual, err := tc.match.MatchWithError(req)
 		if err != nil {
 			t.Errorf("Test %d %v: matching failed: %v", i, tc.scenario, err)
@@ -1520,6 +1538,34 @@ func TestMethodMatcher(t *testing.T) {
 			t.Errorf("Test %d %v: Expected %t, got %t for method=%s", i, tc.scenario, tc.expect, actual, tc.input)
 			continue
 		}
+	}
+
+	// Verify Caddyfile unmarshaling preserves case-sensitive extension methods.
+	var fromCaddyfile MatchMethod
+	d := caddyfile.NewTestDispenser("method foo FooBar")
+	if err := fromCaddyfile.UnmarshalCaddyfile(d); err != nil {
+		t.Fatalf("UnmarshalCaddyfile failed: %v", err)
+	}
+	if !reflect.DeepEqual(fromCaddyfile, MatchMethod{"foo", "FooBar"}) {
+		t.Fatalf("UnmarshalCaddyfile got %v, want [foo FooBar]", fromCaddyfile)
+	}
+
+	// Verify JSON route matcher provisioning preserves case-sensitive extension methods.
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+	route := Route{
+		MatcherSetsRaw: RawMatcherSets{
+			{"method": json.RawMessage(`["foo"]`)},
+		},
+	}
+	if err := route.ProvisionMatchers(ctx); err != nil {
+		t.Fatalf("Route.ProvisionMatchers failed: %v", err)
+	}
+	if !route.MatcherSets.AnyMatch(&http.Request{Method: "foo"}) {
+		t.Fatalf("provisioned JSON method matcher did not match lowercase extension method foo")
+	}
+	if route.MatcherSets.AnyMatch(&http.Request{Method: "FOO"}) {
+		t.Fatalf("provisioned JSON method matcher unexpectedly matched FOO")
 	}
 }
 
