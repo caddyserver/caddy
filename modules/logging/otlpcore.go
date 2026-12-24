@@ -95,8 +95,8 @@ func (OTLPCore) CaddyModule() caddy.ModuleInfo {
 }
 
 // Provision sets up the core.
-func (c *OTLPCore) Provision(ctx caddy.Context) error {
-	provider, err := globalLoggerProvider.acquire(ctx)
+func (c *OTLPCore) Provision(_ caddy.Context) error {
+	provider, err := globalLoggerProvider.acquire()
 	if err != nil {
 		return err
 	}
@@ -262,7 +262,7 @@ type loggerProvider struct {
 	shutdownTimeout time.Duration
 }
 
-func (p *loggerProvider) acquire(ctx context.Context) (*sdklog.LoggerProvider, error) {
+func (p *loggerProvider) acquire() (*sdklog.LoggerProvider, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -276,7 +276,8 @@ func (p *loggerProvider) acquire(ctx context.Context) (*sdklog.LoggerProvider, e
 			return nil, fmt.Errorf("building OTLP logs resource: %w", err)
 		}
 
-		exporter, err := autoexport.NewLogExporter(ctx)
+		// exporters can keep their context, which must not pin the config that created them
+		exporter, err := autoexport.NewLogExporter(context.Background())
 		if err != nil {
 			return nil, fmt.Errorf("creating OTLP log exporter: %w", err)
 		}
