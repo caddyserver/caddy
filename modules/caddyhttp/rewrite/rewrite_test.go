@@ -1038,3 +1038,39 @@ func TestRewriteEscapesRegexpCaptures(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementEscapesPathPlaceholders(t *testing.T) {
+	regexpReplace := func(replace string) Rewrite {
+		return Rewrite{PathRegexp: []*regexReplacer{{Find: "^/go/.*$", Replace: replace, re: regexp.MustCompile("^/go/.*$")}}}
+	}
+	for _, tc := range []struct {
+		name  string
+		rewr  Rewrite
+		input string
+		path  string
+		query string
+	}{
+		{"regexp", regexpReplace("/files/{http.request.uri.path.file}"), "/go/a.txt", "/files/a.txt", ""},
+		{"regexp encoded space", regexpReplace("/files/{http.request.uri.path.file}"), "/go/a%20b.txt", "/files/a b.txt", ""},
+		{"regexp double-encoded", regexpReplace("/files/{http.request.uri.path.file}"), "/go/%252e%252e%252fother", "/files/%2e%2e%2fother", ""},
+		{"regexp encoded question mark", regexpReplace("/files/{http.request.uri.path.file}"), "/go/a%3Fb", "/files/a?b", ""},
+		{"regexp original path", regexpReplace("/files{http.request.orig_uri.path}"), "/go/%252e%252e/x", "/files/go/%2e%2e/x", ""},
+		{"regexp whole path", regexpReplace("/files{http.request.uri.path}"), "/go/a%2520b", "/files/go/a%20b", ""},
+		{"regexp capture from matcher", regexpReplace("/files/{http.regexp.name.1}"), "/go/x", "/files/%2e%2e%2fother", ""},
+		{"regexp static escape", regexpReplace("/files/a%20b"), "/go/x", "/files/a b", ""},
+		{"regexp capture group", Rewrite{PathRegexp: []*regexReplacer{{Find: "^/go/(.*)$", Replace: "/files/$1", re: regexp.MustCompile("^/go/(.*)$")}}}, "/go/%252e%252e%252fother", "/files/%2e%2e%2fother", ""},
+		{"substring", Rewrite{URISubstring: []substrReplacer{{Find: "/go/", Replace: "/files/{http.request.uri.path.file}/"}}}, "/go/%252e%252e", "/files/%2e%2e/%2e%2e", ""},
+		{"substring in query is unchanged", Rewrite{URISubstring: []substrReplacer{{Find: "find", Replace: "{http.request.uri.path.file}"}}}, "/go/%2541?a=find", "/go/%41", "a=%41"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newRequest(t, http.MethodGet, tc.input)
+			req = req.WithContext(context.WithValue(req.Context(), caddyhttp.OriginalRequestCtxKey, *req))
+			repl := caddyhttp.NewTestReplacer(req)
+			repl.Set("http.regexp.name.1", "%2e%2e%2fother")
+			tc.rewr.Rewrite(req, repl)
+			if req.URL.Path != tc.path || req.URL.RawQuery != tc.query {
+				t.Errorf("got path %q and query %q, want %q and %q", req.URL.Path, req.URL.RawQuery, tc.path, tc.query)
+			}
+		})
+	}
+}

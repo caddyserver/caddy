@@ -575,7 +575,8 @@ type substrReplacer struct {
 	// A substring to find. Supports placeholders.
 	Find string `json:"find,omitempty"`
 
-	// The substring to replace with. Supports placeholders.
+	// The substring to replace with. Supports placeholders. In the path,
+	// their values are percent-encoded like in a URI rewrite.
 	Replace string `json:"replace,omitempty"`
 
 	// Maximum number of replacements per string.
@@ -600,8 +601,9 @@ func (rep substrReplacer) do(r *http.Request, repl *caddy.Replacer) {
 	mergeSlashes := !strings.Contains(rep.Find, "//")
 
 	oldPath := r.URL.Path
+	pathReplace := replacePathPlaceholders(rep.Replace, r, repl)
 	changePath(r, func(pathOrRawPath string) string {
-		return strings.Replace(caddyhttp.CleanPath(pathOrRawPath, mergeSlashes), find, replace, lim)
+		return strings.Replace(caddyhttp.CleanPath(pathOrRawPath, mergeSlashes), find, pathReplace, lim)
 	})
 	if r.URL.Path != oldPath {
 		canonicalizePath(r)
@@ -615,8 +617,9 @@ type regexReplacer struct {
 	// The regular expression to find.
 	Find string `json:"find,omitempty"`
 
-	// The substring to replace with. Supports placeholders and
-	// regular expression capture groups.
+	// The substring to replace with. Supports placeholders, which are
+	// percent-encoded like in a URI rewrite, and regular expression
+	// capture groups.
 	Replace string `json:"replace,omitempty"`
 
 	re *regexp.Regexp
@@ -626,7 +629,7 @@ func (rep regexReplacer) do(r *http.Request, repl *caddy.Replacer) {
 	if rep.Find == "" || rep.re == nil {
 		return
 	}
-	replace := repl.ReplaceAll(rep.Replace, "")
+	replace := replacePathPlaceholders(rep.Replace, r, repl)
 	// Match the same cleaned path that path guards and filesystem handlers use,
 	// before a replacement can change the depth at which dot segments resolve.
 	canonicalizePath(r)
