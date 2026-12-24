@@ -19,6 +19,8 @@ import (
 
 func TestCELMatcherRuntimeLiterals(t *testing.T) {
 	t.Setenv("CADDY_CEL_TEST", "secret")
+	t.Setenv("CADDY_CEL_PATH", "/s*")
+	t.Setenv("CADDY_CEL_DIR", "/")
 	private := filepath.Join(t.TempDir(), "synthetic.txt")
 	if err := os.WriteFile(private, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
@@ -38,13 +40,22 @@ func TestCELMatcherRuntimeLiterals(t *testing.T) {
 		{"header empty static list", `header({'Field': [], 'Other': {input}})`, "secret", "secret", true},
 		{"header static template", `header({'Field': '\{env.CADDY_CEL_TEST}'})`, "", "secret", true},
 		{"header concat", `header({'Field': {input} + 'ret'})`, "sec", "secret", true},
-		{"header concat is literal", `header({'Field': {input} + '*'})`, "sec", "secret", false},
+		{"header concat wildcard", `header({'Field': {input} + '*'})`, "sec", "secret", true},
+		{"header concat runtime wildcard", `header({'Field': {input} + 'ret'})`, "*", "secret", false},
+		{"header concat both wildcards", `header({'Field': '*' + {input}})`, "*", "secret", false},
+		{"header concat template", `header({'Field': '\{http.request.method}-' + {input}})`, "{env.CADDY_CEL_TEST}", "GET-{env.CADDY_CEL_TEST}", true},
+		{"header concat can't form placeholder", `header({'Field': '{' + {input} + '}'})`, "env.CADDY_CEL_TEST", "secret", false},
+		{"header concat keeps lone braces", `header({'Field': '{' + {input} + '}'})`, "env.CADDY_CEL_TEST", "{env.CADDY_CEL_TEST}", true},
+		{"header list", `header({'Field': {list}})`, "{env.CADDY_CEL_TEST}", "{env.CADDY_CEL_TEST}", true},
+		{"header list placeholder", `header({'Field': {list}})`, "{env.CADDY_CEL_TEST}", "secret", false},
+		{"header list wildcard", `header({'Field': {list}})`, "*", "secret", false},
 		{"static concat is template", `header({'Field': '{' + 'env.CADDY_CEL_TEST}'})`, "", "secret", true},
 		{"query placeholder", `query({'token': {input}})`, "{env.CADDY_CEL_TEST}", "secret", false},
 		{"query wildcard", `query({'token': {input}})`, "*", "secret", false},
 		{"query literal wildcard", `query({'token': {input}})`, "*", "*", true},
 		{"query static template", `query({'token': '\{env.CADDY_CEL_TEST}'})`, "", "secret", true},
 		{"query mixed list", `query({'token': [{input}, '*']})`, "missing", "secret", true},
+		{"query concat runtime wildcard", `query({'token': '' + {input}})`, "*", "secret", false},
 		{"query runtime key", `query({{input}: 'secret'})`, "{env.CADDY_CEL_TEST}", "secret", true},
 		{"vars placeholder", `vars({'foo': {input}})`, "{env.CADDY_CEL_TEST}", "secret", false},
 		{"vars literal placeholder", `vars({'foo': {input}})`, "{env.CADDY_CEL_TEST}", "{env.CADDY_CEL_TEST}", true},
@@ -57,12 +68,22 @@ func TestCELMatcherRuntimeLiterals(t *testing.T) {
 		{"path wildcard", `path({input})`, "/s*", "secret", false},
 		{"path brackets", `path({input})`, "/[s]afe", "secret", false},
 		{"path literal", `path({input})`, "/SAFE", "secret", true},
-		{"path concat is literal", `path({input} + '*')`, "/s", "secret", false},
+		{"path concat wildcard", `path({input} + '*')`, "/s", "secret", true},
+		{"path concat wildcard no match", `path({input} + '*')`, "/t", "secret", false},
+		{"path concat runtime wildcard", `path({input} + 'fe')`, "/*", "secret", false},
+		{"path concat both wildcards", `path({input} + '*')`, "/[s]", "secret", false},
+		{"path concat placeholder", `path({input} + '*')`, "/{http.request.uri.path.0}", "secret", false},
+		{"path concat template", `path('\{http.request.uri.path}' + {input})`, "", "secret", true},
+		{"path concat runtime escape", `path({input} + '*')`, "/%73", "secret", false},
+		{"path env wildcard", `path({env.CADDY_CEL_PATH})`, "", "secret", true},
+		{"path env concat wildcard", `path({env.CADDY_CEL_DIR} + {input} + '*')`, "s", "secret", true},
 		{"path static template", `path('\{http.request.uri.path}')`, "", "secret", true},
 		{"path static wildcard", `path('/s*')`, "", "secret", true},
 		{"path mixed list", `path({input}, '/s*')`, "/missing", "secret", true},
 		{"host wildcard", `host({input})`, "*.test", "secret", false},
 		{"host literal", `host({input})`, "EXAMPLE.TEST", "secret", true},
+		{"host concat wildcard", `host('*.' + {input})`, "test", "secret", true},
+		{"host concat runtime wildcard", `host({input} + '.test')`, "*", "secret", false},
 		{"host static wildcard", `host('*.test')`, "", "secret", true},
 		{"host mixed list", `host({input}, '*.test')`, "other.test", "secret", true},
 		{"host static template", `host('\{http.request.host}')`, "", "secret", true},
@@ -84,6 +105,7 @@ func TestCELMatcherRuntimeLiterals(t *testing.T) {
 			req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, make(map[string]any)))
 			repl := NewTestReplacer(req)
 			repl.Set("input", tc.input)
+			repl.Set("list", []string{"other", tc.input})
 			SetVar(req.Context(), "foo", tc.actual)
 			SetVar(req.Context(), "{env.CADDY_CEL_TEST}", "literal-key-value")
 			got, err := m.MatchWithError(req)
@@ -163,6 +185,8 @@ func TestCELMatcherLiteralErrors(t *testing.T) {
 		input any
 	}{
 		{`header({'Field': {input}})`, true},
+		{`header({'Field': {input}})`, []any{"valid", true}},
+		{`header({'Field': 'prefix' + {input}})`, true},
 		{`query({'token': 'secret', {input}: 'other'})`, "token"},
 		{`path_regexp({input})`, "["},
 	} {
