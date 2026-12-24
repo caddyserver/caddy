@@ -489,19 +489,14 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 
 			// escapes can hide slashes and dot segments from CleanPath, but
 			// handlers decode the path first, so match what they will use
-			resolvedPath, _ := resolveEscapedPath(escapedPath)
+			resolvedPath := resolveEscapedPath(escapedPath, true, true)
 			if m.matchPatternWithEscapeSequence(resolvedPath, matchPattern) {
 				return true, nil
 			}
 
-			// the pattern may be meant to match repeated slashes, so keep
-			// them too, unless that hides which path handlers will use
-			reqPathForPattern := CleanPath(escapedPath, mergeSlashes)
-			if reqPathForPattern == resolvedPath {
-				continue // already compared
-			}
-			if p, hiddenDots := resolveEscapedPath(reqPathForPattern); !hiddenDots && p == resolvedPath &&
-				m.matchPatternWithEscapeSequence(reqPathForPattern, matchPattern) {
+			// the pattern may be meant to match repeated slashes, so keep them too
+			unmergedPath := resolveEscapedPath(escapedPath, mergeSlashes, false)
+			if unmergedPath != resolvedPath && m.matchPatternWithEscapeSequence(unmergedPath, matchPattern) {
 				return true, nil
 			}
 
@@ -560,40 +555,60 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 	return false, nil
 }
 
-// resolveEscapedPath resolves dot segments and merges repeated slashes in an
-// escaped path even if they are escaped, as handlers do after decoding it, and
-// leaves all other escapes as they are. It also reports whether p had any dot
-// segments.
-func resolveEscapedPath(p string) (resolved string, hadDots bool) {
+// resolveEscapedPath resolves dot segments in an escaped path even if they are
+// escaped, as handlers do after decoding it, and leaves all other escapes as
+// they are. It merges repeated slashes if mergeSlashes is true, and repeated
+// escaped slashes if mergeEscapedSlashes is true. Slashes it keeps don't change
+// how dot segments resolve.
+func resolveEscapedPath(p string, mergeSlashes, mergeEscapedSlashes bool) string {
 	// fast path: nothing to resolve
 	if strings.HasPrefix(p, "/") && !slices.ContainsFunc([]string{"//", "/.", "%2f", "%2F", "%2e", "%2E"},
 		func(s string) bool { return strings.Contains(p, s) }) {
-		return p, false
+		return p
 	}
 
 	// split at escaped slashes too, but mark them to restore them later;
 	// an escaped path can't contain a NUL byte
-	var segments []string
-	trailingSlash := ""
-	for segment := range strings.SplitSeq(escapedSlashRepl.Replace(p), "/") {
-		trailingSlash = ""
-		switch escapedDotRepl.Replace(strings.TrimPrefix(segment, "\x00")) {
-		case "":
-			trailingSlash = "/"
-		case ".":
-			hadDots = true
-		case "..":
-			hadDots = true
-			segments = segments[:max(len(segments)-1, 0)]
-		default:
-			segments = append(segments, segment)
+	segments := strings.Split(strings.TrimPrefix(escapedSlashRepl.Replace(p), "/"), "/")
+	last := len(segments) - 1
+	resolved := segments[:0]
+	trimEmpty := func() {
+		for len(resolved) > 0 && strings.TrimPrefix(resolved[len(resolved)-1], "\x00") == "" {
+			resolved = resolved[:len(resolved)-1]
 		}
 	}
-	if len(segments) == 0 {
-		return "/", hadDots
+	for i, segment := range segments {
+		name := strings.TrimPrefix(segment, "\x00")
+		if strings.Contains(name, "%") { // Replace always allocates
+			name = escapedDotRepl.Replace(name)
+		}
+		switch name {
+		case ".":
+			if i == last {
+				trimEmpty()
+			}
+			continue
+		case "..":
+			trimEmpty()
+			resolved = resolved[:max(len(resolved)-1, 0)]
+			if i == last {
+				trimEmpty()
+			}
+			continue
+		case "":
+			// an empty last segment is a trailing slash; others are repeated
+			// slashes, which count as escaped if either of the two is
+			if i != last {
+				escaped := segment != "" || strings.HasPrefix(segments[i+1], "\x00")
+				if (escaped && mergeEscapedSlashes) || (!escaped && mergeSlashes) {
+					continue
+				}
+			}
+		}
+		resolved = append(resolved, segment)
 	}
-	resolved = "/" + strings.TrimPrefix(strings.Join(segments, "/"), "\x00") + trailingSlash
-	return strings.ReplaceAll(resolved, "/\x00", "%2F"), hadDots
+	joined := "/" + strings.TrimPrefix(strings.Join(resolved, "/"), "\x00")
+	return strings.ReplaceAll(joined, "/\x00", "%2F")
 }
 
 var (
@@ -656,6 +671,9 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 
 			// if not a wildcard ("%*"), compare literally; consume next two bytes of pattern
 			if len(matchPath) >= iPattern+3 && matchPath[iPattern+1] != '*' {
+				if escapedPathCh == "" {
+					return false
+				}
 				sb.WriteString(escapedPathCh)
 				iPath += pathChLen
 				iPattern += 2
