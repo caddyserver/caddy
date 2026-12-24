@@ -1098,10 +1098,7 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 	addrPort, err := netip.ParseAddrPort(address)
 	if err != nil {
 		// OK; probably didn't have a port
-		addr, err := netip.ParseAddr(address)
-		if err != nil {
-			// Doesn't seem like a valid ip address at all
-		} else {
+		if addr, err := netip.ParseAddr(address); err == nil {
 			// Ok, only the port was missing
 			addrPort = netip.AddrPortFrom(addr, 0)
 		}
