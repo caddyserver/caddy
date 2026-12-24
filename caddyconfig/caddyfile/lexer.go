@@ -174,8 +174,7 @@ func (l *lexer) next() (bool, error) {
 	var val []rune
 	var comment, quoted, btQuoted, inHeredoc, heredocEscaped, escaped, continueLine bool
 	var heredocMarker string
-	var heredocPrefix []int
-	var heredocMatched int
+	var heredocWord int    // index in val of the first word on the current heredoc line
 	var tokenStartSet bool // whether l.tokenStart has been set for the current token
 
 	// format-mode separator tracking: record how this token was separated from
@@ -194,6 +193,20 @@ func (l *lexer) next() (bool, error) {
 		return true
 	}
 
+	// compare lengths first, since lines can be long
+	atHeredocEnd := func() bool {
+		return len(val)-heredocWord == len(heredocMarker) && string(val[heredocWord:]) == heredocMarker
+	}
+	finishHeredoc := func() (bool, error) {
+		var err error
+		if val, err = l.finalizeHeredoc(val, heredocMarker); err != nil {
+			return false, err
+		}
+		l.line += l.skippedLines
+		l.skippedLines = 0
+		return makeToken('<', false), nil
+	}
+
 	for {
 		// Read a character in; if err then if we had
 		// read some characters, make a token. If we
@@ -205,6 +218,9 @@ func (l *lexer) next() (bool, error) {
 				val = append(val, '\\')
 			}
 			if len(val) > 0 {
+				if inHeredoc && err == io.EOF && atHeredocEnd() {
+					return finishHeredoc()
+				}
 				if inHeredoc {
 					return false, fmt.Errorf("incomplete heredoc <<%s on line #%d, expected ending marker %s", heredocMarker, l.line+l.skippedLines, heredocMarker)
 				}
@@ -258,20 +274,6 @@ func (l *lexer) next() (bool, error) {
 					return false, fmt.Errorf("heredoc marker on line #%d must contain only alphanumeric characters, dashes and underscores; got '%s'", l.line, heredocMarker)
 				}
 
-				// Build a prefix table for incremental marker matching (KMP).
-				// Comparing the whole suffix after every rune costs O(body * marker)
-				// and repeatedly converts large rune slices to strings.
-				heredocPrefix = make([]int, len(heredocMarker))
-				for i, matched := 1, 0; i < len(heredocMarker); i++ {
-					for matched > 0 && heredocMarker[i] != heredocMarker[matched] {
-						matched = heredocPrefix[matched-1]
-					}
-					if heredocMarker[i] == heredocMarker[matched] {
-						matched++
-					}
-					heredocPrefix[i] = matched
-				}
-
 				inHeredoc = true
 				l.skippedLines++
 				val = nil
@@ -282,36 +284,23 @@ func (l *lexer) next() (bool, error) {
 		}
 
 		// if we're in a heredoc, all characters are read as-is
+		// until a line starts with the marker as a whole word
 		if inHeredoc {
-			val = append(val, ch)
-
-			if ch == '\n' {
-				l.skippedLines++
-			}
-
-			// Markers contain only ASCII, so compare each rune directly with
-			// the next marker byte. Prefix fallback also handles overlapping
-			// partial matches without rescanning the body.
-			for heredocMatched > 0 && ch != rune(heredocMarker[heredocMatched]) {
-				heredocMatched = heredocPrefix[heredocMatched-1]
-			}
-			if ch == rune(heredocMarker[heredocMatched]) {
-				heredocMatched++
-			}
-			if heredocMatched == len(heredocMarker) {
-				// set the final value
-				val, err = l.finalizeHeredoc(val, heredocMarker)
-				if err != nil {
+			if unicode.IsSpace(ch) && atHeredocEnd() {
+				if err := l.unreadRune(); err != nil {
 					return false, err
 				}
-
-				// set the line counter, and make the token
-				l.line += l.skippedLines
-				l.skippedLines = 0
-				return makeToken('<', false), nil
+				l.lastRune = previous
+				return finishHeredoc()
 			}
-
-			// stay in the heredoc until we find the ending marker
+			if (ch == ' ' || ch == '\t') && heredocWord == len(val) {
+				heredocWord++ // indentation
+			}
+			val = append(val, ch)
+			if ch == '\n' {
+				l.skippedLines++
+				heredocWord = len(val)
+			}
 			continue
 		}
 
