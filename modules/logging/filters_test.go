@@ -53,6 +53,28 @@ func TestIPMaskInvalidCIDR(t *testing.T) {
 	}
 }
 
+// An address family whose CIDR is not set must be masked entirely,
+// not logged as "<nil>" (see net.IP.Mask with a nil mask).
+func TestIPMaskUnsetFamily(t *testing.T) {
+	v4Only := IPMaskFilter{IPv4MaskRaw: 16}
+	if err := v4Only.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := v4Only.Filter(zapcore.Field{String: "1.2.3.4, 2001:db8::1, [2001:db8::1]:8080"})
+	if expected := "1.2.0.0, ::, [::]:8080"; out.String != expected {
+		t.Errorf("ipv4-only: expected %q, got %q", expected, out.String)
+	}
+
+	v6Only := IPMaskFilter{IPv6MaskRaw: 32}
+	if err := v6Only.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out = v6Only.Filter(zapcore.Field{String: "1.2.3.4, 1.2.3.4:80, 2001:db8::1"})
+	if expected := "0.0.0.0, 0.0.0.0:80, 2001:db8::"; out.String != expected {
+		t.Errorf("ipv6-only: expected %q, got %q", expected, out.String)
+	}
+}
+
 func TestIPMaskCommaValue(t *testing.T) {
 	f := IPMaskFilter{IPv4MaskRaw: 16, IPv6MaskRaw: 32}
 	f.Provision(caddy.Context{})
