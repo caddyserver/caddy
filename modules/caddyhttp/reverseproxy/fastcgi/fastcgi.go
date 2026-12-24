@@ -283,7 +283,11 @@ func (t Transport) buildEnv(r *http.Request) (envVars, error) {
 	ip = strings.Replace(ip, "]", "", 1)
 
 	// make sure file root is absolute
-	root, err := caddy.FastAbs(repl.ReplaceAll(t.Root, "."))
+	root, err := caddyhttp.ExpandRoot(r, t.Root, ".")
+	if err != nil {
+		return nil, caddyhttp.Error(http.StatusBadRequest, err)
+	}
+	root, err = caddy.FastAbs(root)
 	if err != nil {
 		return nil, err
 	}

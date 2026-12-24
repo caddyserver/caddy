@@ -304,7 +304,10 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 	filesToHide := fsrv.transformHidePaths(repl)
 
-	root := repl.ReplaceAll(fsrv.Root, ".")
+	root, err := caddyhttp.ExpandRoot(r, fsrv.Root, ".")
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
 	fsName := repl.ReplaceAll(fsrv.FileSystem, "")
 
 	fileSystem, ok := fsrv.fsmap.Get(fsName)

@@ -61,7 +61,15 @@ func (m VarsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	for k, v := range m {
 		keyExpanded := repl.ReplaceAll(k, "")
 		if valStr, ok := v.(string); ok {
-			v = repl.ReplaceAll(valStr, "")
+			if keyExpanded == "root" {
+				root, err := ExpandRoot(r, valStr, "")
+				if err != nil {
+					return Error(http.StatusBadRequest, err)
+				}
+				v = root
+			} else {
+				v = repl.ReplaceAll(valStr, "")
+			}
 		}
 		vars[keyExpanded] = v
 

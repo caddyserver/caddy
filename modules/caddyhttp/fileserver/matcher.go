@@ -359,7 +359,11 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 
 	root := m.Root
 	if !m.celLiteralRoot {
-		root = repl.ReplaceAll(root, ".")
+		var err error
+		root, err = caddyhttp.ExpandRoot(r, root, ".")
+		if err != nil {
+			return false, caddyhttp.Error(http.StatusBadRequest, err)
+		}
 	}
 	root = filepath.Clean(root)
 
