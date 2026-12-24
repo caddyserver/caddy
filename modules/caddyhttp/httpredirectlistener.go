@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -140,9 +141,10 @@ func (c *httpRedirectConn) Read(p []byte) (int, error) {
 	// Build the redirect response, using the same Host and URL,
 	// but replacing the scheme with https. Use RequestURI() so that
 	// origin-form and absolute-form targets are properly formatted,
-	// and map asterisk-form targets to "/".
+	// and map targets without a path to "/": asterisk-form, and opaque
+	// ones like "x:.evil.com", which would change the redirect's host.
 	uri := req.URL.RequestURI()
-	if uri == "*" {
+	if !strings.HasPrefix(uri, "/") {
 		uri = "/"
 	}
 

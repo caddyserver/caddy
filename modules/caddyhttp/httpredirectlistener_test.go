@@ -85,6 +85,18 @@ func TestHTTPRedirectListenerWrapper(t *testing.T) {
 			expectedStatus:   http.StatusPermanentRedirect,
 			expectedLocation: "https://example.com:8443/",
 		},
+		{
+			name:             "opaque target can't extend the host",
+			rawRequest:       "HEAD x:.evil.example HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			expectedStatus:   http.StatusPermanentRedirect,
+			expectedLocation: "https://example.com/",
+		},
+		{
+			name:             "opaque target can't replace the host",
+			rawRequest:       "HEAD http:@evil.example/x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			expectedStatus:   http.StatusPermanentRedirect,
+			expectedLocation: "https://example.com/",
+		},
 	}
 
 	for _, tc := range tests {
