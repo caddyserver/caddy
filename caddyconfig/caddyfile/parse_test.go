@@ -1239,18 +1239,17 @@ func TestResolveImportGlob(t *testing.T) {
 	}
 }
 
-func TestImportSnippetStartingWithBlockAtTopLevelDoesNotPanic(t *testing.T) {
-	p := testParser(`
-		(s) {
-			{block}
-			respond "ok"
+func TestImportSnippetStartingWithEmptyPlaceholder(t *testing.T) {
+	for _, placeholder := range []string{"{block}", "{blocks.name}", "{args[:]}", "{block}\n{blocks.name}"} {
+		p := testParser("(s) {\n" + placeholder + "\nexample.com {\nrespond ok\n}\n}\nimport s\n")
+		blocks, err := p.parseAll()
+		if err != nil {
+			t.Errorf("%q: unexpected error: %v", placeholder, err)
+			continue
 		}
-
-		import s
-	`)
-	_, err := p.parseAll()
-	if err != nil {
-		t.Fatalf("unexpected parse error for {block} outside a site block: %v", err)
+		if len(blocks) != 1 || len(blocks[0].Keys) != 1 || blocks[0].Keys[0].Text != "example.com" {
+			t.Errorf("%q: expected one site block for example.com, got %+v", placeholder, blocks)
+		}
 	}
 }
 
