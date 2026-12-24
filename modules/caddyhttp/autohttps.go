@@ -858,9 +858,9 @@ func (app *App) fillInACMEIssuer(acmeIssuer *caddytls.ACMEIssuer) error {
 
 // automaticHTTPSPhase2 begins certificate management for
 // all names in the qualifying domain set for each server.
-// This phase must occur after provisioning and at the end
-// of app start, after all the servers have been started.
-// Doing this last ensures that there won't be any race
+// This phase must occur after provisioning and during app
+// start, after all the TCP listeners have been bound.
+// This order ensures that there won't be any race
 // for listeners on the HTTP or HTTPS ports when management
 // is async (if CertMagic's solvers bind to those ports
 // first, then our servers would fail to bind to them,

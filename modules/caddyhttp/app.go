@@ -478,11 +478,17 @@ func removeTLSALPN(srv *Server, target string) {
 }
 
 // Start runs the app. It finishes automatic HTTPS if enabled,
-// including management of certificates.
+// including management of certificates. All TCP listeners are
+// bound first, then certificate management begins, and only
+// then are connections accepted.
 func (app *App) Start() error {
 	// get a logger compatible with http.Server; recovered handler panics are
 	// routed to ERROR so they remain visible at the default log level (#7923)
 	serverLogger := serverErrorLogger(app.logger.Named("stdlib"))
+
+	// QUIC handshakes are answered as soon as the listener exists, so
+	// creating HTTP/3 listeners has to wait for certificate management
+	var serveHTTP3 []func() error
 
 	for srvName, srv := range app.Servers {
 		srv.server = &http.Server{
@@ -623,15 +629,13 @@ func (app *App) Start() error {
 							zap.String("actual_address", ln.Addr().String()))
 					}
 
-					app.logger.Debug("starting server loop",
+					app.logger.Debug("bound listener",
 						zap.String("address", ln.Addr().String()),
 						zap.Bool("tls", useTLS),
-						zap.Bool("http3", srv.h3server != nil))
+						zap.Bool("http3", h3ok && useTLS))
 
 					srv.listeners = append(srv.listeners, ln)
-
-					//nolint:errcheck
-					go srv.server.Serve(ln)
+					srv.unservedListeners = append(srv.unservedListeners, ln)
 				}
 
 				if h2ok && !useTLS {
@@ -656,10 +660,10 @@ func (app *App) Start() error {
 
 					if useTLS {
 						// enable HTTP/3 if configured
-						app.logger.Info("enabling HTTP/3 listener", zap.String("addr", hostport))
-						if err := srv.serveHTTP3(listenAddr.At(portOffset), tlsCfg); err != nil {
-							return err
-						}
+						serveHTTP3 = append(serveHTTP3, func() error {
+							app.logger.Info("enabling HTTP/3 listener", zap.String("addr", hostport))
+							return srv.serveHTTP3(listenAddr.At(portOffset), tlsCfg)
+						})
 					} else {
 						// Can only serve h3 with TLS enabled
 						app.logger.Warn("HTTP/3 skipped because it requires TLS",
@@ -669,17 +673,34 @@ func (app *App) Start() error {
 				}
 			}
 		}
+	}
+
+	// finish automatic HTTPS by finally beginning certificate management;
+	// this has to be after binding (see automaticHTTPSPhase2) but before
+	// serving, because clients may already be waiting to connect, and their
+	// handshakes fail if the certificates aren't being loaded yet (#8431)
+	err := app.automaticHTTPSPhase2()
+	if err != nil {
+		return fmt.Errorf("finalizing automatic HTTPS: %v", err)
+	}
+
+	// HTTP/3 goes first because it can fail, and
+	// because it is advertised in TCP responses
+	for _, serve := range serveHTTP3 {
+		if err := serve(); err != nil {
+			return err
+		}
+	}
+	for srvName, srv := range app.Servers {
+		for _, ln := range srv.unservedListeners {
+			//nolint:errcheck
+			go srv.server.Serve(ln)
+		}
+		srv.unservedListeners = nil
 
 		srv.logger.Info("server running",
 			zap.String("name", srvName),
 			zap.Strings("protocols", srv.Protocols))
-	}
-
-	// finish automatic HTTPS by finally beginning
-	// certificate management
-	err := app.automaticHTTPSPhase2()
-	if err != nil {
-		return fmt.Errorf("finalizing automatic HTTPS: %v", err)
 	}
 
 	return nil
@@ -789,6 +810,12 @@ func (app *App) stop(exiting bool) error {
 		// possible if server failed to Start
 		if server.server == nil {
 			return
+		}
+
+		// if Start failed, Shutdown doesn't know about these listeners;
+		// left open, clients would still be routed to them and hang
+		for _, ln := range server.unservedListeners {
+			_ = ln.Close()
 		}
 
 		if err := server.server.Shutdown(ctx); err != nil {

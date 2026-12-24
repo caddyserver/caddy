@@ -174,3 +174,41 @@ func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {
 	}
 	return tlsApp
 }
+
+// TestAutomationPolicyLookup checks that the bulk lookup used by Manage
+// chooses the same policies as the lookup used during handshakes.
+func TestAutomationPolicyLookup(t *testing.T) {
+	policy := func(subjects ...string) *AutomationPolicy {
+		return &AutomationPolicy{subjects: subjects}
+	}
+	names := []string{
+		"example.com", "EXAMPLE.com", " example.com ", "a.example.com", "b.example.com", "x.a.example.com",
+		"*.example.com", "*.a.example.com", "*", "localhost", "127.0.0.1", "::1", "[::1]", "[::1]:443",
+		"bücher.example", "xn--bcher-kva.example", "other.test", "",
+	}
+	for i, policies := range [][]*AutomationPolicy{
+		nil,
+		{policy()},
+		{policy("example.com"), policy()},
+		{policy(), policy("example.com")},
+		{policy("a.example.com"), policy("*.example.com"), policy("b.example.com")},
+		{policy("*.example.com"), policy("a.example.com")},
+		{policy("Example.com", "a.example.com"), policy("example.com", "*.*.example.com")},
+		{policy("*.example.com", "a.example.com"), policy("*"), policy("127.0.0.1", "::1", "[::1]")},
+		{policy("xn--bcher-kva.example"), policy("*.*.example.com", "localhost"), policy("*.a.example.com")},
+	} {
+		for _, internal := range []*AutomationPolicy{nil, policy()} {
+			tlsApp := &TLS{Automation: &AutomationConfig{
+				Policies:                        policies,
+				defaultPublicAutomationPolicy:   policy(),
+				defaultInternalAutomationPolicy: internal,
+			}}
+			lookup := tlsApp.automationPolicyLookup()
+			for _, name := range names {
+				if expected, actual := tlsApp.getAutomationPolicyForName(name), lookup(name); actual != expected {
+					t.Errorf("Test %d: %q: expected policy %p, got %p", i, name, expected, actual)
+				}
+			}
+		}
+	}
+}

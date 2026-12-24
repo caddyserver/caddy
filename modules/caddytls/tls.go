@@ -608,8 +608,9 @@ func (t *TLS) Manage(subjects map[string]struct{}) error {
 	// use that config, rather than calling ManageAsync once for
 	// every name; so first, bin names by AutomationPolicy
 	policyToNames := make(map[*AutomationPolicy][]string)
+	policyForName := t.automationPolicyLookup()
 	for subj := range subjects {
-		ap := t.getAutomationPolicyForName(subj)
+		ap := policyForName(subj)
 		// by default, if a wildcard that covers the subj is also being
 		// managed, either by a previous call to Manage or by this one,
 		// prefer using that over individual certs for its subdomains;
@@ -918,10 +919,65 @@ func (t *TLS) getAutomationPolicyForName(name string) *AutomationPolicy {
 			}
 		}
 	}
+	return t.defaultAutomationPolicyForName(name)
+}
+
+// defaultAutomationPolicyForName returns the default policy
+// for a name that is not matched by any configured policy.
+func (t *TLS) defaultAutomationPolicyForName(name string) *AutomationPolicy {
 	if certmagic.SubjectQualifiesForPublicCert(name) || t.Automation.defaultInternalAutomationPolicy == nil {
 		return t.Automation.defaultPublicAutomationPolicy
 	}
 	return t.Automation.defaultInternalAutomationPolicy
+}
+
+// automationPolicyLookup returns a function equivalent to
+// getAutomationPolicyForName that is efficient for looking up many
+// names: checking each name against each policy subject is quadratic,
+// which takes seconds with thousands of names. It must be discarded
+// if the automation policies change.
+func (t *TLS) automationPolicyLookup() func(name string) *AutomationPolicy {
+	type pattern struct {
+		policy  int
+		subject string // empty matches any name
+	}
+	exact := make(map[string]int) // subject to index of first policy with it
+	var patterns []pattern        // in policy order
+	for i, ap := range t.Automation.Policies {
+		if len(ap.subjects) == 0 {
+			patterns = append(patterns, pattern{policy: i})
+			break // matches everything, so later policies are unreachable
+		}
+		for _, subj := range ap.subjects {
+			if strings.Contains(subj, "*") {
+				patterns = append(patterns, pattern{policy: i, subject: subj})
+				continue
+			}
+			subj = strings.ToLower(subj)
+			if _, ok := exact[subj]; !ok {
+				exact[subj] = i
+			}
+		}
+	}
+	return func(name string) *AutomationPolicy {
+		normalized, err := normalizeAutomationSubject(strings.TrimSpace(name))
+		if err != nil || strings.HasPrefix(normalized, "[") {
+			return t.getAutomationPolicyForName(name) // unusual; keep it simple
+		}
+		match, found := exact[strings.ToLower(normalized)]
+		for _, p := range patterns {
+			if found && p.policy >= match {
+				break
+			}
+			if p.subject == "" || certmagic.MatchWildcard(normalized, p.subject) {
+				return t.Automation.Policies[p.policy]
+			}
+		}
+		if found {
+			return t.Automation.Policies[match]
+		}
+		return t.defaultAutomationPolicyForName(normalized)
+	}
 }
 
 // AllMatchingCertificates returns the list of all certificates in
