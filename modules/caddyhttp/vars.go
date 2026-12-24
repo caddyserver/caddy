@@ -67,7 +67,7 @@ func (m VarsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 					return Error(http.StatusBadRequest, err)
 				}
 				if hasParentSegment(root) {
-					r = r.WithContext(context.WithValue(r.Context(), validatedRootKey{}, root))
+					vars[validatedRootVarKey] = validatedRoot(root)
 				}
 				v = root
 			} else {

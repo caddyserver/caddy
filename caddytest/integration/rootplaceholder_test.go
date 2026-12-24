@@ -171,3 +171,28 @@ func TestRootPlaceholderRejectsDotSegmentsFastCGI(t *testing.T) {
 		})
 	}
 }
+
+// Error routes run with the request as it was before the root directive.
+func TestRootPlaceholderOperatorDotSegmentsInErrorRoutes(t *testing.T) {
+	base := newTenantsDir(t)
+
+	tester := caddytest.NewTester(t)
+	tester.InitServer(fmt.Sprintf(`
+	{
+		skip_install_trust
+		admin localhost:2999
+		http_port 9080
+		grace_period 1ns
+	}
+	http://localhost:9080 {
+		root * %s/tenants/../private
+		file_server
+		handle_errors {
+			rewrite * /secret.txt
+			file_server
+		}
+	}
+	`, base), "caddyfile")
+
+	tester.AssertGetResponse("http://localhost:9080/missing.txt", http.StatusNotFound, "secret")
+}

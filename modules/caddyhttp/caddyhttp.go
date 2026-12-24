@@ -289,7 +289,7 @@ func ExpandRoot(r *http.Request, root, empty string) (string, error) {
 		if !strings.HasPrefix(key, "env.") && hasParentSegment(s) {
 			// Only reuse a root checked by VarsMiddleware if it hasn't
 			// been replaced by another handler.
-			if key != "http.vars.root" || r.Context().Value(validatedRootKey{}) != s {
+			if key != "http.vars.root" || GetVar(r.Context(), validatedRootVarKey) != validatedRoot(s) {
 				return "", fmt.Errorf("value of placeholder {%s} in root has a parent directory segment", key)
 			}
 		}
@@ -304,7 +304,14 @@ func ExpandRoot(r *http.Request, root, empty string) (string, error) {
 	})
 }
 
-type validatedRootKey struct{}
+// validatedRootVarKey is the variable in which VarsMiddleware records that it
+// checked the current root. Variables are shared with error routes, unlike
+// context values set while handling the request.
+const validatedRootVarKey = "caddyhttp.validated_root"
+
+// validatedRoot is a distinct type so that a variable set
+// by the configuration can't pass for a checked root.
+type validatedRoot string
 
 func hasParentSegment(p string) bool {
 	if !strings.Contains(p, "..") {
