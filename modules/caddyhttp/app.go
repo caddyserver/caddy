@@ -798,6 +798,13 @@ func (app *App) stop(exiting bool) error {
 			app.logger.Error("server shutdown",
 				zap.Error(err),
 				zap.Strings("addresses", server.Listen))
+			if app.GracePeriod > 0 {
+				if closeErr := server.server.Close(); closeErr != nil {
+					app.logger.Error("server close",
+						zap.Error(closeErr),
+						zap.Strings("addresses", server.Listen))
+				}
+			}
 		}
 	}
 	stopH3Server := func(server *Server) {
@@ -843,6 +850,13 @@ func (app *App) stop(exiting bool) error {
 			app.logger.Error("HTTP/3 server shutdown",
 				zap.Error(err),
 				zap.Strings("addresses", server.Listen))
+			if app.GracePeriod > 0 {
+				if closeErr := server.h3server.Close(); closeErr != nil {
+					app.logger.Error("HTTP/3 server close",
+						zap.Error(closeErr),
+						zap.Strings("addresses", server.Listen))
+				}
+			}
 		}
 		if err := <-fbErr; err != nil {
 			app.logger.Error("HTTP/3 fallback shutdown",
