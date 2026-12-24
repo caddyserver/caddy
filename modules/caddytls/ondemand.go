@@ -133,32 +133,43 @@ func (p PermissionByHTTP) CertificateAllowed(ctx context.Context, name string) e
 	askURLString := askURL.String()
 
 	var remote string
-	if chi, ok := ctx.Value(certmagic.ClientHelloInfoCtxKey).(*tls.ClientHelloInfo); ok && chi != nil {
-		remote = chi.Conn.RemoteAddr().String()
+	if chi, ok := ctx.Value(certmagic.ClientHelloInfoCtxKey).(*tls.ClientHelloInfo); ok && chi != nil && chi.Conn != nil {
+		if addr := chi.Conn.RemoteAddr(); addr != nil {
+			remote = addr.String()
+		}
 	}
 
-	if c := p.logger.Check(zapcore.DebugLevel, "asking permission endpoint"); c != nil {
-		c.Write(
-			zap.String("remote", remote),
-			zap.String("domain", name),
-			zap.String("url", askURLString),
-		)
+	if p.logger != nil {
+		if c := p.logger.Check(zapcore.DebugLevel, "asking permission endpoint"); c != nil {
+			c.Write(
+				zap.String("remote", remote),
+				zap.String("domain", name),
+				zap.String("url", askURLString),
+			)
+		}
 	}
 
-	resp, err := onDemandAskClient.Get(askURLString)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, askURLString, nil)
+	if err != nil {
+		return fmt.Errorf("creating request for %v to determine if certificate for hostname '%s' should be allowed: %v",
+			askEndpoint, name, err)
+	}
+	resp, err := onDemandAskClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("checking %v to determine if certificate for hostname '%s' should be allowed: %v",
 			askEndpoint, name, err)
 	}
 	resp.Body.Close()
 
-	if c := p.logger.Check(zapcore.DebugLevel, "response from permission endpoint"); c != nil {
-		c.Write(
-			zap.String("remote", remote),
-			zap.String("domain", name),
-			zap.String("url", askURLString),
-			zap.Int("status", resp.StatusCode),
-		)
+	if p.logger != nil {
+		if c := p.logger.Check(zapcore.DebugLevel, "response from permission endpoint"); c != nil {
+			c.Write(
+				zap.String("remote", remote),
+				zap.String("domain", name),
+				zap.String("url", askURLString),
+				zap.Int("status", resp.StatusCode),
+			)
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
