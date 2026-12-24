@@ -190,6 +190,7 @@ func (c *otlpCore) prepare(fields []zapcore.Field) []zapcore.Field {
 	for _, filters := range c.filters {
 		for i, f := range prepared {
 			_, render := filters[f.Key]
+			//exhaustive:ignore
 			switch f.Type {
 			case zapcore.SkipType, zapcore.NamespaceType:
 				continue
