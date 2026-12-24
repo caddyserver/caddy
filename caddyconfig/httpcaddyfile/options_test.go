@@ -2,6 +2,7 @@ package httpcaddyfile
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -289,5 +290,95 @@ func TestMergeACMEIssuers(t *testing.T) {
 	}
 	if len(base.TrustedRootsPEMFiles) != 1 || base.TrustedRootsPEMFiles[0] != "global.pem" {
 		t.Fatalf("expected base roots to remain unchanged, got %v", base.TrustedRootsPEMFiles)
+	}
+}
+
+func TestGlobalECHPublicationOptions(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       string
+		wantDomains []string
+		wantExclude []string
+		expectError bool
+	}{
+		{
+			name: "domains list",
+			input: `{
+				ech ech.example.com {
+					domains a.example.com b.example.com
+				}
+			}
+			a.example.com {
+			}`,
+			wantDomains: []string{"a.example.com", "b.example.com"},
+		},
+		{
+			name: "repeated exclude_domains",
+			input: `{
+				ech ech.example.com {
+					exclude_domains corp.example.com
+					exclude_domains .internal .local
+				}
+			}
+			a.example.com {
+			}`,
+			wantExclude: []string{"corp.example.com", ".internal", ".local"},
+		},
+		{
+			name: "domains missing argument",
+			input: `{
+				ech ech.example.com {
+					domains
+				}
+			}
+			a.example.com {
+			}`,
+			expectError: true,
+		},
+		{
+			name: "exclude_domains missing argument",
+			input: `{
+				ech ech.example.com {
+					exclude_domains
+				}
+			}
+			a.example.com {
+			}`,
+			expectError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := caddyfile.Adapter{
+				ServerType: ServerType{},
+			}
+			out, _, err := adapter.Adapt([]byte(tc.input), nil)
+			if (err != nil) != tc.expectError {
+				t.Fatalf("error = %v, expectError = %v", err, tc.expectError)
+			}
+			if tc.expectError {
+				return
+			}
+
+			var cfg struct {
+				Apps struct {
+					TLS caddytls.TLS `json:"tls"`
+				} `json:"apps"`
+			}
+			if err := json.Unmarshal(out, &cfg); err != nil {
+				t.Fatalf("unmarshal adapted config: %v", err)
+			}
+			if cfg.Apps.TLS.EncryptedClientHello == nil || len(cfg.Apps.TLS.EncryptedClientHello.Publication) != 1 {
+				t.Fatalf("expected 1 ECH publication entry, got %#v", cfg.Apps.TLS.EncryptedClientHello)
+			}
+			pub := cfg.Apps.TLS.EncryptedClientHello.Publication[0]
+			if !slices.Equal(pub.Domains, tc.wantDomains) {
+				t.Fatalf("domains = %v, want %v", pub.Domains, tc.wantDomains)
+			}
+			if !slices.Equal(pub.ExcludeDomains, tc.wantExclude) {
+				t.Fatalf("exclude_domains = %v, want %v", pub.ExcludeDomains, tc.wantExclude)
+			}
+		})
 	}
 }
