@@ -282,10 +282,12 @@ func (p *loggerProvider) acquire() (*sdklog.LoggerProvider, error) {
 			return nil, fmt.Errorf("creating OTLP log exporter: %w", err)
 		}
 
-		p.provider = sdklog.NewLoggerProvider(
-			sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
-			sdklog.WithResource(res),
-		)
+		opts := []sdklog.LoggerProviderOption{sdklog.WithResource(res)}
+		// without a processor, the core is disabled and entries aren't encoded
+		if !autoexport.IsNoneLogExporter(exporter) {
+			opts = append(opts, sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)))
+		}
+		p.provider = sdklog.NewLoggerProvider(opts...)
 	}
 	p.users++
 

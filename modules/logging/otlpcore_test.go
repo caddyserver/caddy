@@ -34,6 +34,7 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/caddyserver/caddy/v2"
@@ -286,6 +287,17 @@ func TestOTLPCoreFiltersLikeFilterEncoder(t *testing.T) {
 	}
 	if ns := attrs["namespace"].GetKvlistValue().GetValues(); len(ns) != 1 || ns[0].GetKey() != "msg" {
 		t.Errorf("expected the namespace to be kept, got %v", ns)
+	}
+}
+
+func TestOTLPCoreNoneExporterDisablesCore(t *testing.T) {
+	t.Setenv("OTEL_LOGS_EXPORTER", "none")
+	core := provisionOTLPCore(t)
+	if core.Enabled(zapcore.ErrorLevel) {
+		t.Error("expected the core to be disabled")
+	}
+	if err := core.Cleanup(); err != nil {
+		t.Fatal(err)
 	}
 }
 
