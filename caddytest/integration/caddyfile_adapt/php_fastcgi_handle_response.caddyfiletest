@@ -58,6 +58,13 @@
 															"path": [
 																"*/"
 															]
+														},
+														{
+															"vars_regexp": {
+																"{http.matchers.file.remainder}": {
+																	"pattern": "."
+																}
+															}
 														}
 													],
 													"vars": {

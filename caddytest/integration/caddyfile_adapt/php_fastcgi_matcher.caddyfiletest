@@ -51,6 +51,13 @@ php_fastcgi @test localhost:9000
 																							"path": [
 																								"*/"
 																							]
+																						},
+																						{
+																							"vars_regexp": {
+																								"{http.matchers.file.remainder}": {
+																									"pattern": "."
+																								}
+																							}
 																						}
 																					],
 																					"vars": {
