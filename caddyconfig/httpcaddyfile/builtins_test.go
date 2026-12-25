@@ -289,6 +289,66 @@ func TestRedirDirectiveSyntax(t *testing.T) {
 			}`,
 			expectError: true,
 		},
+		{
+			input: `:8080 {
+				redir /subdir/index.html
+			}`,
+			expectError: false,
+		},
+		{
+			input: `:8080 {
+				redir /
+			}`,
+			expectError: false,
+		},
+		{
+			input: `:8080 {
+				redir
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				redir *
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				@m path /foo
+				redir @m
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				redir @undefined
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				redir /old {
+					to /new
+				}
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				redir /old {
+				}
+			}`,
+			expectError: true,
+		},
+		{
+			input: `:8080 {
+				redir /old {
+					# comment
+				}
+			}`,
+			expectError: true,
+		},
 	} {
 
 		adapter := caddyfile.Adapter{
@@ -301,6 +361,167 @@ func TestRedirDirectiveSyntax(t *testing.T) {
 			t.Errorf("Test %d error expectation failed Expected: %v, got %s", i, tc.expectError, err)
 			continue
 		}
+	}
+}
+
+func TestRedirSingleArgOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		input          string
+		wantMatchPath  string
+		wantLocation   string
+		wantStatusCode int
+		wantErrSubstr  string
+	}{
+		{
+			name: "single slash path omits matcher",
+			input: `:8080 {
+				redir /subdir/index.html
+			}`,
+			wantLocation:   "/subdir/index.html",
+			wantStatusCode: 302,
+		},
+		{
+			name: "single root slash omits matcher",
+			input: `:8080 {
+				redir /
+			}`,
+			wantLocation:   "/",
+			wantStatusCode: 302,
+		},
+		{
+			name: "single slash path with placeholder omits matcher",
+			input: `:8080 {
+				redir /prefix{uri}
+			}`,
+			wantLocation:   "/prefix{http.request.uri}",
+			wantStatusCode: 302,
+		},
+		{
+			name: "single non-slash target omits matcher",
+			input: `:8080 {
+				redir https://example.com
+			}`,
+			wantLocation:   "https://example.com",
+			wantStatusCode: 302,
+		},
+		{
+			name: "two args with slash keeps path matcher",
+			input: `:8080 {
+				redir /old.html /new.html
+			}`,
+			wantMatchPath:  "/old.html",
+			wantLocation:   "/new.html",
+			wantStatusCode: 302,
+		},
+		{
+			name: "three args with slash keeps path matcher and status",
+			input: `:8080 {
+				redir /old.html /new.html permanent
+			}`,
+			wantMatchPath:  "/old.html",
+			wantLocation:   "/new.html",
+			wantStatusCode: 301,
+		},
+		{
+			name: "two args non-slash keeps target and status",
+			input: `:8080 {
+				redir https://example.com{uri} permanent
+			}`,
+			wantLocation:   "https://example.com{http.request.uri}",
+			wantStatusCode: 301,
+		},
+		{
+			name: "wildcard matcher with slash target and status",
+			input: `:8080 {
+				redir * /subdir/index.html permanent
+			}`,
+			wantLocation:   "/subdir/index.html",
+			wantStatusCode: 301,
+		},
+		{
+			name: "lone undefined named matcher reports unrecognized matcher",
+			input: `:8080 {
+				redir @missing
+			}`,
+			wantErrSubstr: "unrecognized matcher name: @missing",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := caddyfile.Adapter{ServerType: ServerType{}}
+			out, _, err := adapter.Adapt([]byte(tc.input), nil)
+			if tc.wantErrSubstr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErrSubstr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			var cfg struct {
+				Apps struct {
+					HTTP struct {
+						Servers map[string]struct {
+							Routes []struct {
+								Match []struct {
+									Path []string `json:"path"`
+								} `json:"match"`
+								Handle []struct {
+									Handler    string              `json:"handler"`
+									Headers    map[string][]string `json:"headers"`
+									StatusCode int                 `json:"status_code"`
+								} `json:"handle"`
+							} `json:"routes"`
+						} `json:"servers"`
+					} `json:"http"`
+				} `json:"apps"`
+			}
+			if err := json.Unmarshal(out, &cfg); err != nil {
+				t.Fatalf("unmarshal adapted config: %v", err)
+			}
+			routes := cfg.Apps.HTTP.Servers["srv0"].Routes
+			if len(routes) != 1 || len(routes[0].Handle) != 1 {
+				t.Fatalf("unexpected routes: %s", out)
+			}
+			route := routes[0]
+			if tc.wantMatchPath == "" {
+				if len(route.Match) != 0 {
+					t.Fatalf("expected no matchers, got %+v (%s)", route.Match, out)
+				}
+			} else {
+				if len(route.Match) != 1 || len(route.Match[0].Path) != 1 || route.Match[0].Path[0] != tc.wantMatchPath {
+					t.Fatalf("expected path matcher %q, got %+v (%s)", tc.wantMatchPath, route.Match, out)
+				}
+			}
+			h := route.Handle[0]
+			if h.Handler != "static_response" || h.StatusCode != tc.wantStatusCode {
+				t.Fatalf("unexpected handler: %+v (%s)", h, out)
+			}
+			if got := h.Headers["Location"]; len(got) != 1 || got[0] != tc.wantLocation {
+				t.Fatalf("expected Location %q, got %v (%s)", tc.wantLocation, got, out)
+			}
+		})
+	}
+}
+
+func TestRedirSingleArgInHandleErrors(t *testing.T) {
+	input := `:8080 {
+		handle_errors {
+			@404 expression {err.status_code} == 404
+			handle @404 {
+				redir /subdir/index.html
+			}
+		}
+	}`
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	out, _, err := adapter.Adapt([]byte(input), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(string(out), `"Location":["/subdir/index.html"]`) || !strings.Contains(string(out), `"status_code":302`) {
+		t.Fatalf("unexpected adapted output: %s", out)
 	}
 }
 
