@@ -1433,15 +1433,18 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// handler, and be able to copy the response.
 		// we use the original request here, so that any routes from 'next'
 		// see the original request rather than the proxy cloned request.
-		hrc := &handleResponseContext{
-			handler:      h,
-			response:     res,
-			start:        start,
-			logger:       logger,
-			upstreamAddr: di.Upstream.String(),
+		isFinalized := false
+		copyContext := &caddyhttp.ResponseCopyContext{
+			Header:        res.Header,
+			StatusCode:    res.StatusCode,
+			CopiedHeaders: make(map[string]struct{}),
+			CopyResponse: func(w http.ResponseWriter, r *http.Request, status int) error {
+				res.StatusCode = status
+				isFinalized = true
+				return h.finalizeResponse(w, r, res, repl, start, logger, di.Upstream.String())
+			},
 		}
-		ctx := origReq.Context()
-		ctx = context.WithValue(ctx, proxyHandleResponseContextCtxKey, hrc)
+		ctx := context.WithValue(origReq.Context(), caddyhttp.ResponseCopyCtxKey, copyContext)
 
 		// pass the request through the response handler routes
 		routeErr := rh.Routes.Compile(next).ServeHTTP(rw, origReq.WithContext(ctx))
@@ -1452,7 +1455,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// body after that point (e.g. 'file_server' for X-Accel-Redirect flow),
 		// or we fell through to subsequent handlers past this proxy
 		// (e.g. forward auth's 2xx response flow).
-		if !hrc.isFinalized {
+		if !isFinalized {
 			res.Body.Close()
 		}
 
@@ -2476,41 +2479,6 @@ var bufPool = sync.Pool{
 		return new(bytes.Buffer)
 	},
 }
-
-// handleResponseContext carries some contextual information about the
-// current proxy handling.
-type handleResponseContext struct {
-	// handler is the active proxy handler instance, so that
-	// routes like copy_response may inherit some config
-	// options and have access to handler methods.
-	handler *Handler
-
-	// response is the actual response received from the proxy
-	// roundtrip, to potentially be copied if a copy_response
-	// handler is in the handle_response routes.
-	response *http.Response
-
-	// start is the time just before the proxy roundtrip was
-	// performed, used for logging.
-	start time.Time
-
-	// logger is the prepared logger which is used to write logs
-	// with the request, duration, and selected upstream attached.
-	logger *zap.Logger
-
-	// isFinalized is whether the response has been finalized,
-	// i.e. copied and closed, to make sure that it doesn't
-	// happen twice.
-	isFinalized bool
-
-	// upstreamAddr is the selected upstream address for this request.
-	upstreamAddr string
-}
-
-// proxyHandleResponseContextCtxKey is the context key for the active proxy handler
-// so that handle_response routes can inherit some config options
-// from the proxy handler.
-const proxyHandleResponseContextCtxKey caddy.CtxKey = "reverse_proxy_handle_response_context"
 
 // errNoUpstream occurs when there are no upstream available.
 var errNoUpstream = fmt.Errorf("no upstreams available")

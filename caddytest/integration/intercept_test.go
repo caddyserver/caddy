@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2/caddytest"
@@ -106,4 +107,105 @@ func TestInterceptReplaceStatusNotMatched(t *testing.T) {
 
 	// 200 does not match @err (5xx), so status should pass through unchanged
 	tester.AssertGetResponse("http://localhost:9080/ok", 200, "all good")
+}
+
+func TestInterceptResponseOwnership(t *testing.T) {
+	tester := caddytest.NewTester(t)
+	tester.InitServer(`{
+		skip_install_trust
+		admin localhost:2999
+		http_port 9080
+		https_port 9443
+		grace_period 1ns
+	}
+
+	localhost:9080 {
+		handle /upstream {
+			header Content-Length 13
+			header Content-Type application/example
+			header X-Original old
+			respond "Hello, World!"
+		}
+		handle /upstream-replacement {
+			header Content-Length 14
+			header Content-Type application/replacement
+			respond "Hello, Caddy2!"
+		}
+		handle {
+			intercept {
+				handle_response {
+					handle /replace {
+						respond "Hello, Caddy2!"
+					}
+					handle /headers {
+						header -X-Original
+						header >X-Added yes
+					}
+					handle /proxy-replace {
+						reverse_proxy localhost:9080 {
+							rewrite /upstream-replacement
+						}
+					}
+					handle /status {
+						respond 204
+					}
+					handle /copy {
+						copy_response 201
+					}
+					handle /copy-no-content {
+						copy_response 204
+					}
+					handle /copy-not-modified {
+						copy_response 304
+					}
+					handle /copy-headers {
+						copy_response_headers {
+							include Content-Type Content-Length
+						}
+						respond "Hello, Caddy2!"
+					}
+					handle /error {
+						header X-Original changed
+						error "fallback" 503
+					}
+				}
+			}
+			reverse_proxy localhost:9080 {
+				rewrite /upstream
+			}
+		}
+		handle_errors {
+			respond "fallback" {err.status_code}
+		}
+	}`, "caddyfile")
+
+	for _, tc := range []struct {
+		path    string
+		status  int
+		body    string
+		headers map[string]string
+	}{
+		{"/replace", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "X-Original": "old"}},
+		{"/headers", 200, "Hello, World!", map[string]string{"Content-Length": "13", "Content-Type": "application/example", "X-Original": "", "X-Added": "yes"}},
+		{"/proxy-replace", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/replacement"}},
+		{"/status", 204, "", map[string]string{"Content-Length": "", "X-Original": "old"}},
+		{"/copy", 201, "Hello, World!", map[string]string{"Content-Length": "13", "Content-Type": "application/example"}},
+		{"/copy-no-content", 204, "", map[string]string{"Content-Length": ""}},
+		{"/copy-not-modified", 304, "", nil},
+		{"/copy-headers", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/example"}},
+		{"/error", 503, "fallback", map[string]string{"X-Original": "", "Content-Length": "8"}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			resp, _ := tester.AssertGetResponse("http://localhost:9080"+tc.path, tc.status, tc.body)
+			for field, want := range tc.headers {
+				var values []string
+				if want != "" {
+					values = []string{want}
+				}
+				if got := resp.Header.Values(field); !slices.Equal(got, values) {
+					t.Errorf("%s = %q, want %q", field, got, values)
+				}
+			}
+		})
+	}
 }
