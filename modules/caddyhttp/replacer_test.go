@@ -32,6 +32,9 @@ func TestMissingCookiePlaceholder(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
 	repl := NewTestReplacer(req)
+	if value, known := repl.Get("http.request.cookie.session"); !known || value != nil {
+		t.Fatalf("Get(missing cookie) = %#v, %v; want nil, known", value, known)
+	}
 	const input = "before-{http.request.cookie.session}-after"
 	if got := repl.ReplaceKnown(input, ""); got != "before--after" {
 		t.Fatalf("missing cookie = %q, want %q", got, "before--after")

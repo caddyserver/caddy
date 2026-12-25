@@ -700,3 +700,39 @@ func TestTransportMaxConnsPerHost(t *testing.T) {
 	}
 	release2()
 }
+
+func TestBuildEnvRootPlaceholderDotSegments(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(t.TempDir(), "tenants")
+	for tenant, want := range map[string]string{
+		"a":          filepath.Join(root, "a"),
+		"a/b":        filepath.Join(root, "a", "b"),
+		"..":         "",
+		"../private": "",
+		"a/../..":    "",
+		".":          root,
+	} {
+		t.Run(tenant, func(t *testing.T) {
+			t.Parallel()
+
+			r := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+			r.Header.Set("X-Tenant", tenant)
+			r = r.WithContext(context.WithValue(r.Context(), caddyhttp.VarsCtxKey, map[string]any{}))
+			caddyhttp.NewTestReplacer(r)
+			r = r.WithContext(context.WithValue(r.Context(), caddyhttp.OriginalRequestCtxKey, *r))
+
+			tr := Transport{Root: root + "/{http.request.header.X-Tenant}", SplitPath: []string{".php"}}
+			env, err := tr.buildEnv(r)
+			if want == "" {
+				var herr caddyhttp.HandlerError
+				require.ErrorAs(t, err, &herr)
+				assert.Equal(t, http.StatusBadRequest, herr.StatusCode)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, want, env["DOCUMENT_ROOT"])
+			assert.Equal(t, filepath.Join(want, "index.php"), env["SCRIPT_FILENAME"])
+		})
+	}
+}

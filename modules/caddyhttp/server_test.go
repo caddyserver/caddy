@@ -1666,12 +1666,53 @@ func TestServer_ServeHTTP_HandlerReadDeadline(t *testing.T) {
 	}
 }
 
+// An HTTP/1 request without a body should not retain a synthetic body read
+// deadline after the handler clears it, even if the handler never reads Body.
+func TestServer_ServeHTTP_NoBodyClearsReadDeadline(t *testing.T) {
+	result := make(chan error, 1)
+	const timeout = 100 * time.Millisecond
+	s := &Server{
+		ReadTimeout:     caddy.Duration(timeout),
+		ReadIdleTimeout: caddy.Duration(timeout),
+		logger:          zap.NewNop(),
+		errorLogger:     zap.NewNop(),
+		primaryHandlerChain: HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			if r.ContentLength != 0 {
+				result <- fmt.Errorf("unexpected content length: %d", r.ContentLength)
+				return nil
+			}
+			if err := http.NewResponseController(w).SetReadDeadline(time.Time{}); err != nil {
+				result <- err
+				return nil
+			}
+			select {
+			case <-r.Context().Done():
+				result <- r.Context().Err()
+			case <-time.After(300 * time.Millisecond):
+				result <- nil
+				w.WriteHeader(http.StatusNoContent)
+			}
+			return nil
+		}),
+	}
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(s.ServeHTTP))
+	ts.Config.ReadTimeout = timeout
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	resp, err := ts.Client().Get(ts.URL)
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	require.NoError(t, <-result, "the bodyless request context should survive its cleared deadline")
+}
+
 // TestServer_BuildHTTP3ServerEnablesWebTransport asserts that with
 // WebTransport set the http3.Server advertises WebTransport in
 // its SETTINGS and wires the prerequisites webtransport.Server.Upgrade
 // relies on: DATAGRAM support, a non-nil ConnContext hook (used to stash
-// the underlying *quic.Conn for Upgrade to retrieve), and QUIC
-// stream-reset partial delivery.
+// the underlying *quic.Conn for Upgrade to retrieve), QUIC stream-reset
+// partial delivery, and explicit stream-credit release.
 func TestServer_BuildHTTP3ServerEnablesWebTransport(t *testing.T) {
 	s := &Server{WebTransport: new(WebTransportConfig)}
 	h3 := s.buildHTTP3Server(&tls.Config{})
@@ -1682,6 +1723,7 @@ func TestServer_BuildHTTP3ServerEnablesWebTransport(t *testing.T) {
 	assert.NotNil(t, h3.ConnContext, "ConnContext must be set so webtransport.Server.Upgrade can retrieve the *quic.Conn")
 	assert.NotNil(t, h3.QUICConfig, "QUICConfig must be set")
 	assert.True(t, h3.QUICConfig.EnableStreamResetPartialDelivery, "EnableStreamResetPartialDelivery is required by webtransport-go")
+	assert.True(t, h3.QUICConfig.RequireStreamCreditRelease, "RequireStreamCreditRelease is required by webtransport-go")
 }
 
 // TestServer_BuildHTTP3ServerWithoutWebTransport asserts that with
@@ -1699,6 +1741,7 @@ func TestServer_BuildHTTP3ServerWithoutWebTransport(t *testing.T) {
 	assert.Nil(t, h3.ConnContext, "ConnContext must be nil when WebTransport is disabled")
 	assert.NotNil(t, h3.QUICConfig)
 	assert.False(t, h3.QUICConfig.EnableStreamResetPartialDelivery, "EnableStreamResetPartialDelivery must be false when WebTransport is disabled")
+	assert.False(t, h3.QUICConfig.RequireStreamCreditRelease, "RequireStreamCreditRelease must be false when WebTransport is disabled")
 }
 
 // TestServer_BuildHTTP3ServerAppliesHandlerAndTLS is a smoke test for the
@@ -1782,6 +1825,7 @@ func TestHTTP3ServerForListenerOmitsWebTransportSettingsWhenListenerLacksSupport
 	assert.Empty(t, plain.AdditionalSettings, "fallback must not advertise WebTransport SETTINGS")
 	assert.Nil(t, plain.ConnContext)
 	assert.False(t, plain.QUICConfig.EnableStreamResetPartialDelivery)
+	assert.False(t, plain.QUICConfig.RequireStreamCreditRelease)
 	if logs.FilterMessageSnippet("WebTransport unavailable").Len() != 1 {
 		t.Errorf("expected fallback warning to be logged, got logs: %v", logs.All())
 	}

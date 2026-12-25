@@ -892,7 +892,7 @@ func (t *TLSConfig) MakeTLSClientConfig(ctx caddy.Context) (*tls.Config, error) 
 	cfg.ServerName = t.ServerName
 
 	// throw all security out the window
-	cfg.InsecureSkipVerify = t.InsecureSkipVerify
+	cfg.InsecureSkipVerify = t.InsecureSkipVerify //nolint:gosec // value is the operator's insecure_skip_verify setting
 
 	curvesAdded := make(map[tls.CurveID]struct{})
 	for _, curveName := range t.Curves {
