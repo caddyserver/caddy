@@ -16,6 +16,7 @@ package reverseproxy
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -657,6 +658,22 @@ func TestQueryHashPolicy(t *testing.T) {
 	h = queryPolicy.Select(pool, request, nil)
 	if h != pool[0] {
 		t.Error("Expected query policy host to be the first host.")
+	}
+}
+
+func TestHeaderHashPolicyHostIsCaseInsensitive(t *testing.T) {
+	pool := testPool()
+	want := HeaderHashSelection{Field: "Host", fallback: FirstSelection{}}
+
+	for _, field := range []string{"host", "HOST"} {
+		policy := HeaderHashSelection{Field: field, fallback: FirstSelection{}}
+		for i := range 20 {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			request.Host = fmt.Sprintf("site%d.example.com", i)
+			if got, want := policy.Select(pool, request, nil), want.Select(pool, request, nil); got != want {
+				t.Errorf("field %q with host %s: got upstream %s, want %s", field, request.Host, got.Dial, want.Dial)
+			}
+		}
 	}
 }
 
