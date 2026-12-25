@@ -41,7 +41,7 @@ func init() {
 	RegisterHandlerDirective("fs", parseFilesystem)
 	RegisterDirective("root", parseRoot)
 	RegisterHandlerDirective("vars", parseVars)
-	RegisterHandlerDirective("redir", parseRedir)
+	RegisterDirective("redir", parseRedir)
 	RegisterHandlerDirective("respond", parseRespond)
 	RegisterHandlerDirective("abort", parseAbort)
 	RegisterHandlerDirective("error", parseError)
@@ -708,12 +708,40 @@ func parseVars(h Helper) (caddyhttp.MiddlewareHandler, error) {
 // code "html" can be used to redirect only browser clients (will
 // respond with HTTP 200 and no Location header; redirect is performed
 // with JS and a meta tag).
-func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
-	h.Next() // consume directive name
+func parseRedir(h Helper) ([]ConfigValue, error) {
+	if !h.Next() { // consume directive name
+		return nil, h.ArgErr()
+	}
+
+	var userMatcherSet caddy.ModuleMap
+	skipMatcher := false
+	if h.CountRemainingArgs() == 1 && h.NextArg() {
+		// With only one argument, assume a path or URL is the redirect
+		// target with no matcher, matching root and rewrite. Still let
+		// wildcard (*) and named (@...) matchers go through matcher parsing
+		// so they fail cleanly instead of becoming redirect targets.
+		val := h.Val()
+		skipMatcher = val != "*" && !strings.HasPrefix(val, matcherPrefix)
+		h.Prev()
+	}
+
+	if !skipMatcher {
+		var err error
+		userMatcherSet, err = h.ExtractMatcherSet()
+		if err != nil {
+			return nil, err
+		}
+		h.Next() // consume directive name again, matcher parsing does a reset
+	}
+
 	if !h.NextArg() {
 		return nil, h.ArgErr()
 	}
 	to := h.Val()
+
+	if skipMatcher && h.Next() {
+		return nil, h.ArgErr()
+	}
 
 	var code string
 	if h.NextArg() {
@@ -774,11 +802,11 @@ func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 		hdr = http.Header{"Location": []string{to}}
 	}
 
-	return caddyhttp.StaticResponse{
+	return h.NewRoute(userMatcherSet, caddyhttp.StaticResponse{
 		StatusCode: caddyhttp.WeakString(code),
 		Headers:    hdr,
 		Body:       body,
-	}, nil
+	}), nil
 }
 
 // parseRespond parses the respond directive.
