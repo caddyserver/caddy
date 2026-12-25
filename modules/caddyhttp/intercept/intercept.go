@@ -15,10 +15,15 @@
 package intercept
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,9 +51,13 @@ type Intercept struct {
 	// List of handlers and their associated matchers to evaluate
 	// after successful response generation.
 	// The first handler that matches the original response will
-	// be invoked. The original response body will not be
-	// written to the client;
-	// it is up to the handler to finish handling the response.
+	// be invoked. If the route writes no response, the original status
+	// and body are forwarded with the modified headers. Otherwise, the
+	// route owns the response. Inherited representation header values are
+	// discarded, including an unchanged prefix of appended values, even
+	// if a handler explicitly set the same value. Use
+	// copy_response_headers to explicitly retain those headers, or
+	// copy_response to forward the original body.
 	//
 	// Three new placeholders are available in this handler chain:
 	// - `{http.intercept.status_code}` The status code from the response
@@ -147,6 +156,7 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		return false
 	})
 
+	preInterceptHeaders := w.Header().Clone()
 	if err := next.ServeHTTP(rec, r); err != nil {
 		return err
 	}
@@ -182,34 +192,215 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		return nil
 	}
 
-	// response recorder doesn't create a new copy of the original headers, they're
-	// present in the original response writer
-	// create a new recorder to see if any response body from the new handler is present,
-	// if not, use the already buffered response body
-	recorder := caddyhttp.NewResponseRecorder(w, nil, nil)
-	if err := rec.handler.Routes.Compile(emptyHandler).ServeHTTP(recorder, r); err != nil {
+	interceptedHeaders := w.Header().Clone()
+	routeHeaders := interceptedHeaders.Clone()
+	copiedHeaders := make(map[string]struct{})
+	writer := &responseWriter{
+		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
+		header:                routeHeaders,
+		intercepted:           interceptedHeaders,
+		copied:                copiedHeaders,
+	}
+	// A route's response middleware may buffer until its next handler returns.
+	// Restore trailers after the entire route has finished writing the body.
+	defer func() {
+		if len(writer.trailers) > 0 {
+			maps.Copy(w.Header(), writer.trailers)
+		}
+	}()
+	copyContext := &caddyhttp.ResponseCopyContext{
+		Header:           interceptedHeaders,
+		StatusCode:       rec.Status(),
+		HeadersInherited: true,
+		CopiedHeaders:    copiedHeaders,
+		CopyResponse: func(rw http.ResponseWriter, _ *http.Request, status int) error {
+			for field := range interceptedHeaders {
+				copiedHeaders[http.CanonicalHeaderKey(field)] = struct{}{}
+			}
+			return writer.writeResponse(rw, status, buf)
+		},
+	}
+	fallback := caddyhttp.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) error {
+		if writer.committed {
+			return nil
+		}
+		return writer.writeResponse(rw, rec.Status(), buf)
+	})
+	r = r.WithContext(context.WithValue(r.Context(), caddyhttp.ResponseCopyCtxKey, copyContext))
+	if err := rec.handler.Routes.Compile(fallback).ServeHTTP(writer, r); err != nil {
+		if !writer.committed {
+			replaceHeaders(w.Header(), preInterceptHeaders)
+		}
 		return err
 	}
 
-	// no new response status and the status is not 0
-	if recorder.Status() == 0 && rec.Status() != 0 {
-		w.WriteHeader(rec.Status())
-	}
+	// A handler may return without producing output or calling next.
+	return fallback.ServeHTTP(writer, r)
+}
 
-	// no new response body and there is some in the original response
-	// TODO: what if the new response doesn't have a body by design?
-	// see: https://github.com/caddyserver/caddy/pull/6232#issue-2235224400
-	if recorder.Size() == 0 && buf.Len() > 0 {
-		_, err := io.Copy(w, buf)
+// responseWriter delays commitment until the response route produces output.
+// After commitment, Header exposes the underlying map for response trailers.
+type responseWriter struct {
+	*caddyhttp.ResponseWriterWrapper
+	header      http.Header
+	intercepted http.Header
+	copied      map[string]struct{}
+	committed   bool
+	passthrough bool
+	trailers    http.Header
+}
+
+func (w *responseWriter) writeResponse(rw http.ResponseWriter, status int, buf *bytes.Buffer) error {
+	w.passthrough = true
+	if status != 0 {
+		rw.WriteHeader(status)
+	}
+	if status == http.StatusNoContent || status == http.StatusNotModified || (status >= 100 && status <= 199) {
+		return nil
+	}
+	if buf.Len() > 0 {
+		_, err := io.Copy(rw, buf)
 		return err
 	}
 	return nil
 }
 
-// this handler does nothing because everything we need is already buffered
-var emptyHandler caddyhttp.Handler = caddyhttp.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) error {
-	return nil
-})
+func (w *responseWriter) Header() http.Header {
+	if w.committed {
+		return w.ResponseWriter.Header()
+	}
+	return w.header
+}
+
+func (w *responseWriter) WriteHeader(status int) {
+	if w.committed {
+		return
+	}
+	if status >= 100 && status <= 199 && status != http.StatusSwitchingProtocols {
+		hints := make(http.Header)
+		for field, values := range w.header {
+			if slices.Contains(representationHeaders, http.CanonicalHeaderKey(field)) {
+				continue
+			}
+			orig := w.intercepted[field]
+			if slices.Equal(values, orig) {
+				continue
+			}
+			if len(orig) > 0 && len(values) > len(orig) && slices.Equal(values[:len(orig)], orig) {
+				values = values[len(orig):]
+			}
+			hints[field] = values
+		}
+		replaceHeaders(w.ResponseWriter.Header(), hints)
+		w.ResponseWriter.WriteHeader(status)
+		replaceHeaders(w.ResponseWriter.Header(), w.intercepted)
+		return
+	}
+	if w.passthrough {
+		if status == http.StatusNoContent {
+			w.header.Del("Content-Length")
+		}
+		// Separate trailers after deferred header operations have run, before
+		// the initial header block is committed. Restore them after the body.
+		w.trailers = detachTrailers(w.header)
+	} else {
+		for _, field := range representationHeaders {
+			if _, copied := w.copied[field]; copied {
+				continue
+			}
+			// A nil or empty Content-Type suppresses net/http's sniffing.
+			if field == "Content-Type" && len(w.header[field]) == 0 {
+				continue
+			}
+			w.removeInheritedHeader(field)
+		}
+		w.removeInheritedHeader("Trailer")
+		for _, declaration := range w.intercepted.Values("Trailer") {
+			for field := range strings.SplitSeq(declaration, ",") {
+				w.removeInheritedHeader(http.CanonicalHeaderKey(strings.TrimSpace(field)))
+			}
+		}
+		for field := range w.intercepted {
+			if strings.HasPrefix(field, http.TrailerPrefix) {
+				w.removeInheritedHeader(field)
+			}
+		}
+	}
+	replaceHeaders(w.ResponseWriter.Header(), w.header)
+	w.committed = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *responseWriter) removeInheritedHeader(field string) {
+	cur, orig := w.header[field], w.intercepted[field]
+	if slices.Equal(cur, orig) {
+		delete(w.header, field)
+	} else if len(orig) > 0 && len(cur) > len(orig) && slices.Equal(cur[:len(orig)], orig) {
+		w.header[field] = slices.Clone(cur[len(orig):])
+	}
+}
+
+func detachTrailers(h http.Header) http.Header {
+	trailers := make(http.Header)
+	for _, declaration := range h.Values("Trailer") {
+		for field := range strings.SplitSeq(declaration, ",") {
+			field = http.CanonicalHeaderKey(strings.TrimSpace(field))
+			if values, ok := h[field]; ok && field != "Trailer" {
+				trailers[field] = values
+				delete(h, field)
+			}
+		}
+	}
+	for field, values := range h {
+		if name, ok := strings.CutPrefix(field, http.TrailerPrefix); ok {
+			trailers[field] = values
+			delete(h, field)
+			// Declare unannounced trailers before WriteHeader so HTTP/1.1
+			// uses chunked framing instead of auto-computing Content-Length.
+			h.Add("Trailer", name)
+		}
+	}
+	if len(trailers) > 0 {
+		h.Del("Content-Length")
+	}
+	return trailers
+}
+
+func (w *responseWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.ResponseWriterWrapper.ReadFrom(r)
+}
+
+func (w *responseWriter) Flush() { _ = w.FlushError() }
+
+func (w *responseWriter) FlushError() error {
+	w.WriteHeader(http.StatusOK)
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.committed = true
+	}
+	return conn, brw, err
+}
+
+func replaceHeaders(dst, src http.Header) {
+	clear(dst)
+	maps.Copy(dst, src.Clone())
+}
+
+var representationHeaders = []string{
+	"Content-Length", "Content-Type", "Content-Encoding", "Content-Range",
+	"Content-Language", "Content-Location", "Accept-Ranges", "Etag",
+	"Last-Modified", "Digest", "Content-Digest", "Repr-Digest",
+}
 
 // UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
 //

@@ -17,9 +17,11 @@ package reverseproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
@@ -149,8 +151,8 @@ func TestCopyResponseHeadersStripLeavesUpstreamHeader(t *testing.T) {
 	res.Header.Set("Connection", "close, X-Hop")
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req = req.WithContext(context.WithValue(req.Context(), proxyHandleResponseContextCtxKey, &handleResponseContext{
-		response: res,
+	req = req.WithContext(context.WithValue(req.Context(), caddyhttp.ResponseCopyCtxKey, &caddyhttp.ResponseCopyContext{
+		Header: res.Header, CopiedHeaders: make(map[string]struct{}),
 	}))
 	rec := httptest.NewRecorder()
 	err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
@@ -210,8 +212,8 @@ func TestCopyResponseHeadersStripsContentLength(t *testing.T) {
 					res.Header.Set("Content-Length", "13")
 					res.Header.Set("X-Upstream", "kept")
 					req := httptest.NewRequest(http.MethodGet, "/", nil)
-					req = req.WithContext(context.WithValue(req.Context(), proxyHandleResponseContextCtxKey, &handleResponseContext{
-						response: res,
+					req = req.WithContext(context.WithValue(req.Context(), caddyhttp.ResponseCopyCtxKey, &caddyhttp.ResponseCopyContext{
+						Header: res.Header, CopiedHeaders: make(map[string]struct{}),
 					}))
 					rec := httptest.NewRecorder()
 					err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
@@ -237,6 +239,24 @@ func TestCopyResponseHeadersStripsContentLength(t *testing.T) {
 						t.Errorf("upstream Content-Length = %q, want unchanged", got)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestCopyResponseOutsideHandleResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler caddyhttp.MiddlewareHandler
+	}{
+		{"copy_response", CopyResponseHandler{}},
+		{"copy_response_headers", CopyResponseHeadersHandler{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), nil)
+			var handlerErr caddyhttp.HandlerError
+			if !errors.As(err, &handlerErr) || handlerErr.StatusCode != http.StatusInternalServerError || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("expected descriptive 500 error, got %v", err)
 			}
 		})
 	}

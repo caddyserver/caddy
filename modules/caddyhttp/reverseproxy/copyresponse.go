@@ -17,6 +17,7 @@ package reverseproxy
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/caddyserver/caddy/v2"
@@ -30,8 +31,8 @@ func init() {
 }
 
 // CopyResponseHandler is a special HTTP handler which may
-// only be used within reverse_proxy's handle_response routes,
-// to copy the proxy response. EXPERIMENTAL, subject to change.
+// only be used within reverse_proxy or intercept handle_response routes,
+// to copy the original response. EXPERIMENTAL, subject to change.
 type CopyResponseHandler struct {
 	// To write the upstream response's body but with a different
 	// status code, set this field to the desired status code.
@@ -56,36 +57,32 @@ func (h *CopyResponseHandler) Provision(ctx caddy.Context) error {
 
 // ServeHTTP implements the Handler interface.
 func (h CopyResponseHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request, _ caddyhttp.Handler) error {
-	repl := req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-	hrc, ok := req.Context().Value(proxyHandleResponseContextCtxKey).(*handleResponseContext)
+	copyContext, ok := req.Context().Value(caddyhttp.ResponseCopyCtxKey).(*caddyhttp.ResponseCopyContext)
 
 	// don't allow this to be used outside of handle_response routes
 	if !ok {
 		return caddyhttp.Error(http.StatusInternalServerError,
-			fmt.Errorf("cannot use 'copy_response' outside of reverse_proxy's handle_response routes"))
+			fmt.Errorf("cannot use 'copy_response' outside of reverse_proxy or intercept handle_response routes"))
 	}
 
 	// allow a custom status code to be written; otherwise the
 	// status code from the upstream response is written
+	status := copyContext.StatusCode
 	if codeStr := h.StatusCode.String(); codeStr != "" {
+		repl := req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 		intVal, err := strconv.Atoi(repl.ReplaceAll(codeStr, ""))
 		if err != nil {
 			return caddyhttp.Error(http.StatusInternalServerError, err)
 		}
-		hrc.response.StatusCode = intVal
+		status = intVal
 	}
 
-	// make sure the reverse_proxy handler doesn't try to call
-	// finalizeResponse again after we've already done it here.
-	hrc.isFinalized = true
-
-	// write the response
-	return hrc.handler.finalizeResponse(rw, req, hrc.response, repl, hrc.start, hrc.logger, hrc.upstreamAddr)
+	return copyContext.CopyResponse(rw, req, status)
 }
 
 // CopyResponseHeadersHandler is a special HTTP handler which may
-// only be used within reverse_proxy's handle_response routes,
-// to copy headers from the proxy response. EXPERIMENTAL;
+// only be used within reverse_proxy or intercept handle_response routes,
+// to copy headers from the original response. EXPERIMENTAL;
 // subject to change.
 type CopyResponseHeadersHandler struct {
 	// A list of header fields to copy from the response.
@@ -143,25 +140,26 @@ func (h *CopyResponseHeadersHandler) Provision(ctx caddy.Context) error {
 
 // ServeHTTP implements the Handler interface.
 func (h CopyResponseHeadersHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request, next caddyhttp.Handler) error {
-	hrc, ok := req.Context().Value(proxyHandleResponseContextCtxKey).(*handleResponseContext)
+	copyContext, ok := req.Context().Value(caddyhttp.ResponseCopyCtxKey).(*caddyhttp.ResponseCopyContext)
 
 	// don't allow this to be used outside of handle_response routes
 	if !ok {
 		return caddyhttp.Error(http.StatusInternalServerError,
-			fmt.Errorf("cannot use 'copy_response_headers' outside of reverse_proxy's handle_response routes"))
+			fmt.Errorf("cannot use 'copy_response_headers' outside of reverse_proxy or intercept handle_response routes"))
 	}
 
 	// Hop-by-hop fields belong to the upstream connection. Strip them
 	// before include and exclude, so naming one in include does not
 	// copy it. Clone first: later handlers in this handle_response
 	// route still need the original upstream headers.
-	src := hrc.response.Header.Clone()
+	src := copyContext.Header.Clone()
 	stripHopByHopHeaders(src)
 
 	// Later handlers may write a body with a different length.
 	src.Del("Content-Length")
 
 	for field, values := range src {
+		field = http.CanonicalHeaderKey(field)
 		// Check the include list first, skip
 		// the header if it's _not_ in this list.
 		if len(h.includeMap) > 0 {
@@ -178,7 +176,12 @@ func (h CopyResponseHeadersHandler) ServeHTTP(rw http.ResponseWriter, req *http.
 			}
 		}
 
-		// Copy all the values for the header.
+		copyContext.CopiedHeaders[field] = struct{}{}
+		// Intercept routes already have the original headers. Avoid duplicating
+		// them when explicitly retaining their inherited values.
+		if copyContext.HeadersInherited && slices.Equal(rw.Header()[field], values) {
+			continue
+		}
 		for _, value := range values {
 			rw.Header().Add(field, value)
 		}
