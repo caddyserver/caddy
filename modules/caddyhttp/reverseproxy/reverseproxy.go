@@ -983,11 +983,11 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 	req = cloneRequest(req)
 
 	// if enabled, perform rewrites on the cloned request; if
-	// the method is GET or HEAD, prevent the request body
-	// from being copied to the upstream
+	// a method rewrite results in GET or HEAD, prevent the
+	// request body from being copied to the upstream
 	if h.Rewrite != nil {
 		changed := h.Rewrite.Rewrite(req, repl)
-		if changed && (h.Rewrite.Method == "GET" || h.Rewrite.Method == "HEAD") {
+		if changed && h.Rewrite.Method != "" && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
 			req.ContentLength = 0
 			req.Body = nil
 		}
