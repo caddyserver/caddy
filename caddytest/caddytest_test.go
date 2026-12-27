@@ -242,3 +242,24 @@ func TestCheckID(t *testing.T) {
 		200,
 		"route1")
 }
+
+// TestInitServerExpandsCertificatePaths checks that the config that is
+// expected to be running has the same expanded certificate paths as the
+// config that was loaded, for adapted configs too.
+// See https://github.com/caddyserver/caddy/issues/7014.
+func TestInitServerExpandsCertificatePaths(t *testing.T) {
+	tester := NewTester(t)
+	tester.InitServer(`{
+		admin localhost:2999
+		http_port 9080
+		https_port 9443
+		skip_install_trust
+	}
+
+	a.caddy.localhost:9443 {
+		tls /caddy.localhost.crt /caddy.localhost.key
+		respond "hello from a.caddy.localhost"
+	}`, "caddyfile")
+
+	tester.AssertGetResponse("https://a.caddy.localhost:9443/", 200, "hello from a.caddy.localhost")
+}

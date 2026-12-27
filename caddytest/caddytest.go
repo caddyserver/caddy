@@ -210,13 +210,19 @@ func (tc *Tester) initServer(rawConfig string, configType string) error {
 }
 
 func (tc *Tester) ensureConfigRunning(rawConfig string, configType string) error {
+	// the config was loaded with these replacements, so expect them
+	// regardless of the config type
 	expectedBytes := []byte(prependCaddyFilePath(rawConfig))
 	if configType != "json" {
 		adapter := caddyconfig.GetAdapter(configType)
 		if adapter == nil {
 			return fmt.Errorf("adapter of config type is missing: %s", configType)
 		}
-		expectedBytes, _, _ = adapter.Adapt([]byte(rawConfig), nil)
+		var err error
+		expectedBytes, _, err = adapter.Adapt(expectedBytes, nil)
+		if err != nil {
+			return fmt.Errorf("adapting config: %w", err)
+		}
 	}
 
 	var expected any
