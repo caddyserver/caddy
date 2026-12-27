@@ -1268,12 +1268,14 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// Increment the in-flight request count
 	incInFlightRequest(di.Address)
+	requestDone := trackUpstreamRequest(di.Upstream.String())
 
 	//nolint:errcheck
 	defer func() {
 		di.Upstream.Host.countRequest(-1)
 		// Decrement the in-flight request count
 		decInFlightRequest(di.Address)
+		requestDone()
 	}()
 
 	// point the request to this upstream
@@ -1974,8 +1976,11 @@ func (h *Handler) recordUpstreamRoundTrip(di DialInfo, repl *caddy.Replacer, sta
 	repl.Set("http.reverse_proxy.upstream.latency", duration)
 	repl.Set("http.reverse_proxy.upstream.latency_ms", duration.Seconds()*1e3) // multiply seconds to preserve decimal (see #4666)
 
-	if di.Upstream != nil && di.Upstream.cb != nil {
-		di.Upstream.cb.RecordMetric(status, duration)
+	if di.Upstream != nil {
+		recordUpstreamResponse(di.Upstream.String(), status, duration)
+		if di.Upstream.cb != nil {
+			di.Upstream.cb.RecordMetric(status, duration)
+		}
 	}
 
 	if h.HealthChecks != nil && h.HealthChecks.Passive != nil {

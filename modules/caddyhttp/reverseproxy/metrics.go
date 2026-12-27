@@ -3,6 +3,7 @@ package reverseproxy
 import (
 	"errors"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
 
@@ -20,6 +21,10 @@ var reverseProxyMetrics = struct {
 	streamsTotal     *prometheus.CounterVec
 	streamDuration   *prometheus.HistogramVec
 	streamBytes      *prometheus.CounterVec
+	requestsInFlight *prometheus.GaugeVec
+	requestsTotal    *prometheus.CounterVec
+	responsesTotal   *prometheus.CounterVec
+	requestDuration  *prometheus.HistogramVec
 	logger           *zap.Logger
 }{}
 
@@ -29,6 +34,8 @@ func initReverseProxyMetrics(handler *Handler, registry *prometheus.Registry) {
 	upstreamsLabels := []string{"upstream"}
 	streamResultLabels := []string{"upstream", "result"}
 	streamBytesLabels := []string{"upstream", "direction"}
+	responseLabels := []string{"upstream", "code"}
+	durationLabels := []string{"upstream", "status"}
 	reverseProxyMetrics.once.Do(func() {
 		reverseProxyMetrics.upstreamsHealthy = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: ns,
@@ -61,45 +68,54 @@ func initReverseProxyMetrics(handler *Handler, registry *prometheus.Registry) {
 			Name:      "stream_bytes_total",
 			Help:      "Total bytes proxied across upgraded reverse proxy streams.",
 		}, streamBytesLabels)
+		reverseProxyMetrics.requestsInFlight = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: ns,
+			Subsystem: sub,
+			Name:      "upstream_requests_in_flight",
+			Help:      "Number of requests currently being proxied to the upstream.",
+		}, upstreamsLabels)
+		reverseProxyMetrics.requestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns,
+			Subsystem: sub,
+			Name:      "upstream_requests_total",
+			Help:      "Total number of requests proxied to the upstream, including retries and those without a response.",
+		}, upstreamsLabels)
+		reverseProxyMetrics.responsesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns,
+			Subsystem: sub,
+			Name:      "upstream_responses_total",
+			Help:      "Total number of responses received from the upstream by status code.",
+		}, responseLabels)
+		reverseProxyMetrics.requestDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: ns,
+			Subsystem: sub,
+			Name:      "upstream_duration_seconds",
+			Help:      "Time until the response headers were received from the upstream by status class.",
+			Buckets:   prometheus.DefBuckets,
+		}, durationLabels)
 	})
 
 	// duplicate registration could happen if multiple sites with reverse proxy are configured; so ignore the error because
 	// there's no good way to capture having multiple sites with reverse proxy. If this happens, the metrics will be
 	// registered twice, but the second registration will be ignored.
-	if err := registry.Register(reverseProxyMetrics.upstreamsHealthy); err != nil &&
-		!errors.Is(err, prometheus.AlreadyRegisteredError{
-			ExistingCollector: reverseProxyMetrics.upstreamsHealthy,
-			NewCollector:      reverseProxyMetrics.upstreamsHealthy,
-		}) {
-		panic(err)
-	}
-	if err := registry.Register(reverseProxyMetrics.streamsActive); err != nil &&
-		!errors.Is(err, prometheus.AlreadyRegisteredError{
-			ExistingCollector: reverseProxyMetrics.streamsActive,
-			NewCollector:      reverseProxyMetrics.streamsActive,
-		}) {
-		panic(err)
-	}
-	if err := registry.Register(reverseProxyMetrics.streamsTotal); err != nil &&
-		!errors.Is(err, prometheus.AlreadyRegisteredError{
-			ExistingCollector: reverseProxyMetrics.streamsTotal,
-			NewCollector:      reverseProxyMetrics.streamsTotal,
-		}) {
-		panic(err)
-	}
-	if err := registry.Register(reverseProxyMetrics.streamDuration); err != nil &&
-		!errors.Is(err, prometheus.AlreadyRegisteredError{
-			ExistingCollector: reverseProxyMetrics.streamDuration,
-			NewCollector:      reverseProxyMetrics.streamDuration,
-		}) {
-		panic(err)
-	}
-	if err := registry.Register(reverseProxyMetrics.streamBytes); err != nil &&
-		!errors.Is(err, prometheus.AlreadyRegisteredError{
-			ExistingCollector: reverseProxyMetrics.streamBytes,
-			NewCollector:      reverseProxyMetrics.streamBytes,
-		}) {
-		panic(err)
+	for _, collector := range []prometheus.Collector{
+		reverseProxyMetrics.upstreamsHealthy,
+		reverseProxyMetrics.streamsActive,
+		reverseProxyMetrics.streamsTotal,
+		reverseProxyMetrics.streamDuration,
+		reverseProxyMetrics.streamBytes,
+		reverseProxyMetrics.requestsInFlight,
+		reverseProxyMetrics.requestsTotal,
+		reverseProxyMetrics.responsesTotal,
+		reverseProxyMetrics.requestDuration,
+	} {
+		if err := registry.Register(collector); err != nil &&
+			!errors.Is(err, prometheus.AlreadyRegisteredError{
+				ExistingCollector: collector,
+				NewCollector:      collector,
+			}) {
+			panic(err)
+		}
 	}
 
 	reverseProxyMetrics.logger = handler.logger.Named("reverse_proxy.metrics")
@@ -123,6 +139,28 @@ func trackActiveStream(upstream string) func(result string, duration time.Durati
 			}
 		})
 	}
+}
+
+// trackUpstreamRequest records the start of a request to
+// the upstream and returns a function that records its end.
+func trackUpstreamRequest(upstream string) (done func()) {
+	if reverseProxyMetrics.requestsTotal == nil {
+		return func() {} // the handler wasn't provisioned
+	}
+	reverseProxyMetrics.requestsTotal.WithLabelValues(upstream).Inc()
+	inFlight := reverseProxyMetrics.requestsInFlight.WithLabelValues(upstream)
+	inFlight.Inc()
+	return inFlight.Dec
+}
+
+// recordUpstreamResponse records that the headers of a response with the
+// status code were received from the upstream after the duration.
+func recordUpstreamResponse(upstream string, status int, duration time.Duration) {
+	if reverseProxyMetrics.responsesTotal == nil {
+		return // the handler wasn't provisioned
+	}
+	reverseProxyMetrics.responsesTotal.WithLabelValues(upstream, strconv.Itoa(status)).Inc()
+	reverseProxyMetrics.requestDuration.WithLabelValues(upstream, strconv.Itoa(status/100)+"xx").Observe(duration.Seconds())
 }
 
 type metricsUpstreamsHealthyUpdater struct {
