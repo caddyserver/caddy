@@ -995,10 +995,12 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 		// EOF. Keep an independent map, but update it in that same Read before
 		// the transport writes the trailers. Install this before buffering,
 		// which may itself consume the body to EOF before the round trip.
+		filter := h.newRequestTrailerFilter(req, repl)
 		if req.Trailer == nil {
 			req.Trailer = make(http.Header)
 		}
-		req.Body = &requestBodyWithTrailers{ReadCloser: req.Body, original: origReq, trailer: req.Trailer}
+		maps.DeleteFunc(req.Trailer, filter.drop)
+		req.Body = &requestBodyWithTrailers{ReadCloser: req.Body, original: origReq, trailer: req.Trailer, filter: filter}
 	}
 
 	// Fully buffering the request is incompatible with incremental forwarding.
@@ -1525,6 +1527,7 @@ func (h *Handler) finalizeResponse(
 
 	// The "Trailer" header isn't included in the Transport's response,
 	// at least for *http.Transport. Build it up from Trailer.
+	maps.DeleteFunc(res.Trailer, dropTrailer)
 	announcedTrailers := len(res.Trailer)
 	if announcedTrailers > 0 {
 		trailerKeys := make([]string, 0, len(res.Trailer))
@@ -1568,6 +1571,9 @@ func (h *Handler) finalizeResponse(
 		// no extra logging from stdlib
 		panic(http.ErrAbortHandler)
 	}
+
+	// more trailers than announced may have been received
+	maps.DeleteFunc(res.Trailer, dropTrailer)
 
 	if len(res.Trailer) > 0 {
 		// Force chunking if we saw a response trailer.
@@ -1850,6 +1856,7 @@ type requestBodyWithTrailers struct {
 	io.ReadCloser
 	original *http.Request
 	trailer  http.Header
+	filter   trailerFilter
 }
 
 func (b *requestBodyWithTrailers) Read(p []byte) (int, error) {
@@ -1857,7 +1864,9 @@ func (b *requestBodyWithTrailers) Read(p []byte) (int, error) {
 	if err == io.EOF && b.original != nil {
 		clear(b.trailer)
 		for k, vv := range b.original.Trailer {
-			b.trailer[k] = slices.Clone(vv)
+			if !b.filter.drop(k, vv) {
+				b.trailer[k] = slices.Clone(vv)
+			}
 		}
 		b.original = nil // repeated EOF reads must not recopy or append values
 	}
