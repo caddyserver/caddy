@@ -134,6 +134,7 @@ func (t Timeouts) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			}
 			defer idleReader.HandlerDone()
 			r.Body = idleReader
+			w = idleReader.WrapResponseWriter(w)
 			wrapped = true
 		}
 	}

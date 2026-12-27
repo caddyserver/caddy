@@ -325,6 +325,26 @@ func (r *IdleTimeoutReader) rearmLocked() {
 	}
 }
 
+// extend pushes the idle deadline of a read in flight forward because of
+// progress in the other direction: a client which receives the response
+// while it keeps the request body open isn't stalled, it just has nothing
+// to send at the moment. HardDeadline and the deadline set by the handler
+// still apply, and MinRate only considers what the client sends.
+func (r *IdleTimeoutReader) extend() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.reading || r.armed != deadlineIdle || r.finished || r.unsupported || r.Deadline.MinRate > 0 {
+		return
+	}
+	// setting a deadline has a cost, so don't do it for every
+	// write if it only makes an insignificant difference
+	if time.Until(r.installed) > r.Deadline.Timeout-r.Deadline.Timeout/8 {
+		return
+	}
+	r.setDeadlineLocked("could not extend read deadline")
+}
+
 func (r *IdleTimeoutReader) setDeadlineLocked(logMessage string) {
 	deadline := r.Deadline.next()
 	if !r.handlerDeadline.IsZero() && deadline.After(r.handlerDeadline) {
@@ -648,9 +668,18 @@ func (w *IdleTimeoutWriter) FlushError() error {
 	return nil
 }
 
+// WrapResponseWriter returns a ResponseWriter for the same request as the
+// reader. It routes read deadlines set by handlers to SetReadDeadline, and
+// lets the reader know when the client receives the response, in which case
+// it is not considered to be idle even if it sends nothing.
+func (r *IdleTimeoutReader) WrapResponseWriter(w http.ResponseWriter) http.ResponseWriter {
+	return &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: w}, reader: r}
+}
+
 // readDeadlineWriter routes read deadlines set by handlers through
 // http.ResponseController to the IdleTimeoutReader of the request,
-// which would otherwise replace them before the next read.
+// which would otherwise replace them before the next read. It also tells
+// the reader about writes to the client, for which see extend.
 type readDeadlineWriter struct {
 	ResponseWriterWrapper
 	reader *IdleTimeoutReader
@@ -658,6 +687,22 @@ type readDeadlineWriter struct {
 
 func (w *readDeadlineWriter) SetReadDeadline(deadline time.Time) error {
 	return w.reader.SetReadDeadline(deadline)
+}
+
+func (w *readDeadlineWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriterWrapper.Write(p)
+	if n > 0 && err == nil {
+		w.reader.extend()
+	}
+	return n, err
+}
+
+func (w *readDeadlineWriter) ReadFrom(src io.Reader) (int64, error) {
+	n, err := w.ResponseWriterWrapper.ReadFrom(src)
+	if n > 0 && err == nil {
+		w.reader.extend()
+	}
+	return n, err
 }
 
 // idleTimeouts holds the wrappers applying a request's idle timeouts.
@@ -690,6 +735,7 @@ func ContextWithIdleTimeouts(ctx context.Context, reader *IdleTimeoutReader, wri
 var (
 	_ io.ReadCloser                   = (*IdleTimeoutReader)(nil)
 	_ http.ResponseWriter             = (*readDeadlineWriter)(nil)
+	_ io.ReaderFrom                   = (*readDeadlineWriter)(nil)
 	_ http.ResponseWriter             = (*IdleTimeoutWriter)(nil)
 	_ io.ReaderFrom                   = (*IdleTimeoutWriter)(nil)
 	_ interface{ FlushError() error } = (*IdleTimeoutWriter)(nil)
