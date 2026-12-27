@@ -1064,6 +1064,34 @@ func newRequestWithHeader(t *testing.T, method, uri, headerKey, headerVal string
 }
 
 // reqEqual if r1 and r2 are equal enough for our purposes.
+func TestRewritePreservesPathEncoding(t *testing.T) {
+	for i, tc := range []struct {
+		uri      string
+		rewrite  string
+		expected string
+	}{
+		{uri: "/rw/scan(845)", rewrite: "/new{http.request.uri}", expected: "/new/rw/scan(845)"},
+		{uri: "/rw/scan(845)?a=(b)", rewrite: "/new{http.request.uri}", expected: "/new/rw/scan(845)?a=(b)"},
+		{uri: "/rw/scan(845)", rewrite: "/new{http.request.uri.path}", expected: "/new/rw/scan(845)"},
+		{uri: "/rw/scan%28845%29", rewrite: "/new{http.request.uri}", expected: "/new/rw/scan%28845%29"},
+		{uri: "/", rewrite: "/fill(FFF,true):format(jpg)", expected: "/fill(FFF,true):format(jpg)"},
+		// the default encoding is still used if it is needed or was used
+		{uri: "/", rewrite: "/a b(c)", expected: "/a%20b%28c%29"},
+		{uri: "/a%20b", rewrite: "/new{http.request.uri}", expected: "/new/a%20b"},
+		{uri: "/a%2Fb(c)", rewrite: "/new{http.request.uri}", expected: "/new/a/b%28c%29"},
+		// dot segments don't survive in any encoding
+		{uri: "/a(b)/%2e%2e/c", rewrite: "/new{http.request.uri}", expected: "/new/c"},
+		{uri: "/a(b)/..%2f..%2f../c", rewrite: "/new{http.request.uri}", expected: "/c"},
+	} {
+		req := newRequest(t, http.MethodGet, tc.uri)
+		repl := caddyhttp.NewTestReplacer(req)
+		Rewrite{URI: tc.rewrite}.Rewrite(req, repl)
+		if actual := req.URL.RequestURI(); actual != tc.expected || req.RequestURI != tc.expected {
+			t.Errorf("Test %d: expected %q, got %q (RequestURI %q)", i, tc.expected, actual, req.RequestURI)
+		}
+	}
+}
+
 func reqEqual(r1, r2 *http.Request) bool {
 	if r1.Method != r2.Method {
 		return false

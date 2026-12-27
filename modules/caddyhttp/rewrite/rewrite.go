@@ -286,7 +286,17 @@ func (rewr Rewrite) Rewrite(r *http.Request, repl *caddy.Replacer) bool {
 			} else {
 				r.URL.Path = path
 			}
-			r.URL.RawPath = "" // force recomputing when EscapedPath() is called
+			// keep the encoding of the new path if it is valid but isn't the
+			// default one, like when removing a prefix; otherwise, characters
+			// which may be literal, such as parentheses, would get escaped
+			// (see #6964). an escaped slash becomes a separator in a rewrite,
+			// in which case the path is encoded anew.
+			r.URL.RawPath = newPath
+			if r.URL.EscapedPath() != newPath ||
+				newPath == defaultEscapedPath(r.URL.Path) ||
+				strings.Count(newPath, "/") != strings.Count(r.URL.Path, "/") {
+				r.URL.RawPath = "" // force recomputing when EscapedPath() is called
+			}
 
 			// a rewritten path can be relative or contain dot segments (often
 			// from a placeholder), which downstream matchers and handlers would
