@@ -16,15 +16,22 @@ package caddytls
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -725,6 +732,93 @@ func TestClientAuthRequireWarning(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("warning logged: %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectionPolicySNIPlaceholders(t *testing.T) {
+	const name = "sni.example.com"
+	t.Setenv("CADDY_TEST_SNI", name)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsApp, err := json.Marshal(map[string]any{
+		"disable_storage_clean": true,
+		"certificates": map[string]any{
+			"load_pem": []map[string]string{{
+				"certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})),
+				"key":         string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		policy     ConnectionPolicy
+		serverName string
+		wantErr    bool
+	}{
+		{name: "default", policy: ConnectionPolicy{DefaultSNI: "{env.CADDY_TEST_SNI}"}},
+		{name: "fallback", policy: ConnectionPolicy{FallbackSNI: "{env.CADDY_TEST_SNI}"}, serverName: "other.example.net"},
+		{name: "literal", policy: ConnectionPolicy{FallbackSNI: name}, serverName: "other.example.net"},
+		{name: "none", serverName: "other.example.net", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// run the config, so that stopping it removes the
+			// certificate from the cache, which tests share
+			if err := caddy.Run(&caddy.Config{
+				Admin:   &caddy.AdminConfig{Disabled: true},
+				AppsRaw: caddy.ModuleMap{"tls": tlsApp},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			defer caddy.Stop()
+			if err := (ConnectionPolicies{&tc.policy}).Provision(caddy.ActiveContext()); err != nil {
+				t.Fatal(err)
+			}
+
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			go func() {
+				defer serverConn.Close()
+				_ = tls.Server(serverConn, tc.policy.TLSConfig).Handshake()
+			}()
+			client := tls.Client(clientConn, &tls.Config{ServerName: tc.serverName, InsecureSkipVerify: true})
+			err = client.Handshake()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := client.ConnectionState().PeerCertificates[0].DNSNames; !reflect.DeepEqual(got, []string{name}) {
+				t.Errorf("unexpected certificate for %v", got)
 			}
 		})
 	}
