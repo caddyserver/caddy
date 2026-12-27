@@ -16,8 +16,15 @@ package caddytls
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"io/fs"
+	"math/big"
 	"sync"
 	"testing"
 	"time"
@@ -565,5 +572,109 @@ func TestTLSECHRotateBlockingStorageStopSynchronization(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("TLS.Stop hung while ECH key rotation was blocked on storage lock (context was likely ignored)")
+	}
+}
+
+// namedIssuer is an issuer which only has a name.
+type namedIssuer string
+
+func (i namedIssuer) IssuerKey() string { return string(i) }
+
+func (namedIssuer) Issue(context.Context, *x509.CertificateRequest) (*certmagic.IssuedCertificate, error) {
+	return nil, errors.New("not implemented")
+}
+
+// TestStorageCleanKeepsManagedCertificates checks that certificates which
+// expired before the grace period are cleaned up only if they aren't managed,
+// because otherwise their renewal needs them.
+// See https://github.com/caddyserver/caddy/issues/8533.
+func TestStorageCleanKeepsManagedCertificates(t *testing.T) {
+	storage := &certmagic.FileStorage{Path: t.TempDir()}
+	caddyCtx, cleanup := newTestContextWithStorage(t, storage)
+	defer cleanup()
+	ctx := context.Background()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-90 * 24 * time.Hour),
+		NotAfter:     time.Now().Add(-60 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, expired, expired, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	internal, acme := namedIssuer("local"), namedIssuer("acme.example-directory")
+	resources := func(issuer certmagic.Issuer, name string) []string {
+		return []string{
+			certmagic.StorageKeys.SiteCert(issuer.IssuerKey(), name),
+			certmagic.StorageKeys.SitePrivateKey(issuer.IssuerKey(), name),
+			certmagic.StorageKeys.SiteMeta(issuer.IssuerKey(), name),
+		}
+	}
+	tests := []struct {
+		issuer certmagic.Issuer
+		name   string
+		keep   bool
+	}{
+		{issuer: internal, name: "managed.test", keep: true},
+		{issuer: internal, name: "*.managed.test", keep: true},
+		{issuer: internal, name: "xn--bcher-kva.test", keep: true},
+		{issuer: internal, name: "unused.test", keep: false},
+		// left behind by an issuer which isn't used for the name anymore
+		{issuer: acme, name: "managed.test", keep: false},
+	}
+	for _, tc := range tests {
+		for _, res := range resources(tc.issuer, tc.name) {
+			if err := storage.Store(ctx, res, certPEM); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	storageCleanMu.Lock()
+	storageClean = time.Time{}
+	storageCleanMu.Unlock()
+
+	tlsApp := &TLS{ctx: caddyCtx, logger: zap.NewNop(), Automation: &AutomationConfig{
+		StorageCleanInterval: caddy.Duration(time.Hour),
+	}}
+	tlsApp.managedSites = new(managedSites)
+	tlsApp.managedSites.add([]string{"managed.test", "*.managed.test", "bücher.test"}, []certmagic.Issuer{internal})
+	tlsApp.cleanStorageUnits(ctx)
+
+	for _, tc := range tests {
+		for _, res := range resources(tc.issuer, tc.name) {
+			if got := storage.Exists(ctx, res); got != tc.keep {
+				t.Errorf("%s: exists = %t, want %t", res, got, tc.keep)
+			}
+		}
+	}
+}
+
+func TestCleanableStorageDelete(t *testing.T) {
+	storage := &certmagic.FileStorage{Path: t.TempDir()}
+	issuer := namedIssuer("local")
+	key := certmagic.StorageKeys.SiteCert(issuer.IssuerKey(), "example.test")
+	if err := storage.Store(t.Context(), key, []byte("cert")); err != nil {
+		t.Fatal(err)
+	}
+
+	managed := new(managedSites)
+	cleanable := cleanableStorage{storage, managed}
+
+	managed.add([]string{"example.test"}, []certmagic.Issuer{issuer})
+	if err := cleanable.Delete(t.Context(), key); err == nil || !storage.Exists(t.Context(), key) {
+		t.Errorf("managed certificate was deleted (err=%v)", err)
+	}
+
+	managed.add([]string{"example.test"}, nil)
+	if err := cleanable.Delete(t.Context(), key); err != nil || storage.Exists(t.Context(), key) {
+		t.Errorf("certificate that isn't managed was not deleted (err=%v)", err)
 	}
 }

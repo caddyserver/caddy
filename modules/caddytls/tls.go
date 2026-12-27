@@ -152,6 +152,9 @@ type TLS struct {
 	// and hashes of manually-loaded certificates
 	// (managing's value is an optional issuer key, for distinction)
 	managing, loaded map[string]string
+
+	// certificates which must not be cleaned from storage
+	managedSites *managedSites
 }
 
 // CaddyModule returns the Caddy module information.
@@ -173,6 +176,7 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	t.logger = ctx.Logger()
 	repl := caddy.NewReplacer()
 	t.managing, t.loaded = make(map[string]string), make(map[string]string)
+	t.managedSites = new(managedSites)
 	t.serverNames = make(map[string]serverNameRegistration)
 	t.serverNamesMu = new(sync.Mutex)
 
@@ -627,6 +631,10 @@ func (t *TLS) Manage(subjects map[string]struct{}) error {
 	// certmagic.Config for each (potentially large) group of names
 	// and call ManageAsync just once for the whole batch
 	for ap, names := range policyToNames {
+		// before loading any certificates, keep the storage cleaner from
+		// deleting them, as those which have expired are about to be renewed
+		t.managedSites.add(names, ap.magic.Issuers)
+
 		err := ap.magic.ManageAsync(t.ctx.Context, names)
 		if err != nil {
 			const maxNamesToDisplay = 100
@@ -1027,7 +1035,7 @@ func (t *TLS) cleanStorageUnits(ctx context.Context) {
 
 	// start with the default/global storage
 	if storage := t.ctx.Storage(); storage != nil {
-		err = certmagic.CleanStorage(ctx, storage, options)
+		err = certmagic.CleanStorage(ctx, cleanableStorage{storage, t.managedSites}, options)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return
@@ -1046,7 +1054,7 @@ func (t *TLS) cleanStorageUnits(ctx context.Context) {
 			if ap.storage == nil {
 				continue
 			}
-			if err := certmagic.CleanStorage(ctx, ap.storage, options); err != nil {
+			if err := certmagic.CleanStorage(ctx, cleanableStorage{ap.storage, t.managedSites}, options); err != nil {
 				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 					return
 				}
