@@ -1766,22 +1766,7 @@ func (m *MatchNot) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return fmt.Errorf("loading matcher sets: %v", err)
 	}
-	for _, modMap := range matcherSets.([]map[string]any) {
-		var ms MatcherSet
-		for _, modIface := range modMap {
-			if mod, ok := modIface.(RequestMatcherWithError); ok {
-				ms = append(ms, mod)
-				continue
-			}
-			if mod, ok := modIface.(RequestMatcher); ok {
-				ms = append(ms, mod)
-				continue
-			}
-			return fmt.Errorf("module is not a request matcher: %T", modIface)
-		}
-		m.MatcherSets = append(m.MatcherSets, ms)
-	}
-	return nil
+	return (*MatcherSets)(&m.MatcherSets).FromInterface(matcherSets)
 }
 
 // Match returns true if r matches m. Since this matcher negates

@@ -15,8 +15,10 @@
 package caddyhttp
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -441,10 +443,15 @@ func (ms MatcherSets) AnyMatchWithError(req *http.Request) (bool, error) {
 }
 
 // FromInterface fills ms from an 'any' value obtained from LoadModule.
+// The matchers of each set are put in a fixed order in which those that
+// set placeholders come before those that usually consume them, so that
+// for example a file matcher can use the captures of a path_regexp
+// matcher in the same set.
 func (ms *MatcherSets) FromInterface(matcherSets any) error {
 	for _, matcherSetIfaces := range matcherSets.([]map[string]any) {
 		var matcherSet MatcherSet
-		for _, matcher := range matcherSetIfaces {
+		for _, name := range orderedMatcherNames(matcherSetIfaces) {
+			matcher := matcherSetIfaces[name]
 			if m, ok := matcher.(RequestMatcherWithError); ok {
 				matcherSet = append(matcherSet, m)
 				continue
@@ -458,6 +465,38 @@ func (ms *MatcherSets) FromInterface(matcherSets any) error {
 		*ms = append(*ms, matcherSet)
 	}
 	return nil
+}
+
+// matcherOrder is the position of matchers in a matcher set, relative to
+// matchers which aren't listed (those have position 0). A set is a JSON
+// object, so it has no order of its own, and iterating over it as a map
+// would evaluate its matchers in a random order.
+var matcherOrder = map[string]int{
+	// these set placeholders from the request...
+	"path_regexp":   -2,
+	"header_regexp": -2,
+	"url_pattern":   -2,
+	// ...and this one may also use them to select the variable
+	"vars_regexp": -1,
+
+	// uses placeholders to locate the file, then sets more of them;
+	// accessing the file system also makes it worth evaluating late
+	"file": 1,
+
+	// these may contain anything, including the placeholders set above
+	"expression": 2,
+	"not":        2,
+}
+
+// orderedMatcherNames returns the names of the matchers in the set
+// in the order in which they should be evaluated.
+func orderedMatcherNames(matcherSet map[string]any) []string {
+	return slices.SortedFunc(maps.Keys(matcherSet), func(a, b string) int {
+		return cmp.Or(
+			cmp.Compare(matcherOrder[a], matcherOrder[b]),
+			strings.Compare(a, b),
+		)
+	})
 }
 
 // TODO: Is this used?
