@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1216,6 +1217,98 @@ func TestHashIsStable(t *testing.T) {
 	for _, key := range []string{"", "192.168.1.100", strings.Repeat("/long/key", 50)} {
 		if got, want := hash(xxhash.New(), upstream, key), xxhash.Sum64String(upstream+key); got != want {
 			t.Errorf("hash of %q and %q = %d, want %d", upstream, key, got, want)
+		}
+	}
+}
+
+func TestKeyHashPolicy(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	if err := (&KeyHashSelection{}).Provision(ctx); err == nil {
+		t.Error("Expected an error if there is no key")
+	}
+
+	policy := KeyHashSelection{
+		Key:         "{room}",
+		FallbackRaw: caddyconfig.JSONModuleObject(FirstSelection{}, "policy", "first", nil),
+	}
+	if err := policy.Provision(ctx); err != nil {
+		t.Fatalf("Provision error: %v", err)
+	}
+
+	pool := testPool()
+	sel := func(uri string, room any) *Upstream {
+		repl := caddy.NewReplacer()
+		if room != nil {
+			repl.Set("room", room)
+		}
+		req := httptest.NewRequest(http.MethodGet, uri, nil)
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		return policy.Select(pool, req, nil)
+	}
+
+	// only the key matters, and different keys use different upstreams
+	used := make(map[*Upstream]struct{})
+	for i := range 50 {
+		room := strconv.Itoa(i)
+		h := sel("/a", room)
+		if h == nil {
+			t.Fatalf("Expected an upstream for key %s", room)
+		}
+		if other := sel("/b?c=d", room); other != h {
+			t.Errorf("Expected the same upstream for key %s", room)
+		}
+		used[h] = struct{}{}
+	}
+	if len(used) != len(pool) {
+		t.Errorf("Expected all %d upstreams to be used, got %d", len(pool), len(used))
+	}
+
+	// without a value, the fallback is used
+	for _, room := range []any{nil, ""} {
+		if h := sel("/a", room); h != pool[0] {
+			t.Errorf("Expected the fallback policy to be used for key %#v", room)
+		}
+	}
+
+	// an unhealthy upstream is not selected
+	h := sel("/a", "1")
+	h.setHealthy(false)
+	if other := sel("/a", "1"); other == nil || other == h {
+		t.Error("Expected another upstream if the selected one is unhealthy")
+	}
+}
+
+func TestKeyHashPolicyCaddyfile(t *testing.T) {
+	for i, tc := range []struct {
+		input    string
+		key      string
+		fallback string
+		wantErr  bool
+	}{
+		{input: "hash {re.room.1}", key: "{re.room.1}"},
+		{input: "hash {re.room.1} {\n fallback first\n}", key: "{re.room.1}", fallback: `{"policy":"first"}`},
+		{input: "hash", wantErr: true},
+		{input: "hash a b", wantErr: true},
+		{input: "hash a {\n fallback\n}", wantErr: true},
+		{input: "hash a {\n fallback first\n fallback first\n}", wantErr: true},
+		{input: "hash a {\n foo\n}", wantErr: true},
+	} {
+		var s KeyHashSelection
+		err := s.UnmarshalCaddyfile(caddyfile.NewTestDispenser(tc.input))
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("Test %d: expected error but got none", i)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("Test %d: unexpected error: %v", i, err)
+			continue
+		}
+		if s.Key != tc.key || string(s.FallbackRaw) != tc.fallback {
+			t.Errorf("Test %d: unexpected result: key %q, fallback %s", i, s.Key, s.FallbackRaw)
 		}
 	}
 }

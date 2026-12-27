@@ -48,6 +48,7 @@ func init() {
 	caddy.RegisterModule(URIHashSelection{})
 	caddy.RegisterModule(QueryHashSelection{})
 	caddy.RegisterModule(HeaderHashSelection{})
+	caddy.RegisterModule(KeyHashSelection{})
 	caddy.RegisterModule(CookieHashSelection{})
 }
 
@@ -543,6 +544,87 @@ func (s *QueryHashSelection) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	return nil
 }
 
+// KeyHashSelection is a policy that selects a host based on
+// a custom key, which is usually made of placeholders. For
+// example, it can hash a part of the path which was captured
+// by a `path_regexp` matcher.
+type KeyHashSelection struct {
+	// The key to be hashed and used for upstream selection. Supports placeholders.
+	Key string `json:"key,omitempty"`
+
+	// The fallback policy to use if the key is empty after replacing its
+	// placeholders, those without a value being empty. Defaults to `random`.
+	FallbackRaw json.RawMessage `json:"fallback,omitempty" caddy:"namespace=http.reverse_proxy.selection_policies inline_key=policy"`
+	fallback    Selector
+}
+
+// CaddyModule returns the Caddy module information.
+func (KeyHashSelection) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "http.reverse_proxy.selection_policies.hash",
+		New: func() caddy.Module { return new(KeyHashSelection) },
+	}
+}
+
+// Provision sets up the module.
+func (s *KeyHashSelection) Provision(ctx caddy.Context) error {
+	if s.Key == "" {
+		return fmt.Errorf("hash key is required")
+	}
+	if s.FallbackRaw == nil {
+		s.FallbackRaw = caddyconfig.JSONModuleObject(RandomSelection{}, "policy", "random", nil)
+	}
+	mod, err := ctx.LoadModule(s, "FallbackRaw")
+	if err != nil {
+		return fmt.Errorf("loading fallback selection policy: %s", err)
+	}
+	s.fallback = mod.(Selector)
+	return nil
+}
+
+// Select returns an available host, if any.
+func (s KeyHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
+	repl := req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	key := repl.ReplaceAll(s.Key, "")
+	if key == "" {
+		return s.fallback.Select(pool, req, w)
+	}
+	return hostByHashing(pool, key)
+}
+
+// UnmarshalCaddyfile sets up the module from Caddyfile tokens. Syntax:
+//
+//	lb_policy hash <key> {
+//	    fallback <policy>
+//	}
+func (s *KeyHashSelection) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // consume policy name
+
+	if !d.AllArgs(&s.Key) {
+		return d.ArgErr()
+	}
+
+	for d.NextBlock(0) {
+		switch d.Val() {
+		case "fallback":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			if s.FallbackRaw != nil {
+				return d.Err("fallback selection policy already specified")
+			}
+			mod, err := loadFallbackPolicy(d)
+			if err != nil {
+				return err
+			}
+			s.FallbackRaw = mod
+		default:
+			return d.Errf("unrecognized option '%s'", d.Val())
+		}
+	}
+	return nil
+}
+
 // HeaderHashSelection is a policy that selects
 // a host based on a given request header.
 type HeaderHashSelection struct {
@@ -905,6 +987,7 @@ var (
 	_ Selector = (*URIHashSelection)(nil)
 	_ Selector = (*QueryHashSelection)(nil)
 	_ Selector = (*HeaderHashSelection)(nil)
+	_ Selector = (*KeyHashSelection)(nil)
 	_ Selector = (*CookieHashSelection)(nil)
 
 	_ caddy.Validator = (*RandomChoiceSelection)(nil)
