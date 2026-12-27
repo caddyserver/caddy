@@ -1130,7 +1130,7 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 			addrPort = netip.AddrPortFrom(addr, 0)
 		}
 	}
-	proxyProtocolInfo := ProxyProtocolInfo{AddrPort: addrPort}
+	proxyProtocolInfo := ProxyProtocolInfo{AddrPort: addrPort, tls: newProxyProtocolTLSInfo(req.TLS)}
 	caddyhttp.SetVar(req.Context(), proxyProtocolInfoVarKey, proxyProtocolInfo)
 
 	// some of the outbound requests require h1 (e.g. websocket)
@@ -1814,7 +1814,7 @@ func (h *Handler) directRequest(req *http.Request, di DialInfo) {
 			// to roundtrip requests but the without escaping, new connections are constantly created and closed until
 			// file descriptors are exhausted.
 			// see: https://github.com/caddyserver/caddy/issues/7529
-			reqHost = url.QueryEscape(proxyProtocolInfo.AddrPort.String() + "->" + reqHost)
+			reqHost = url.QueryEscape(proxyProtocolInfo.connKey() + "->" + reqHost)
 		}
 	}
 
