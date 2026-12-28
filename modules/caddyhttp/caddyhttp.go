@@ -17,6 +17,7 @@ package caddyhttp
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -271,6 +272,35 @@ func SanitizedPathJoin(root, reqPath string) string {
 	}
 
 	return path
+}
+
+// ExpandRoot expands placeholders in a filesystem root, using empty for missing
+// values. Values with a ".." segment are rejected, since they may come from the
+// request, except environment variables, which the operator controls, and the
+// "root" variable, which VarsMiddleware expands with this function when setting it.
+func ExpandRoot(r *http.Request, root, empty string) (string, error) {
+	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	return repl.ReplaceFunc(root, func(key string, val any) (any, error) {
+		s := caddy.ToString(val)
+		if s == "" {
+			return empty, nil
+		}
+		if key != "http.vars.root" && !strings.HasPrefix(key, "env.") && hasParentSegment(s) {
+			return nil, fmt.Errorf("value of placeholder {%s} in root has a parent directory segment", key)
+		}
+		return s, nil
+	})
+}
+
+// hasParentSegment reports whether p has a ".." segment. Windows
+// separators and ignored trailing dots and spaces count on any OS.
+func hasParentSegment(p string) bool {
+	for segment := range strings.FieldsFuncSeq(p, func(c rune) bool { return c == '/' || c == '\\' }) {
+		if strings.HasPrefix(segment, "..") && strings.Trim(segment, ". ") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // CleanPath cleans path p according to path.Clean(), but only

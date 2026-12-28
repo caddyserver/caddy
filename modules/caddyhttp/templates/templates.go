@@ -506,8 +506,11 @@ func bodyAllowedForStatus(status int) bool {
 func (t *Templates) executeTemplate(rr caddyhttp.ResponseRecorder, r *http.Request) error {
 	var fs http.FileSystem
 	if t.FileRoot != "" {
-		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-		fs = http.Dir(repl.ReplaceAll(t.FileRoot, "."))
+		root, err := caddyhttp.ExpandRoot(r, t.FileRoot, ".")
+		if err != nil {
+			return caddyhttp.Error(http.StatusBadRequest, err)
+		}
+		fs = http.Dir(root)
 	}
 
 	ctx := &TemplateContext{

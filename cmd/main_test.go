@@ -8,6 +8,39 @@ import (
 	"testing"
 )
 
+func TestParseEnvFileComments(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{"apostrophe", "don't # comment", "don't"},
+		{"embedded quote", `12" # inches`, `12"`},
+		{"escaped quote", `"a\"#b" # comment`, `a"#b`},
+		{"multiline", "\"first\n# second\" # comment", "first\n# second"},
+		{"single quotes", "'first\nsecond#'\t# comment", "first\nsecond#"},
+		{"trailing whitespace", "\"first\nsecond\"  ", "first\nsecond"},
+		{"even backslashes", `"path\\" # comment`, `path\\`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseEnvFile(strings.NewReader("KEY=" + tc.value + "\nNEXT=ok"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]string{"KEY": tc.want, "NEXT": "ok"}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestParseEnvFileUnterminatedQuote(t *testing.T) {
+	for _, input := range []string{"KEY=\"", "KEY='open\nNEXT=ok", "KEY=\"escaped\\\""} {
+		if _, err := parseEnvFile(strings.NewReader(input)); err == nil {
+			t.Errorf("expected error for %q", input)
+		}
+	}
+}
+
 func TestParseEnvFile(t *testing.T) {
 	for i, tc := range []struct {
 		input     string
@@ -152,6 +185,24 @@ here"
 				"KEY":        "value",
 				"WHITESPACE": "   foo bar ",
 				"OTHER_KEY":  "Some Value",
+			},
+		},
+		{
+			input: `
+				KEY=value
+				HASH_IN_DOUBLE_QUOTES="abc#123"
+				HASH_IN_SINGLE_QUOTES='x # y'
+				QUOTED_THEN_COMMENT="quoted value" # trailing comment
+				UNQUOTED_WITH_COMMENT=plain#comment
+				OTHER_KEY=Some Value
+			`,
+			expect: map[string]string{
+				"KEY":                   "value",
+				"HASH_IN_DOUBLE_QUOTES": "abc#123",
+				"HASH_IN_SINGLE_QUOTES": "x # y",
+				"QUOTED_THEN_COMMENT":   "quoted value",
+				"UNQUOTED_WITH_COMMENT": "plain",
+				"OTHER_KEY":             "Some Value",
 			},
 		},
 	} {

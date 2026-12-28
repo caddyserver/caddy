@@ -393,7 +393,7 @@ func TestPathMatcher(t *testing.T) {
 		{
 			match:  MatchPath{"/bands/%*"},
 			input:  "/bands/AC/DC",
-			expect: false, // not a suffix match
+			expect: true, // a lone trailing wildcard is a prefix match
 		},
 		{
 			match:  MatchPath{"/bands/%*"},
@@ -532,9 +532,9 @@ func TestEscapedPathWildcardCursor(t *testing.T) {
 		{"/foo*bar%2f", "/foo%2fbar%2f", false},
 		{"/foo*bar%2f", "/foo%2Fbar%2F", false},
 		{"/foo%2f*bar%2f", "/foo%2fXbar%2f", true},
-		{"/foo%2f*bar%2f", "/foo%2f%2fbar%2f", false},
+		{"/foo%2f*bar%2f", "/foo%2f%2fbar%2f", true},
 		{"/foo%2f*", "/foo%2f%41", true},
-		{"/foo%2f*", "/foo%2f%2f", false},
+		{"/foo%2f*", "/foo%2f%2f", true},
 		{"/foo%*bar%2f", "/foo%2fbar%2f", true},
 		{"/foo%*bar%2f", "/foo/bar%2f", false},
 	} {

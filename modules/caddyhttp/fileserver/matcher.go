@@ -47,7 +47,7 @@ func init() {
 // MatchFile is an HTTP request matcher that can match
 // requests based upon file existence.
 //
-// Upon matching, three new placeholders will be made
+// Upon matching, new placeholders will be made
 // available:
 //
 // - `{http.matchers.file.relative}` The root-relative
@@ -59,6 +59,8 @@ func init() {
 // the matched file is a directory, "file" otherwise.
 // - `{http.matchers.file.remainder}` Set to the remainder
 // of the path if the path was split by `split_path`.
+// - `{http.matchers.file.index}` The zero-based position
+// in `try_files` of the entry that matched.
 //
 // Even though file matching may depend on the OS path
 // separator, the placeholder values always use /.
@@ -332,12 +334,13 @@ func (m MatchFile) Validate() error {
 }
 
 // Match returns true if r matches m. Returns true
-// if a file was matched. If so, four placeholders
+// if a file was matched. If so, five placeholders
 // will be available:
 //   - http.matchers.file.relative: Slash-prefixed path to file relative to site root
 //   - http.matchers.file.absolute: Path to file including site root
 //   - http.matchers.file.type: file or directory
 //   - http.matchers.file.remainder: Portion remaining after splitting file path (if configured)
+//   - http.matchers.file.index: Zero-based position in TryFiles of the entry that matched
 func (m MatchFile) Match(r *http.Request) bool {
 	match, err := m.selectFile(r)
 	if err != nil {
@@ -359,7 +362,11 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 
 	root := m.Root
 	if !m.celLiteralRoot {
-		root = repl.ReplaceAll(root, ".")
+		var err error
+		root, err = caddyhttp.ExpandRoot(r, root, ".")
+		if err != nil {
+			return false, caddyhttp.Error(http.StatusBadRequest, err)
+		}
 	}
 	root = filepath.Clean(root)
 
@@ -497,10 +504,11 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 	}
 
 	// setPlaceholders creates the placeholders for the matched file
-	setPlaceholders := func(candidate matchCandidate, isDir bool) {
+	setPlaceholders := func(candidate matchCandidate, index int, isDir bool) {
 		repl.Set("http.matchers.file.relative", filepath.ToSlash(candidate.relative))
 		repl.Set("http.matchers.file.absolute", filepath.ToSlash(candidate.fullpath))
 		repl.Set("http.matchers.file.remainder", filepath.ToSlash(candidate.splitRemainder))
+		repl.Set("http.matchers.file.index", index)
 
 		fileType := "file"
 		if isDir {
@@ -537,13 +545,13 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 			for _, c := range candidates {
 				// Skip the IO if using fallback policy and it's the latest item
 				if i == maxI {
-					setPlaceholders(c, false)
+					setPlaceholders(c, i, false)
 
 					return true, nil
 				}
 
 				if info, exists := m.strictFileExists(fileSystem, c.fullpath); exists {
-					setPlaceholders(c, info.IsDir())
+					setPlaceholders(c, i, info.IsDir())
 					return true, nil
 				}
 			}
@@ -552,6 +560,7 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 	case tryPolicyLargestSize:
 		var largestSize int64
 		var largest matchCandidate
+		var largestIndex int
 		var largestInfo os.FileInfo
 		for i, pattern := range m.TryFiles {
 			candidates := makeCandidates(pattern, m.celLiteralFiles[i])
@@ -560,6 +569,7 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 				if err == nil && (largestInfo == nil || info.Size() > largestSize) {
 					largestSize = info.Size()
 					largest = c
+					largestIndex = i
 					largestInfo = info
 				}
 			}
@@ -567,12 +577,13 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 		if largestInfo == nil {
 			return false, nil
 		}
-		setPlaceholders(largest, largestInfo.IsDir())
+		setPlaceholders(largest, largestIndex, largestInfo.IsDir())
 		return true, nil
 
 	case tryPolicySmallestSize:
 		var smallestSize int64
 		var smallest matchCandidate
+		var smallestIndex int
 		var smallestInfo os.FileInfo
 		for i, pattern := range m.TryFiles {
 			candidates := makeCandidates(pattern, m.celLiteralFiles[i])
@@ -581,6 +592,7 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 				if err == nil && (smallestInfo == nil || info.Size() < smallestSize) {
 					smallestSize = info.Size()
 					smallest = c
+					smallestIndex = i
 					smallestInfo = info
 				}
 			}
@@ -588,11 +600,12 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 		if smallestInfo == nil {
 			return false, nil
 		}
-		setPlaceholders(smallest, smallestInfo.IsDir())
+		setPlaceholders(smallest, smallestIndex, smallestInfo.IsDir())
 		return true, nil
 
 	case tryPolicyMostRecentlyMod:
 		var recent matchCandidate
+		var recentIndex int
 		var recentInfo os.FileInfo
 		for i, pattern := range m.TryFiles {
 			candidates := makeCandidates(pattern, m.celLiteralFiles[i])
@@ -601,6 +614,7 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 				if err == nil &&
 					(recentInfo == nil || info.ModTime().After(recentInfo.ModTime())) {
 					recent = c
+					recentIndex = i
 					recentInfo = info
 				}
 			}
@@ -608,7 +622,7 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 		if recentInfo == nil {
 			return false, nil
 		}
-		setPlaceholders(recent, recentInfo.IsDir())
+		setPlaceholders(recent, recentIndex, recentInfo.IsDir())
 		return true, nil
 	}
 

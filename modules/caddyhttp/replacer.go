@@ -88,7 +88,9 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 						return cookie.Value, true
 					}
 				}
-				return "", true
+				// known but absent: nil keeps CEL comparisons
+				// against null working, and still replaces as empty
+				return nil, true
 			}
 
 			// http.request.tls.*

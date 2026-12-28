@@ -73,9 +73,15 @@ func TestSystemdListenFDIntegration(t *testing.T) {
 	_ = h3Conn.Close()
 	defer h3File.Close()
 
+	// The in-process Caddy harness can overwrite os.Args.
+	testExecutable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locating test executable: %v", err)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSystemdListenFDIntegration$", "-test.v")
+	cmd := exec.CommandContext(ctx, testExecutable, "-test.run=^TestSystemdListenFDIntegration$", "-test.v")
 	cmd.ExtraFiles = []*os.File{tcpFile, udpFile, h3File}
 	cmd.Env = append(withoutSystemdListenEnv(os.Environ()),
 		systemdListenHelper+"=1",

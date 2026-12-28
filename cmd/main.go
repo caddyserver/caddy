@@ -417,25 +417,26 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			return nil, fmt.Errorf("invalid value on line %d: whitespace before value: '%s'", lineNumber, val)
 		}
 
-		// remove any trailing comment after value
-		if commentStart, _, found := strings.Cut(val, "#"); found {
-			val = strings.TrimRight(commentStart, " \t")
-		}
-
-		// quoted value: support newlines
+		// Only a leading quote starts a quoted value.
 		if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, "'") {
-			quote := string(val[0])
-			for !strings.HasSuffix(line, quote) || strings.HasSuffix(line, `\`+quote) {
-				val = strings.ReplaceAll(val, `\`+quote, quote)
+			quote := val[0]
+			startLine := lineNumber
+			var value strings.Builder
+			val = val[1:]
+			for !appendEnvLine(&value, val, quote) {
 				if !scanner.Scan() {
-					break
+					if err := scanner.Err(); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("unterminated quoted value starting on line %d", startLine)
 				}
 				lineNumber++
-				line = strings.ReplaceAll(scanner.Text(), `\`+quote, quote)
-				val += "\n" + line
+				value.WriteByte('\n')
+				val = scanner.Text()
 			}
-			val = strings.TrimPrefix(val, quote)
-			val = strings.TrimSuffix(val, quote)
+			val = value.String()
+		} else if before, _, found := strings.Cut(val, "#"); found {
+			val = strings.TrimRight(before, " \t")
 		}
 
 		envMap[key] = val
@@ -446,6 +447,30 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 	}
 
 	return envMap, nil
+}
+
+// appendEnvLine appends one line of a quoted value and reports whether
+// it found the closing quote, optionally followed by a comment.
+func appendEnvLine(value *strings.Builder, line string, quote byte) bool {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			if i+1 < len(line) {
+				i++
+				// Only unescape the matching quote. Preserve backslash pairs.
+				if line[i] != quote {
+					value.WriteByte('\\')
+				}
+			}
+		case quote:
+			rest := strings.TrimLeft(line[i+1:], " \t")
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return true
+			}
+		}
+		value.WriteByte(line[i])
+	}
+	return false
 }
 
 func printEnvironment() {

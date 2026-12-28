@@ -581,3 +581,36 @@ func TestConnectionPolicyProtocolDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectionPolicySupportedCurves(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		curves []string
+		want   []tls.CurveID
+	}{
+		{
+			name:   "post-quantum hybrid curves",
+			curves: []string{"x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024"},
+			want:   []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024},
+		},
+		{
+			name:   "classic and hybrid curves",
+			curves: []string{"secp384r1mlkem1024", "x25519", "secp256r1"},
+			want:   []tls.CurveID{tls.SecP384r1MLKEM1024, tls.X25519, tls.CurveP256},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, err := caddy.ProvisionContext(&caddy.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := ConnectionPolicy{Curves: tc.curves}
+			if err := (ConnectionPolicies{&policy}).Provision(ctx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(policy.TLSConfig.CurvePreferences, tc.want) {
+				t.Fatalf("got CurvePreferences=%v, want %v", policy.TLSConfig.CurvePreferences, tc.want)
+			}
+		})
+	}
+}

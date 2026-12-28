@@ -952,3 +952,40 @@ func BenchmarkFileMatcher(b *testing.B) {
 		})
 	}
 }
+
+func TestMatchFileIndexPlaceholder(t *testing.T) {
+	for _, tc := range []struct {
+		policy   string
+		tryFiles []string
+		want     int
+	}{
+		{"", []string{"foo.txt", "missing.txt"}, 0},
+		{"", []string{"missing.txt", "foo.txt"}, 1},
+		{"", []string{"missing.txt", "fo[o].txt"}, 1},
+		{tryPolicyFirstExistFallback, []string{"missing.txt", "absent.txt"}, 1},
+		{tryPolicyLargestSize, []string{"missing.txt", "foo.txt"}, 1},
+		{tryPolicySmallestSize, []string{"missing.txt", "foo.txt"}, 1},
+		{tryPolicyMostRecentlyMod, []string{"missing.txt", "foo.txt"}, 1},
+	} {
+		if runtime.GOOS == "windows" && strings.Contains(tc.tryFiles[1], "[") {
+			continue
+		}
+
+		m := &MatchFile{
+			fsmap:     &filesystems.FileSystemMap{},
+			Root:      "./testdata",
+			TryPolicy: tc.policy,
+			TryFiles:  tc.tryFiles,
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		repl := caddyhttp.NewTestReplacer(req)
+
+		if ok, err := m.MatchWithError(req); !ok || err != nil {
+			t.Errorf("%q %v: got match %t, error %v", tc.policy, tc.tryFiles, ok, err)
+			continue
+		}
+		if got, _ := repl.Get("http.matchers.file.index"); got != tc.want {
+			t.Errorf("%q %v: got index %v, want %d", tc.policy, tc.tryFiles, got, tc.want)
+		}
+	}
+}

@@ -30,34 +30,39 @@ php_fastcgi @test localhost:9000
 														{
 															"handle": [
 																{
-																	"handler": "static_response",
-																	"headers": {
-																		"Location": [
-																			"./{http.request.orig_uri.path.file_escaped}/{http.request.orig_uri.prefixed_query}"
-																		]
-																	},
-																	"status_code": 308
-																}
-															],
-															"match": [
-																{
-																	"file": {
-																		"try_files": [
-																			"{http.request.uri.path}/index.php"
-																		]
-																	},
-																	"not": [
+																	"handler": "subroute",
+																	"routes": [
 																		{
-																			"path": [
-																				"*/"
+																			"handle": [
+																				{
+																					"handler": "static_response",
+																					"headers": {
+																						"Location": [
+																							"./{http.request.orig_uri.path.file_escaped}/{http.request.orig_uri.prefixed_query}"
+																						]
+																					},
+																					"status_code": 308
+																				}
+																			],
+																			"match": [
+																				{
+																					"not": [
+																						{
+																							"path": [
+																								"*/"
+																							]
+																						}
+																					],
+																					"vars": {
+																						"{http.matchers.file.index}": [
+																							"1"
+																						]
+																					}
+																				}
 																			]
 																		}
 																	]
-																}
-															]
-														},
-														{
-															"handle": [
+																},
 																{
 																	"handler": "rewrite",
 																	"uri": "{http.matchers.file.relative}"

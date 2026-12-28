@@ -201,7 +201,7 @@ func (fsrv *FileServer) serveBrowse(fileSystem fs.FS, root, dirPath string, w ht
 	default:
 		var fs http.FileSystem
 		if fsrv.Root != "" {
-			fs = http.Dir(repl.ReplaceAll(fsrv.Root, "."))
+			fs = http.Dir(root)
 		}
 
 		tplCtx := &templateContext{

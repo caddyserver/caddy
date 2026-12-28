@@ -16,6 +16,7 @@ package templates
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -175,16 +176,19 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	// prevent virtual request loops by counting how many levels
 	// deep we are; and if we get too deep, return an error
 	recursionCount := 1
-	if numStr := c.Req.Header.Get(recursionPreventionHeader); numStr != "" {
+	if numStr, ok := strings.CutPrefix(c.Req.Header.Get(recursionPreventionHeader), recursionToken); ok {
 		num, err := strconv.Atoi(numStr)
-		if err != nil {
-			return "", fmt.Errorf("parsing %s: %v", recursionPreventionHeader, err)
-		}
-		if num >= 3 {
+		if err != nil || num < 0 || num >= 3 {
 			return "", fmt.Errorf("virtual request cycle")
 		}
 		recursionCount = num + 1
 	}
+
+	// c is a copy, so this only counts for the virtual request
+	// and for any templates in its response
+	c.Req = c.Req.WithContext(c.Req.Context())
+	c.Req.Header = c.Req.Header.Clone()
+	c.Req.Header.Set(recursionPreventionHeader, recursionToken+strconv.Itoa(recursionCount))
 
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -199,7 +203,6 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	virtReq.Header = c.Req.Header.Clone()
 	virtReq.Header.Set("Accept-Encoding", "identity") // https://github.com/caddyserver/caddy/issues/4352
 	virtReq.Trailer = c.Req.Trailer.Clone()
-	virtReq.Header.Set(recursionPreventionHeader, strconv.Itoa(recursionCount))
 
 	vrw := &virtualResponseWriter{body: buf, header: make(http.Header)}
 	server := c.Req.Context().Value(caddyhttp.ServerCtxKey).(http.Handler)
@@ -598,4 +601,10 @@ var bufPool = sync.Pool{
 // involves iterating the whole map, so do it just once
 var sprigFuncMap = sprig.TxtFuncMap()
 
+// The recursion depth is in a header, not the request context, so that
+// loops through a reverse proxy back to this server are counted too.
 const recursionPreventionHeader = "Caddy-Templates-Include"
+
+// recursionToken marks depths set by this process, since clients
+// can send the header too.
+var recursionToken = rand.Text() + ":"

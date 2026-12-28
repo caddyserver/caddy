@@ -493,3 +493,26 @@ func TestPlaceholderInSearchRegexp(t *testing.T) {
 		t.Errorf("Expected header value %q, got %q", expected, result)
 	}
 }
+
+func TestReplaceDoesNotMutateSharedValues(t *testing.T) {
+	for i, r := range []Replacement{
+		{Search: "Caddy", Replace: "custom"},
+		{SearchRegexp: "^.*$", Replace: "custom"},
+	} {
+		ops := &HeaderOps{Replace: map[string][]Replacement{"Server": {r}}}
+		if err := ops.Provision(caddy.Context{}); err != nil {
+			t.Fatal(err)
+		}
+		shared := []string{"Caddy"}
+		hdr := http.Header{"Server": shared}
+
+		ops.ApplyTo(hdr, caddy.NewReplacer())
+
+		if got := hdr.Get("Server"); got != "custom" {
+			t.Errorf("Test %d: expected replaced value %q, got %q", i, "custom", got)
+		}
+		if shared[0] != "Caddy" {
+			t.Errorf("Test %d: shared backing array was mutated to %q", i, shared[0])
+		}
+	}
+}

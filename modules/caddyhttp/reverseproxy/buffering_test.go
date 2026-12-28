@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -509,5 +510,144 @@ func TestBufferedBodiesConcurrentCanaries(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
+	}
+}
+
+func TestRequestBuffersClearsChunkedTransferEncoding(t *testing.T) {
+	const payload = `{"hello":"world"}`
+
+	type upstreamObservation struct {
+		TransferEncoding []string
+		ContentLength    int64
+		HeaderCL         string
+		Body             string
+		Trailer          http.Header
+	}
+
+	tests := []struct {
+		name                 string
+		limit                int64
+		body                 string
+		trailers             http.Header
+		wantTransferEncoding []string
+		wantContentLength    int64
+		wantHeaderCL         string
+		wantTrailerVal       string
+	}{
+		{
+			name:                 "within_limit",
+			limit:                1024,
+			body:                 payload,
+			wantTransferEncoding: nil,
+			wantContentLength:    int64(len(payload)),
+			wantHeaderCL:         fmt.Sprint(len(payload)),
+		},
+		{
+			name:                 "unlimited",
+			limit:                -1,
+			body:                 payload,
+			wantTransferEncoding: nil,
+			wantContentLength:    int64(len(payload)),
+			wantHeaderCL:         fmt.Sprint(len(payload)),
+		},
+		{
+			name:                 "exceeds_limit_stays_chunked",
+			limit:                4,
+			body:                 payload,
+			wantTransferEncoding: []string{"chunked"},
+			wantContentLength:    -1,
+			wantHeaderCL:         "",
+		},
+		{
+			name:                 "empty_chunked_body",
+			limit:                1024,
+			body:                 "",
+			wantTransferEncoding: nil,
+			wantContentLength:    0,
+			wantHeaderCL:         "0",
+		},
+		{
+			name:                 "with_trailers_stays_chunked",
+			limit:                1024,
+			body:                 payload,
+			trailers:             http.Header{"X-Test-Trailer": {"done"}},
+			wantTransferEncoding: []string{"chunked"},
+			wantContentLength:    -1,
+			wantHeaderCL:         "",
+			wantTrailerVal:       "done",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := make(chan upstreamObservation, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotBody, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("upstream read error: %v", err)
+				}
+				observed <- upstreamObservation{
+					TransferEncoding: slices.Clone(r.TransferEncoding),
+					ContentLength:    r.ContentLength,
+					HeaderCL:         r.Header.Get("Content-Length"),
+					Body:             string(gotBody),
+					Trailer:          r.Trailer.Clone(),
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(upstream.Close)
+
+			tr := &http.Transport{ResponseHeaderTimeout: 5 * time.Second}
+			t.Cleanup(tr.CloseIdleConnections)
+
+			h := minimalHandler(0, &Upstream{Host: new(Host), Dial: upstream.Listener.Addr().String()})
+			h.RequestBuffers = tc.limit
+			h.Transport = testTransport{tr}
+
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !slices.Equal(r.TransferEncoding, []string{"chunked"}) {
+					t.Errorf("incoming request TransferEncoding = %v, want [chunked]", r.TransferEncoding)
+				}
+				if err := h.ServeHTTP(w, prepareTestRequest(r), nil); err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+				}
+			}))
+			t.Cleanup(front.Close)
+
+			req, err := http.NewRequest(http.MethodPost, front.URL, io.NopCloser(strings.NewReader(tc.body)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = -1
+			if tc.trailers != nil {
+				req.Trailer = tc.trailers.Clone()
+			}
+
+			res, err := front.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("proxy status = %d, want 200", res.StatusCode)
+			}
+
+			got := <-observed
+			if !slices.Equal(got.TransferEncoding, tc.wantTransferEncoding) {
+				t.Fatalf("upstream TransferEncoding = %v, want %v", got.TransferEncoding, tc.wantTransferEncoding)
+			}
+			if got.ContentLength != tc.wantContentLength {
+				t.Fatalf("upstream ContentLength = %d, want %d", got.ContentLength, tc.wantContentLength)
+			}
+			if got.HeaderCL != tc.wantHeaderCL {
+				t.Fatalf("upstream Content-Length header = %q, want %q", got.HeaderCL, tc.wantHeaderCL)
+			}
+			if got.Body != tc.body {
+				t.Fatalf("upstream body = %q, want %q", got.Body, tc.body)
+			}
+			if tc.wantTrailerVal != "" && got.Trailer.Get("X-Test-Trailer") != tc.wantTrailerVal {
+				t.Fatalf("upstream X-Test-Trailer = %q, want %q", got.Trailer.Get("X-Test-Trailer"), tc.wantTrailerVal)
+			}
+		})
 	}
 }
