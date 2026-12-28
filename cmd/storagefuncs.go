@@ -189,16 +189,23 @@ func cmdExportStorage(fl Flags) (int, error) {
 		return caddy.ExitCodeFailedStartup, err
 	}
 
-	// setup output
+	// setup output; the archive holds every value in storage, including the
+	// CA and ACME account private keys, so keep it owner-only like the files
+	// certmagic writes. OpenFile does not touch the mode of a file that
+	// already exists, and an export is usually re-run over the same path, so
+	// narrow the descriptor that was just truncated as well.
 	var f *os.File
 	if exportStorageCmdOutputFlag == "-" {
 		f = os.Stdout
 	} else {
-		f, err = os.Create(exportStorageCmdOutputFlag)
+		f, err = os.OpenFile(exportStorageCmdOutputFlag, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return caddy.ExitCodeFailedStartup, fmt.Errorf("opening output file: %v", err)
 		}
 		defer f.Close()
+		if err = f.Chmod(0o600); err != nil {
+			return caddy.ExitCodeFailedStartup, fmt.Errorf("restricting output file: %v", err)
+		}
 	}
 
 	// `IsTerminal: true` keys hold the values we
