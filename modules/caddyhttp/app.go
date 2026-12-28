@@ -655,9 +655,18 @@ func (app *App) Start() error {
 					}
 
 					if useTLS {
-						// enable HTTP/3 if configured
+						// enable HTTP/3 if configured. A plugin network with no
+						// HTTP/3 mapping cannot share the site's failure: skip
+						// it the same way a Unix socket is skipped.
 						app.logger.Info("enabling HTTP/3 listener", zap.String("addr", hostport))
-						if err := srv.serveHTTP3(listenAddr.At(portOffset), tlsCfg); err != nil {
+						err := srv.serveHTTP3(listenAddr.At(portOffset), tlsCfg)
+						if errors.Is(err, errSkipHTTP3) {
+							app.logger.Warn("HTTP/3 skipped because network has no HTTP/3 network registered",
+								zap.String("network", listenAddr.Network),
+								zap.String("addr", hostport))
+							continue
+						}
+						if err != nil {
 							return err
 						}
 					} else {

@@ -1157,9 +1157,9 @@ func (s *Server) findLastRouteWithHostMatcher() int {
 // not already done, and then uses that server to serve HTTP/3 over
 // the listener, with Server s as the handler.
 func (s *Server) serveHTTP3(addr caddy.NetworkAddress, tlsCfg *tls.Config) error {
-	h3net, err := getHTTP3Network(addr.Network)
-	if err != nil {
-		return fmt.Errorf("starting HTTP/3 QUIC listener: %v", err)
+	h3net, ok := getHTTP3Network(addr.Network)
+	if !ok {
+		return errSkipHTTP3
 	}
 	addr.Network = h3net
 	h3ln, err := addr.ListenQUIC(s.ctx, 0, net.ListenConfig{}, caddy.ListenQUICOptions{
@@ -2105,10 +2105,9 @@ func RegisterNetworkHTTP3(originalNetwork, h3Network string) {
 	networkTypesHTTP3[originalNetwork] = h3Network
 }
 
-func getHTTP3Network(originalNetwork string) (string, error) {
+var errSkipHTTP3 = errors.New("network has no HTTP/3 mapping")
+
+func getHTTP3Network(originalNetwork string) (string, bool) {
 	h3Network, ok := networkTypesHTTP3[strings.ToLower(originalNetwork)]
-	if !ok {
-		return "", fmt.Errorf("network '%s' cannot handle HTTP/3 connections", originalNetwork)
-	}
-	return h3Network, nil
+	return h3Network, ok
 }
