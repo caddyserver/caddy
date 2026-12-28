@@ -62,7 +62,7 @@
 													],
 													"vars": {
 														"{http.matchers.file.index}": [
-															"1"
+															"1{http.matchers.file.remainder}"
 														]
 													}
 												}

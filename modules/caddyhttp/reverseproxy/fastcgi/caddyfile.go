@@ -334,7 +334,12 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 		if i := slices.Index(tryFiles, dirIndex); i >= 0 {
 			redirMatcherSet := caddy.ModuleMap{
 				"vars": h.JSON(caddyhttp.VarsMatcher{
-					"{http.matchers.file.index}": []string{strconv.Itoa(i)},
+					// Only redirect if the directory index itself matched. A request for
+					// /hello.php can match this entry too: /hello.php/index.php is split
+					// into the script /hello.php and the remainder /index.php. Appending
+					// the remainder to the expected index makes the two differ in that
+					// case, since they're only equal if the remainder is empty.
+					"{http.matchers.file.index}": []string{strconv.Itoa(i) + "{http.matchers.file.remainder}"},
 				}),
 				"not": h.JSON(caddyhttp.MatchNot{
 					MatcherSetsRaw: []caddy.ModuleMap{{

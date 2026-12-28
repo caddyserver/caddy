@@ -42,6 +42,7 @@ func TestPHPFastCGICanonicalPathRedirect(t *testing.T) {
 		"glob index":         "index inde[x].php",
 		"explicit try_files": "try_files {path} {path}/index.php index.php",
 		"index after script": "try_files {path} {path}.php {path}/index.php index.php",
+		"index first":        "try_files {path}/index.php index.php",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if name == "glob index" && runtime.GOOS == "windows" {
@@ -71,6 +72,11 @@ func TestPHPFastCGICanonicalPathRedirect(t *testing.T) {
 			if name == "index after script" {
 				bothLocation, bothScript = "", "both.php"
 			}
+			// without {path}, static files go to the front controller
+			robotsScript := ""
+			if name == "index first" {
+				robotsScript = "index.php"
+			}
 
 			for path, want := range map[string]struct{ location, script string }{
 				"/both":                  {location: bothLocation, script: bothScript},
@@ -81,7 +87,7 @@ func TestPHPFastCGICanonicalPathRedirect(t *testing.T) {
 				"/dir/index.php/info":    {script: "dir/index.php"},
 				"/hello.php":             {script: "hello.php"},
 				"/missing/path":          {script: "index.php"},
-				"/robots.txt":            {},
+				"/robots.txt":            {script: robotsScript},
 			} {
 				resp, err := tester.Client.Get("http://localhost:9080" + path)
 				if err != nil {

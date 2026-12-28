@@ -55,7 +55,7 @@ php_fastcgi @test localhost:9000
 																					],
 																					"vars": {
 																						"{http.matchers.file.index}": [
-																							"1"
+																							"1{http.matchers.file.remainder}"
 																						]
 																					}
 																				}
