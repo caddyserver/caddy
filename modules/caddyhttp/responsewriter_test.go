@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -505,5 +506,51 @@ func TestRecordHijackedStatus(t *testing.T) {
 	}
 	if inner.status != 0 {
 		t.Errorf("WriteHeader(%d) called on inner writer; hijack must not write again", inner.status)
+	}
+}
+
+type readerOnly struct{ io.Reader }
+
+func TestResponseWriterWrapperReadFromConcurrent(t *testing.T) {
+	const size = 64*1024 + 7
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			payload := bytes.Repeat([]byte{byte(g + 1)}, size)
+			for range 20 {
+				var dst baseRespWriter
+				w := &ResponseWriterWrapper{ResponseWriter: &dst}
+				n, err := w.ReadFrom(&readerOnly{bytes.NewReader(payload)})
+				if err != nil {
+					t.Errorf("ReadFrom() err = %v", err)
+					return
+				}
+				if n != size || !bytes.Equal(dst, payload) {
+					t.Errorf("ReadFrom() copied %d bytes (want %d), data mismatch", n, size)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkResponseWriterWrapperReadFrom(b *testing.B) {
+	payload := make([]byte, 64*1024)
+	rec := httptest.NewRecorder()
+	rec.Body = nil
+	rec.WriteHeader(http.StatusOK)
+
+	rww := &ResponseWriterWrapper{ResponseWriter: rec}
+	var br bytes.Reader
+	src := &readerOnly{&br}
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		br.Reset(payload)
+		if _, err := rww.ReadFrom(src); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
