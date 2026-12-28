@@ -334,16 +334,13 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 		if i := slices.Index(tryFiles, dirIndex); i >= 0 {
 			redirMatcherSet := caddy.ModuleMap{
 				"vars": h.JSON(caddyhttp.VarsMatcher{
-					"{http.matchers.file.index}": []string{strconv.Itoa(i)},
+					// with a remainder, the match is a script in the requested path, not the index
+					"{http.matchers.file.index}": []string{strconv.Itoa(i) + "{http.matchers.file.remainder}"},
 				}),
 				"not": h.JSON(caddyhttp.MatchNot{
-					MatcherSetsRaw: []caddy.ModuleMap{
-						{"path": h.JSON(caddyhttp.MatchPath{"*/"})},
-						// with a remainder, the match is a script in the requested path, not the index
-						{"vars_regexp": h.JSON(caddyhttp.MatchVarsRE{
-							"{http.matchers.file.remainder}": &caddyhttp.MatchRegexp{Pattern: "."},
-						})},
-					},
+					MatcherSetsRaw: []caddy.ModuleMap{{
+						"path": h.JSON(caddyhttp.MatchPath{"*/"}),
+					}},
 				}),
 			}
 			// The file matcher judges the cleaned request path, so the
