@@ -16,6 +16,7 @@ package caddy
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -500,6 +501,7 @@ func (na NetworkAddress) ListenQUIC(ctx context.Context, portOffset uint, config
 		tr := &quic.Transport{
 			Conn:                h3ln,
 			VerifySourceAddress: func(addr net.Addr) bool { return !limiter.Allow() },
+			StatelessResetKey:   quicStatelessResetKey(),
 		}
 		allow0rtt := true
 		if opts.Allow0RTT != nil {
@@ -558,6 +560,18 @@ type contextAndCancelFunc struct {
 	context.Context
 	context.CancelCauseFunc
 }
+
+// quicStatelessResetKey returns the key that the stateless reset tokens of all QUIC
+// listeners are derived from. Without a key, quic-go silently drops packets for
+// connections it no longer knows, and the client has to wait for its own timeout to
+// notice that the connection is gone. The key only lives as long as the process, so
+// connections from before a restart are not reset.
+var quicStatelessResetKey = sync.OnceValue(func() *quic.StatelessResetKey {
+	var key quic.StatelessResetKey
+	// rand.Read never returns an error.
+	_, _ = rand.Read(key[:])
+	return &key
+})
 
 // sharedQUICState manages GetConfigForClient
 // see issue: https://github.com/caddyserver/caddy/pull/4849

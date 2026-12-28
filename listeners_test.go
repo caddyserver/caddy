@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2/internal"
 )
@@ -836,5 +837,51 @@ func TestListenQUICWebTransportCapability(t *testing.T) {
 				t.Errorf("second listener SupportsWebTransport() = %v, want %v (pool reuses first creator's config)", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestListenQUICSendsStatelessReset verifies that a packet for a connection
+// the listener doesn't know is answered with a stateless reset.
+func TestListenQUICSendsStatelessReset(t *testing.T) {
+	probe, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket probe: %v", err)
+	}
+	port := uint(probe.LocalAddr().(*net.UDPAddr).Port)
+	_ = probe.Close()
+
+	na := NetworkAddress{Network: "udp", Host: "127.0.0.1", StartPort: port, EndPort: port}
+	ln, err := na.ListenQUIC(context.Background(), 0, net.ListenConfig{}, ListenQUICOptions{
+		TLSConfig: &tls.Config{}, //nolint:gosec // test listener; no client handshake
+	})
+	if err != nil {
+		t.Fatalf("ListenQUIC: %v", err)
+	}
+	defer ln.Close()
+
+	client, err := net.Dial("udp", na.JoinHostPort(0))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	// A short header packet, as a client would send on an established connection.
+	packet := make([]byte, 100)
+	packet[0] = 0x40
+	if _, err := client.Write(packet); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	reply := make([]byte, 1500)
+	n, err := client.Read(reply)
+	if err != nil {
+		t.Fatalf("no stateless reset received: %v", err)
+	}
+	// A stateless reset looks like a short header packet and ends with the 16 byte token.
+	if n < 21 || reply[0]&0x80 != 0 {
+		t.Errorf("reply of %d bytes starting with %#x is not a stateless reset", n, reply[0])
 	}
 }
