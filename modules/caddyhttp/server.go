@@ -1996,7 +1996,7 @@ func parseClientIPHeaderPart(part string) (netip.Addr, error) {
 	if err != nil {
 		host = strings.Trim(part, "[]") // no port
 	}
-	host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
+	host, _, _ = strings.Cut(strings.TrimSpace(host), "%") // strip zone
 	return netip.ParseAddr(host)
 }
 
