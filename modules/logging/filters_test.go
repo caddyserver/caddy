@@ -285,12 +285,18 @@ func TestSetCookieFilterValueRejectedByParser(t *testing.T) {
 		`token=secret\x; Path=/`,
 		`prefs=sécret; Path=/`,
 		`other={"a":1}; Path=/`,
+		`session= "a\b" ; Path=/`,
+		`session=""; Path=/`,
+		`session`,
 	}})
 	outval := out.Interface.(internal.LoggableStringArray)
 	expected := internal.LoggableStringArray{
 		`session=REDACTED; Path=/; HttpOnly`,
 		"token=" + hash(`secret\x`) + "; Path=/",
 		`other={"a":1}; Path=/`,
+		`session= "REDACTED" ; Path=/`,
+		`session="REDACTED"; Path=/`,
+		`session`,
 	}
 	if len(outval) != len(expected) {
 		t.Fatalf("unexpected number of Set-Cookie values: got %q, want %q", outval, expected)
