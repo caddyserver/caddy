@@ -446,6 +446,11 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 			return nil
 		}
 
+		if runtime.GOOS != "windows" && strings.Contains(afterSplit, `\`) {
+			// the remainder isn't globbed, so it must not stay escaped
+			afterSplit = globUnescapeRepl.Replace(afterSplit)
+		}
+
 		// create the full path to the file by prepending the site root
 		globRoot := root
 		if runtime.GOOS != "windows" {
@@ -458,6 +463,10 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 		var globResults []string
 		if runtime.GOOS == "windows" {
 			globResults = []string{fullPattern} // precious Windows
+		} else if !strings.ContainsAny(fullPattern, `*?[\`) {
+			// without glob characters, fs.Glob only stats
+			// the path, which each policy does again anyway
+			globResults = []string{fullPattern}
 		} else {
 			globResults, err = fs.Glob(fileSystem, fullPattern)
 			if err != nil {
@@ -849,6 +858,9 @@ var globSafeRepl = strings.NewReplacer(
 	"?", "\\?",
 	"\\", "\\\\",
 )
+
+// globUnescapeRepl undoes globSafeRepl.
+var globUnescapeRepl = strings.NewReplacer(`\\`, `\`, `\*`, `*`, `\[`, `[`, `\?`, `?`)
 
 const (
 	tryPolicyFirstExist         = "first_exist"
