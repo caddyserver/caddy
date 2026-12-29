@@ -154,12 +154,12 @@ jobs:
           # from the proposal's head commit, and only counts approvals of that
           # head commit, so it can't be changed after approval.
           #
-          # The PR is based on the release-proposals branch, whose only file is
+          # The PR is based on the release-proposal-base branch, whose only file is
           # the workflow which calls the approval tracker (auto-release-pr.yml).
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           PROPOSAL="$RUNNER_TEMP/proposal"
-          git worktree add -b "$BRANCH_NAME" "$PROPOSAL" origin/release-proposals
+          git worktree add -b "$BRANCH_NAME" "$PROPOSAL" origin/release-proposal-base
           git -C "$PROPOSAL" commit --allow-empty -m "Release proposal for $VERSION" -m "Target-Commit: $COMMIT_HASH"
           git -C "$PROPOSAL" push origin "$BRANCH_NAME"
 
@@ -225,7 +225,7 @@ jobs:
               repo: context.repo.repo,
               title: proposalTitle(VERSION),
               head: BRANCH_NAME,
-              base: 'release-proposals',
+              base: 'release-proposal-base',
               body,
               draft: true
             });

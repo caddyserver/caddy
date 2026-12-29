@@ -1,6 +1,6 @@
 name: Release Proposal Approval Tracker
 
-# This is called by the workflow on the release-proposals branch, which release
+# This is called by the workflow on the release-proposal-base branch, which release
 # proposals are based on. Reviews of other PRs don't start it that way, which
 # would need another workflow approval for PRs from forks.
 on:
