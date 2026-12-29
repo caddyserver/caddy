@@ -71,6 +71,20 @@ type Upstream struct {
 	unhealthy    atomic.Int32
 	activePasses atomic.Int64
 	activeFails  atomic.Int64
+
+	// response-based passive health check failures (unhealthy_status,
+	// unhealthy_latency) live per-handler rather than on the shared Host:
+	// when the upstream responds, the host itself is reachable, and those
+	// criteria belong to this handler (e.g. a specific vhost or route)
+	// rather than every handler dialing the same address. Transport/dial
+	// failures remain on the shared Host.
+	responseFails atomic.Int64
+
+	// dynamic reports whether this Upstream was provisioned per request
+	// from DynamicUpstreams, so response-based passive failure counts
+	// live on the handler's PassiveHealthChecks map instead of this
+	// short-lived struct.
+	dynamic bool
 }
 
 // (pointer receiver necessary to avoid a race condition, since
@@ -93,7 +107,7 @@ func (u *Upstream) Available() bool {
 func (u *Upstream) Healthy() bool {
 	healthy := u.healthy()
 	if healthy && u.healthCheckPolicy != nil {
-		healthy = u.Host.Fails() < u.healthCheckPolicy.MaxFails
+		healthy = u.Fails() < u.healthCheckPolicy.MaxFails
 	}
 	if healthy && u.cb != nil {
 		healthy = u.cb.OK()
@@ -210,6 +224,40 @@ func (h *Host) countRequest(delta int) error {
 // delta. It returns an error if the adjustment fails.
 func (h *Host) countFail(delta int) error {
 	result := h.fails.Add(int64(delta))
+	if result < 0 {
+		return fmt.Errorf("count below 0: %d", result)
+	}
+	return nil
+}
+
+// Fails returns the total number of recent passive health check failures
+// counted against this upstream, combining host-level transport failures
+// (shared across handlers dialing the same address) with this handler's
+// response-based failures (unhealthy_status, unhealthy_latency).
+func (u *Upstream) Fails() int {
+	fails := u.passiveResponseFails()
+	if u.Host != nil {
+		fails += u.Host.Fails()
+	}
+	return fails
+}
+
+// passiveResponseFails returns the number of recent response-based passive
+// health check failures observed by this handler for this upstream.
+func (u *Upstream) passiveResponseFails() int {
+	if u.dynamic && u.healthCheckPolicy != nil {
+		return u.healthCheckPolicy.dynamicResponseFails(u.String())
+	}
+	return int(u.responseFails.Load())
+}
+
+// countResponseFail mutates this handler's recent response-based passive
+// failure count by delta. It returns an error if the adjustment fails.
+func (u *Upstream) countResponseFail(delta int) error {
+	if u.dynamic && u.healthCheckPolicy != nil {
+		return u.healthCheckPolicy.countDynamicResponseFail(u.String(), delta)
+	}
+	result := u.responseFails.Add(int64(delta))
 	if result < 0 {
 		return fmt.Errorf("count below 0: %d", result)
 	}
