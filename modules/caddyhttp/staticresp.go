@@ -110,13 +110,10 @@ type StaticResponse struct {
 	// Other than those common special cases the Content-Type header
 	// should be set explicitly if it is desired because MIME sniffing
 	// is disabled for safety.
+	//
+	// If the Content-Type in `headers` is text/html, the values
+	// of placeholders in the body are HTML-escaped.
 	Body string `json:"body,omitempty"`
-
-	// If true, the values of placeholders in the body are HTML-escaped
-	// when the body is written; the rest of the body is written as-is.
-	// Enable this when the body is HTML and its placeholders may carry
-	// request data, so that data can't add markup or script to the page.
-	EscapeHTML bool `json:"escape_html,omitempty"`
 
 	// If true, the server will close the client's connection
 	// after writing the response.
@@ -200,6 +197,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	// set all headers
+	var isHTML bool
 	for field, vals := range s.Headers {
 		field = textproto.CanonicalMIMEHeaderKey(repl.ReplaceKnown(field, ""))
 		newVals := make([]string, len(vals))
@@ -207,10 +205,14 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 			newVals[i] = repl.ReplaceKnown(vals[i], "")
 		}
 		w.Header()[field] = newVals
+		if field == "Content-Type" && len(newVals) > 0 {
+			isHTML = strings.HasPrefix(newVals[0], "text/html")
+		}
 	}
 
+	// placeholders can have request data, which must not add HTML to the page
 	bodyRepl := repl
-	if s.EscapeHTML {
+	if isHTML {
 		bodyRepl = htmlEscapingReplacer(repl)
 	}
 
@@ -269,8 +271,8 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	return nil
 }
 
-// htmlEscapingReplacer returns a replacer that knows the same
-// placeholders as repl, but yields their values HTML-escaped.
+// htmlEscapingReplacer returns a replacer with the
+// placeholders of repl, but with HTML-escaped values.
 func htmlEscapingReplacer(repl *caddy.Replacer) *caddy.Replacer {
 	escaped := caddy.NewEmptyReplacer()
 	escaped.Map(func(key string) (any, bool) {
@@ -278,7 +280,8 @@ func htmlEscapingReplacer(repl *caddy.Replacer) *caddy.Replacer {
 		if !ok {
 			return nil, false
 		}
-		return html.EscapeString(caddy.ToString(val)), true
+		// also escape { so that the templates handler won't execute the value
+		return strings.ReplaceAll(html.EscapeString(caddy.ToString(val)), "{", "&#123;"), true
 	})
 	return escaped
 }

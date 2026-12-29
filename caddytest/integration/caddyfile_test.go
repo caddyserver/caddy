@@ -74,16 +74,15 @@ func TestRedirectHTMLEscapesPlaceholders(t *testing.T) {
   }
   `, "caddyfile")
 
-	// act and assert: {path} is decoded, so markup sent percent-encoded
-	// in the request path must still come out escaped in the page
+	// {path} is decoded, so HTML in it must be escaped
 	to := "https://example.com/old/&#34;&gt;&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;?a=1&amp;b=2"
 	tester.AssertGetResponse("http://localhost:9080/old/%22%3E%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E", 200, `<!DOCTYPE html>
 <html>
 	<head>
 		<title>Redirecting...</title>
-		<meta http-equiv="refresh" content="0; URL='`+to+`'">
+		<meta http-equiv="refresh" content="0; url=`+to+`">
 	</head>
-	<body>Redirecting to <a href="`+to+`">`+to+`</a>...<script>window.location.replace(document.querySelector("a").href);</script></body>
+	<body>Redirecting to <a href="`+to+`">`+to+`</a>...</body>
 </html>
 `)
 }
