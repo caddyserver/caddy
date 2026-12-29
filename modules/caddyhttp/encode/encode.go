@@ -272,14 +272,25 @@ type responseWriter struct {
 // WriteHeader stores the status to write when the time comes
 // to actually write the header.
 func (rw *responseWriter) WriteHeader(status int) {
+	// Informational responses are sent immediately, before the final response.
+	// This has to return before the status is stored: Write and Close send the
+	// stored status as the final one, so the client would get it twice.
+	// see: https://caddy.community/t/disappear-103-early-hints-response-with-encode-enable-caddy-v2-7-6/23081/5
+	if 100 <= status && status <= 199 {
+		if status == http.StatusSwitchingProtocols {
+			rw.wroteHeader = true // this one is final, there's no other response after it
+		}
+		rw.ResponseWriter.WriteHeader(status)
+		return
+	}
+
 	rw.statusCode = status
 	if status == http.StatusPartialContent {
 		rw.disabled = true // partial representations must not be dynamically re-encoded
 	}
 
 	h := rw.Header()
-	finalStatus := status < 100 || status > 199
-	if !rw.wroteHeader && finalStatus {
+	if !rw.wroteHeader {
 		rw.incremental = caddyhttp.IsIncremental(h)
 	}
 
@@ -299,17 +310,11 @@ func (rw *responseWriter) WriteHeader(status int) {
 		rw.wroteHeader = true
 	}
 
-	// write status immediately when status code is informational
-	// see: https://caddy.community/t/disappear-103-early-hints-response-with-encode-enable-caddy-v2-7-6/23081/5
-	if 100 <= status && status <= 199 {
-		rw.ResponseWriter.WriteHeader(status)
-	}
-
 	// write header immediately for server-sent events responses and for
 	// responses that ask for incremental forwarding (RFC 10036), since the
 	// body may not be written for a while and the client needs the headers
 	// to establish the stream; see #6293
-	if !rw.wroteHeader && finalStatus &&
+	if !rw.wroteHeader &&
 		(rw.incremental || isSSE(firstValue(h["Content-Type"]))) {
 		rw.init()
 		rw.ResponseWriter.WriteHeader(status)

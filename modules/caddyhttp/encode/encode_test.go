@@ -510,3 +510,60 @@ func TestServeHTTPMultipleAcceptEncodingLines(t *testing.T) {
 		t.Errorf("expected Content-Encoding br, got %q", ce)
 	}
 }
+
+// statusRecorder records every status that is sent, including informational ones.
+type statusRecorder struct {
+	discardResponseWriter
+	statuses []int
+}
+
+func (w *statusRecorder) WriteHeader(status int) { w.statuses = append(w.statuses, status) }
+
+func TestWriteHeaderStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		body     string
+		expected []int
+	}{
+		// the server sends 200 by itself if there's no final status
+		{name: "103 without a final status", statuses: []int{103}, expected: []int{103}},
+		{name: "103 and body", statuses: []int{103}, body: "body", expected: []int{103}},
+		{name: "several 103", statuses: []int{103, 103}, body: "body", expected: []int{103, 103}},
+		{name: "103 and final status", statuses: []int{103, 404}, body: "body", expected: []int{103, 404}},
+		{name: "103 after final status", statuses: []int{404, 103}, body: "body", expected: []int{103, 404}},
+		{name: "101", statuses: []int{101}, expected: []int{101}},
+		{name: "103 and 101", statuses: []int{103, 101}, expected: []int{103, 101}},
+		{name: "error before the header is sent", statuses: []int{200, 500}, body: "body", expected: []int{500}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := &Encode{MinLength: 1, writerPools: map[string]*sync.Pool{
+				"gzip": {New: func() any { return mockEncoder{} }},
+			}}
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+			if err := enc.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("Accept-Encoding", "gzip")
+			w := &statusRecorder{discardResponseWriter: discardResponseWriter{header: make(http.Header)}}
+
+			err := enc.ServeHTTP(w, r, caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+				w.Header().Set("Content-Type", "text/plain")
+				for _, status := range tc.statuses {
+					w.WriteHeader(status)
+				}
+				_, err := io.WriteString(w, tc.body)
+				return err
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(w.statuses, tc.expected) {
+				t.Errorf("expected statuses %v, got %v", tc.expected, w.statuses)
+			}
+		})
+	}
+}
