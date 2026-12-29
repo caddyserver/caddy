@@ -655,11 +655,10 @@ func (app *App) Start() error {
 					}
 
 					if useTLS {
-						// HTTP/3 is on by default, so a network without an HTTP/3
-						// counterpart (e.g. from a plugin) must not keep HTTP/1 and 2
-						// from being served; it's only fatal if nothing else would be
+						// HTTP/3 is on by default, but some networks don't support it (like fd, or
+						// from a plugin); that's only an error if no other protocol is served
 						if _, err := getHTTP3Network(listenAddr.Network); err != nil && (h1ok || h2ok || h2cok) {
-							app.logger.Warn("HTTP/3 skipped because the network has no HTTP/3 network registered",
+							app.logger.Info("HTTP/3 skipped because the network doesn't support it; remove h3 from this listener's protocols",
 								zap.String("network", listenAddr.Network),
 								zap.String("addr", hostport))
 							continue
