@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/textproto"
@@ -109,6 +110,9 @@ type StaticResponse struct {
 	// Other than those common special cases the Content-Type header
 	// should be set explicitly if it is desired because MIME sniffing
 	// is disabled for safety.
+	//
+	// If the Content-Type in `headers` is text/html, the values
+	// of placeholders in the body are HTML-escaped.
 	Body string `json:"body,omitempty"`
 
 	// If true, the server will close the client's connection
@@ -193,6 +197,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	// set all headers
+	var isHTML bool
 	for field, vals := range s.Headers {
 		field = textproto.CanonicalMIMEHeaderKey(repl.ReplaceKnown(field, ""))
 		newVals := make([]string, len(vals))
@@ -200,12 +205,21 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 			newVals[i] = repl.ReplaceKnown(vals[i], "")
 		}
 		w.Header()[field] = newVals
+		if field == "Content-Type" && len(newVals) > 0 {
+			isHTML = strings.HasPrefix(newVals[0], "text/html")
+		}
+	}
+
+	// placeholders can have request data, which must not add HTML to the page
+	bodyRepl := repl
+	if isHTML {
+		bodyRepl = htmlEscapingReplacer(repl)
 	}
 
 	// implicitly set Content-Type header if we can do so safely
 	// (this allows templates handler to eval templates successfully
 	// or for clients to render JSON properly which is very common)
-	body := repl.ReplaceKnown(s.Body, "")
+	body := bodyRepl.ReplaceKnown(s.Body, "")
 	if body != "" && w.Header().Get("Content-Type") == "" {
 		content := strings.TrimSpace(body)
 		if len(content) > 2 &&
@@ -255,6 +269,21 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	}
 
 	return nil
+}
+
+// htmlEscapingReplacer returns a replacer with the
+// placeholders of repl, but with HTML-escaped values.
+func htmlEscapingReplacer(repl *caddy.Replacer) *caddy.Replacer {
+	escaped := caddy.NewEmptyReplacer()
+	escaped.Map(func(key string) (any, bool) {
+		val, ok := repl.Get(key)
+		if !ok {
+			return nil, false
+		}
+		// also escape { so that the templates handler won't execute the value
+		return strings.ReplaceAll(html.EscapeString(caddy.ToString(val)), "{", "&#123;"), true
+	})
+	return escaped
 }
 
 func buildHTTPServer(

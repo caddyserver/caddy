@@ -730,20 +730,19 @@ func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 		code = "302"
 
 	case "html":
-		// Script tag comes first since that will better imitate a redirect in the browser's
-		// history, but the meta tag is a fallback for most non-JS clients.
+		// Browsers replace the current page in the history, like for a normal redirect.
+		// Placeholders are escaped by the handler because the content type is HTML.
 		const metaRedir = `<!DOCTYPE html>
 <html>
 	<head>
 		<title>Redirecting...</title>
-		<script>window.location.replace("%s");</script>
-		<meta http-equiv="refresh" content="0; URL='%s'">
+		<meta http-equiv="refresh" content="0; url=%s">
 	</head>
 	<body>Redirecting to <a href="%s">%s</a>...</body>
 </html>
 `
 		safeTo := html.EscapeString(to)
-		body = fmt.Sprintf(metaRedir, safeTo, safeTo, safeTo, safeTo)
+		body = fmt.Sprintf(metaRedir, safeTo, safeTo, safeTo)
 		hdr = http.Header{"Content-Type": []string{"text/html; charset=utf-8"}}
 		code = "200" // don't redirect non-browser clients
 
