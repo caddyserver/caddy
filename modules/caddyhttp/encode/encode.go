@@ -272,16 +272,13 @@ type responseWriter struct {
 // WriteHeader stores the status to write when the time comes
 // to actually write the header.
 func (rw *responseWriter) WriteHeader(status int) {
-	if rw.wroteHeader || rw.statusCode != 0 {
-		return
-	}
-
-	// write status immediately when status code is informational;
+	// Informational responses are sent immediately, before the final response.
+	// This has to return before the status is stored: Write and Close send the
+	// stored status as the final one, so the client would get it twice.
 	// see: https://caddy.community/t/disappear-103-early-hints-response-with-encode-enable-caddy-v2-7-6/23081/5
 	if 100 <= status && status <= 199 {
 		if status == http.StatusSwitchingProtocols {
-			rw.statusCode = status
-			rw.wroteHeader = true
+			rw.wroteHeader = true // this one is final, there's no other response after it
 		}
 		rw.ResponseWriter.WriteHeader(status)
 		return
@@ -293,7 +290,9 @@ func (rw *responseWriter) WriteHeader(status int) {
 	}
 
 	h := rw.Header()
-	rw.incremental = caddyhttp.IsIncremental(h)
+	if !rw.wroteHeader {
+		rw.incremental = caddyhttp.IsIncremental(h)
+	}
 
 	// See #5849 and RFC 9110 section 15.4.5 (https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5) - 304
 	// Not Modified must have certain headers set as if it was a 200 response, and according to the issue
