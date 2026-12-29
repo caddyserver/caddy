@@ -22,9 +22,18 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"sync"
 
 	"github.com/caddyserver/caddy/v2"
 )
+
+const readFromBufSize = 32 * 1024
+
+var readFromBufPool = sync.Pool{
+	New: func() any {
+		return new([readFromBufSize]byte)
+	},
+}
 
 // ResponseWriterWrapper wraps an underlying ResponseWriter and
 // promotes its Pusher method as well. To use this type, embed
@@ -46,13 +55,15 @@ func (rww *ResponseWriterWrapper) Push(target string, opts *http.PushOptions) er
 }
 
 // ReadFrom implements io.ReaderFrom. It retries to use io.ReaderFrom if available,
-// then fallback to io.Copy.
+// then fallback to io.CopyBuffer.
 // see: https://github.com/caddyserver/caddy/issues/6546
 func (rww *ResponseWriterWrapper) ReadFrom(r io.Reader) (n int64, err error) {
 	if rf, ok := rww.ResponseWriter.(io.ReaderFrom); ok {
 		return rf.ReadFrom(r)
 	}
-	return io.Copy(rww.ResponseWriter, r)
+	bufp := readFromBufPool.Get().(*[readFromBufSize]byte)
+	defer readFromBufPool.Put(bufp)
+	return io.CopyBuffer(rww.ResponseWriter, r, bufp[:])
 }
 
 // Unwrap returns the underlying ResponseWriter, necessary for
