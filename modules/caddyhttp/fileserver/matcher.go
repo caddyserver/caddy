@@ -459,8 +459,9 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 		if runtime.GOOS == "windows" {
 			globResults = []string{fullPattern} // precious Windows
 		} else if !strings.ContainsAny(fullPattern, `*?[\`) && !strings.ContainsAny(afterSplit, `*?[\`) {
-			// fs.Glob would stat a literal path, and each policy stats its candidates anyway;
-			// an escaped remainder must go through it to reach the unescaped literal fallback
+			// Without glob characters, fs.Glob only stats the path, which each policy
+			// does again anyway. Glob characters in the remainder were escaped, so that
+			// case still needs fs.Glob, which leads to the fallback that unescapes them.
 			globResults = []string{fullPattern}
 		} else {
 			globResults, err = fs.Glob(fileSystem, fullPattern)
