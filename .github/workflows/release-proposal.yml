@@ -109,6 +109,14 @@ jobs:
           COMMIT_HASH: ${{ steps.inputs.outputs.commit_hash }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          if ! git rev-parse --quiet --verify origin/release-proposal-base > /dev/null; then
+            echo "::error::The release-proposal-base branch is missing. Proposals are based on it, see auto-release-pr.yml."
+            echo "To restore it, run:"
+            echo "  git fetch https://github.com/$GITHUB_REPOSITORY.git 5290a16b71febb019331898ca50f903d59f75504"
+            echo "  git push git@github.com:$GITHUB_REPOSITORY.git 5290a16b71febb019331898ca50f903d59f75504:refs/heads/release-proposal-base"
+            exit 1
+          fi
+
           BRANCH_NAME="release_proposal-$VERSION"
 
           # Describe where the commit is relative to the branch this workflow
