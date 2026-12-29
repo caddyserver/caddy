@@ -1,0 +1,21 @@
+name: Release Proposal Tracker
+
+# Release proposals are based on this branch, so this runs for their reviews
+# but not for those of other PRs. The actual workflow is on master, make
+# changes there. This branch has no other files and is never merged.
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request:
+    types: [labeled, unlabeled, synchronize, closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  tracker:
+    uses: caddyserver/caddy/.github/workflows/auto-release-pr.yml@master
+    secrets:
+      MAINTAINER_LOGINS: ${{ secrets.MAINTAINER_LOGINS }}
