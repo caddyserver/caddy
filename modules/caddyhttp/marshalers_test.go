@@ -28,6 +28,9 @@ func TestLoggableTLSConnStateCurve(t *testing.T) {
 	}{
 		{curve: tls.X25519MLKEM768, expected: uint16(4588)},
 		{curve: tls.X25519, expected: uint16(29)},
+		{curve: tls.CurveP256, expected: uint16(23)},
+		{curve: tls.CurveP384, expected: uint16(24)},
+		{curve: tls.CurveP521, expected: uint16(25)},
 		{curve: 0, expected: nil},
 	} {
 		enc := zapcore.NewMapObjectEncoder()

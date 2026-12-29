@@ -66,14 +66,22 @@ func TestTLSPlaceholdersWithoutTLS(t *testing.T) {
 	}
 }
 
-func TestTLSCurvePlaceholderWithoutKeyExchange(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.TLS = &tls.ConnectionState{Version: tls.VersionTLS12}
-	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
-	repl := NewTestReplacer(req)
-	value, known := repl.Get("http.request.tls.curve")
-	if !known || caddy.ToString(value) != "" {
-		t.Fatalf("Get(%q) = %v, %v; want empty, known", "http.request.tls.curve", value, known)
+func TestTLSCurvePlaceholder(t *testing.T) {
+	for curve, expected := range map[tls.CurveID]string{
+		0:                  "", // no key exchange was recorded
+		tls.X25519MLKEM768: "X25519MLKEM768",
+		tls.X25519:         "X25519",
+		tls.CurveP256:      "CurveP256",
+		tls.CurveP384:      "CurveP384",
+		tls.CurveP521:      "CurveP521",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.TLS = &tls.ConnectionState{CurveID: curve}
+		req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
+		value, known := NewTestReplacer(req).Get("http.request.tls.curve")
+		if !known || caddy.ToString(value) != expected {
+			t.Errorf("curve %d: expected %q, got %v (known: %t)", curve, expected, value, known)
+		}
 	}
 }
 
