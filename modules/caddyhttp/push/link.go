@@ -45,7 +45,7 @@ func parseLinkHeader(header string) []linkResource {
 		l := linkResource{params: make(map[string]string)}
 
 		li, ri := strings.Index(link, "<"), strings.Index(link, ">")
-		if li == -1 || ri == -1 {
+		if li == -1 || ri <= li {
 			continue
 		}
 
