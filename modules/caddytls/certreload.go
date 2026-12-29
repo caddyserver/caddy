@@ -16,6 +16,7 @@ package caddytls
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log"
 	"os"
@@ -28,22 +29,41 @@ import (
 
 const defaultCertReloadInterval = 10 * time.Minute
 
-// certFile is a certificate that was loaded from a file, or a pair of files.
-type certFile struct {
-	der  [][]byte // to detect changes
-	hash string   // in the certificate cache
+// loadedCertFile is a certificate that was loaded from a file, or a pair of files.
+type loadedCertFile struct {
+	sum  [sha256.Size]byte // of the file contents, to skip parsing them if unchanged
+	hash string            // of the certificate, in the certificate cache
 }
 
-// eachCertFile calls fn for the certificate files that loader has,
-// with a function to load them. It returns false if loader doesn't
-// load files, or shouldn't load them again.
-func eachCertFile(loader CertificateLoader, fn func(name string, load func() (Certificate, error)) error) (bool, error) {
+// certFile is a certificate file, or a pair of files, that can be loaded repeatedly.
+type certFile struct {
+	name  string
+	read  func() (certData, keyData []byte, err error)
+	parse func(certData, keyData []byte) (Certificate, error)
+}
+
+// eachCertFile calls fn for the certificate files that loader has.
+// It returns false if loader doesn't load files, or shouldn't load
+// them again.
+func eachCertFile(loader CertificateLoader, fn func(certFile) error) (bool, error) {
 	var pairs []CertKeyFilePair
 	var source string
 	readFile := os.ReadFile
 	switch l := loader.(type) {
 	case *FolderLoader:
-		return true, l.walk(fn)
+		return true, l.walk(func(fpath string, readFile func() ([]byte, error)) error {
+			return fn(certFile{
+				name: fpath,
+				read: func() ([]byte, []byte, error) {
+					bundle, err := readFile()
+					return bundle, nil, err
+				},
+				parse: func(bundle, _ []byte) (Certificate, error) {
+					cert, err := tlsCertFromCertAndKeyPEMBundle(bundle)
+					return Certificate{Certificate: cert}, err
+				},
+			})
+		})
 	case *FileLoader:
 		pairs, source = *l, "file"
 	case *StorageLoader:
@@ -55,9 +75,13 @@ func eachCertFile(loader CertificateLoader, fn func(name string, load func() (Ce
 		return false, nil
 	}
 	for i, pair := range pairs {
-		// the same file may be used more than once, with different tags
-		name := fmt.Sprintf("%s (%s %d)", pair.Certificate, source, i)
-		if err := fn(name, func() (Certificate, error) { return pair.load(readFile) }); err != nil {
+		err := fn(certFile{
+			// the same file may be used more than once, with different tags
+			name:  fmt.Sprintf("%s (%s %d)", pair.Certificate, source, i),
+			read:  func() ([]byte, []byte, error) { return pair.read(readFile) },
+			parse: pair.parse,
+		})
+		if err != nil {
 			return true, err
 		}
 	}
@@ -66,10 +90,19 @@ func eachCertFile(loader CertificateLoader, fn func(name string, load func() (Ce
 
 // reloadCertFile loads the certificate of a file. If it is new or has changed,
 // it takes the place of the previous one in the certificate cache.
-func (t *TLS) reloadCertFile(ctx context.Context, name string, load func() (Certificate, error)) (changed bool, err error) {
+func (t *TLS) reloadCertFile(ctx context.Context, file certFile) (changed bool, err error) {
 	// this can block for a long time, for example on a network
 	// drive that went away, so don't hold the lock yet
-	cert, err := load()
+	certData, keyData, err := file.read()
+	if err != nil {
+		return false, err
+	}
+	sum := sha256.Sum256(slices.Concat(certData, keyData))
+	old := t.certFiles[file.name]
+	if old.sum == sum {
+		return false, nil
+	}
+	cert, err := file.parse(certData, keyData)
 	if err != nil {
 		return false, err
 	}
@@ -79,23 +112,19 @@ func (t *TLS) reloadCertFile(ctx context.Context, name string, load func() (Cert
 	if ctx.Err() != nil {
 		return false, ctx.Err() // the app was stopped in the meantime
 	}
-	old := t.certFiles[name]
-	if slices.EqualFunc(old.der, cert.Certificate.Certificate, slices.Equal) {
-		return false, nil
-	}
 	hash, err := t.loadedMagic.CacheUnmanagedTLSCertificate(ctx, cert.Certificate, cert.Tags)
 	if err != nil {
 		return false, fmt.Errorf("caching certificate: %w", err)
 	}
-	t.certFiles[name] = certFile{der: cert.Certificate.Certificate, hash: hash}
+	t.certFiles[file.name] = loadedCertFile{sum: sum, hash: hash}
 	t.loaded[hash] = ""
 
 	// remove the previous certificate, unless another file has the same one
 	if _, ok := t.loaded[old.hash]; !ok || old.hash == hash {
 		return true, nil
 	}
-	for _, file := range t.certFiles {
-		if file.hash == old.hash {
+	for _, other := range t.certFiles {
+		if other.hash == old.hash {
 			return true, nil
 		}
 	}
@@ -143,16 +172,16 @@ func (t *TLS) keepCertFilesReloaded() {
 // kept, so that sites keep working if a drive is temporarily unavailable.
 func (t *TLS) reloadCertFiles(ctx context.Context) {
 	for _, loader := range t.certificateLoaders {
-		_, err := eachCertFile(loader, func(name string, load func() (Certificate, error)) error {
-			changed, err := t.reloadCertFile(ctx, name, load)
+		_, err := eachCertFile(loader, func(file certFile) error {
+			changed, err := t.reloadCertFile(ctx, file)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if err != nil {
 				t.logger.Error("could not reload certificate file; keeping its current certificate, if any",
-					zap.String("file", name), zap.Error(err))
+					zap.String("file", file.name), zap.Error(err))
 			} else if changed {
-				t.logger.Info("reloaded certificate file", zap.String("file", name))
+				t.logger.Info("reloaded certificate file", zap.String("file", file.name))
 			}
 			return nil
 		})

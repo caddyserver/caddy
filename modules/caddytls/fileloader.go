@@ -90,16 +90,25 @@ func (fl FileLoader) LoadCertificates() ([]Certificate, error) {
 }
 
 func (pair CertKeyFilePair) load(readFile func(name string) ([]byte, error)) (Certificate, error) {
-	certData, err := readFile(pair.Certificate)
+	certData, keyData, err := pair.read(readFile)
 	if err != nil {
 		return Certificate{}, err
 	}
-	keyData, err := readFile(pair.Key)
-	if err != nil {
-		return Certificate{}, err
-	}
+	return pair.parse(certData, keyData)
+}
 
+func (pair CertKeyFilePair) read(readFile func(name string) ([]byte, error)) (certData, keyData []byte, err error) {
+	certData, err = readFile(pair.Certificate)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyData, err = readFile(pair.Key)
+	return certData, keyData, err
+}
+
+func (pair CertKeyFilePair) parse(certData, keyData []byte) (Certificate, error) {
 	var cert tls.Certificate
+	var err error
 	switch pair.Format {
 	case "":
 		fallthrough

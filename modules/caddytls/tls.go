@@ -163,7 +163,7 @@ type TLS struct {
 
 	// guards loaded and certFiles once the app is started
 	loadedMu    *sync.Mutex
-	certFiles   map[string]certFile
+	certFiles   map[string]loadedCertFile
 	loadedMagic *certmagic.Config
 }
 
@@ -189,7 +189,7 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	t.serverNames = make(map[string]serverNameRegistration)
 	t.serverNamesMu = new(sync.Mutex)
 	t.loadedMu = new(sync.Mutex)
-	t.certFiles = make(map[string]certFile)
+	t.certFiles = make(map[string]loadedCertFile)
 
 	// set up default DNS module, if any, and make sure it implements all the
 	// common libdns interfaces, since it could be used for a variety of things
@@ -282,9 +282,9 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	certCacheMu.RUnlock()
 	t.loadedMagic = magic
 	for _, loader := range t.certificateLoaders {
-		isFiles, err := eachCertFile(loader, func(name string, load func() (Certificate, error)) error {
-			if _, err := t.reloadCertFile(ctx, name, load); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
+		isFiles, err := eachCertFile(loader, func(file certFile) error {
+			if _, err := t.reloadCertFile(ctx, file); err != nil {
+				return fmt.Errorf("%s: %w", file.name, err)
 			}
 			return nil
 		})
