@@ -1974,17 +1974,7 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 
 	// Get first valid left-most IP address
 	for part := range allValues {
-		// Some proxies may retain the port number, so split if possible
-		host, _, err := net.SplitHostPort(part)
-		if err != nil {
-			host = part
-		}
-
-		// Remove any zone identifier from the IP address
-		host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-		// Parse the IP address
-		ipAddr, err := netip.ParseAddr(host)
+		ipAddr, err := parseClientIPHeaderPart(part)
 		if err != nil {
 			continue
 		}
@@ -1993,6 +1983,21 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 
 	// We didn't find a valid IP
 	return clientIP
+}
+
+// parseClientIPHeaderPart parses one entry of a comma-separated client IP
+// header, like "1.2.3.4" or " [2001:db8::1]:443", ignoring any spaces, brackets,
+// port and zone. Callers skip entries that don't parse and may then use an
+// earlier one, which the client can forge, so this accepts every form that a
+// trusted proxy is likely to write.
+func parseClientIPHeaderPart(part string) (netip.Addr, error) {
+	part = strings.TrimSpace(part)
+	host, _, err := net.SplitHostPort(part)
+	if err != nil {
+		host = strings.Trim(part, "[]") // no port
+	}
+	host, _, _ = strings.Cut(strings.TrimSpace(host), "%") // strip zone
+	return netip.ParseAddr(host)
 }
 
 // strictUntrustedClientIp iterates through the list of client IP headers,
@@ -2004,17 +2009,7 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 		parts := strings.Split(strings.Join(r.Header.Values(headerName), ","), ",")
 
 		for _, part := range slices.Backward(parts) {
-			// Some proxies may retain the port number, so split if possible
-			host, _, err := net.SplitHostPort(part)
-			if err != nil {
-				host = part
-			}
-
-			// Remove any zone identifier from the IP address
-			host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
-
-			// Parse the IP address
-			ipAddr, err := netip.ParseAddr(host)
+			ipAddr, err := parseClientIPHeaderPart(part)
 			if err != nil {
 				continue
 			}
