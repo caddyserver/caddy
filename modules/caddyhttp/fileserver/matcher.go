@@ -446,7 +446,7 @@ func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 			return nil
 		}
 
-		if runtime.GOOS != "windows" {
+		if runtime.GOOS != "windows" && strings.Contains(afterSplit, `\`) {
 			// the remainder isn't globbed, so it must not stay escaped
 			afterSplit = globUnescapeRepl.Replace(afterSplit)
 		}
