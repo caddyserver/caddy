@@ -24,7 +24,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"go.uber.org/zap/zapcore"
 
@@ -722,25 +721,38 @@ func (m SetCookieFilter) Filter(in zapcore.Field) zapcore.Field {
 }
 
 func (m SetCookieFilter) filterLine(line string) (string, bool) {
-	cookie, err := http.ParseSetCookie(line)
-	if err != nil {
+	// Don't use http.ParseSetCookie, since it rejects some values that browsers
+	// accept, like JSON, which would then be logged unfiltered.
+	pair, _, _ := strings.Cut(line, ";")
+	name, value, ok := strings.Cut(pair, "=")
+	if !ok {
 		return line, true
 	}
 
+	// find the value, without any spaces and quotes around it
+	value = strings.TrimLeft(value, " \t")
+	start := len(pair) - len(value)
+	value = strings.TrimRight(value, " \t")
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+		start++
+	}
+	before, after := line[:start], line[start+len(value):]
+
 	for _, a := range m.Actions {
-		if cookie.Name != a.Name {
+		if strings.TrimSpace(name) != a.Name {
 			continue
 		}
 
 		switch a.Type {
 		case replaceAction:
-			return replaceSetCookieValue(line, cookie, a.Value), true
+			return before + a.Value + after, true
 
 		case hashAction:
 			// A Set-Cookie-based deletion may still have an empty value
 			// (for example with Max-Age=0). As with the existing hash filter,
 			// hashing an empty value yields the SHA-256 prefix "e3b0c442".
-			return replaceSetCookieValue(line, cookie, hash(cookie.Value)), true
+			return before + hash(value) + after, true
 
 		case deleteAction:
 			return "", false
@@ -748,48 +760,6 @@ func (m SetCookieFilter) filterLine(line string) (string, bool) {
 	}
 
 	return line, true
-}
-
-// replaceSetCookieValue keeps the original Set-Cookie suffix verbatim and only
-// swaps out the leading cookie value after ParseSetCookie has identified it.
-func replaceSetCookieValue(line string, cookie *http.Cookie, newValue string) string {
-	// Only operate on the first Set-Cookie segment: "name=value".
-	headEnd := strings.IndexByte(line, ';')
-	if headEnd == -1 {
-		headEnd = len(line)
-	}
-
-	head := line[:headEnd]
-	eq := strings.IndexByte(head, '=')
-	if eq == -1 {
-		return line
-	}
-
-	name := strings.TrimSpace(head[:eq])
-	if name != cookie.Name {
-		return line
-	}
-
-	// Preserve the original spacing around the value so the logged header stays
-	// as close as possible to the original input.
-	rawValue := head[eq+1:]
-	trimmedValue := strings.TrimSpace(rawValue)
-	leadingWhitespaceLen := len(rawValue) - len(strings.TrimLeftFunc(rawValue, unicode.IsSpace))
-	trailingWhitespaceLen := len(rawValue) - len(strings.TrimRightFunc(rawValue, unicode.IsSpace))
-
-	replacement := newValue
-	// If the original cookie value was quoted, keep the replacement quoted too.
-	if cookie.Quoted && len(trimmedValue) >= 2 && trimmedValue[0] == '"' && trimmedValue[len(trimmedValue)-1] == '"' {
-		replacement = `"` + newValue + `"`
-	}
-
-	// Rebuild only the first "name=value" pair and keep the attribute suffix
-	// byte-for-byte unchanged.
-	return line[:eq+1] +
-		rawValue[:leadingWhitespaceLen] +
-		replacement +
-		rawValue[len(rawValue)-trailingWhitespaceLen:] +
-		line[headEnd:]
 }
 
 // RegexpFilter is a Caddy log field filter that
