@@ -1021,3 +1021,135 @@ func TestWeightedRoundRobinPolicyAvailableWeights(t *testing.T) {
 		t.Fatalf("Expected a 1:3 distribution among available hosts, got %v", counts)
 	}
 }
+
+func TestHashSelectionForwardsResponseWriterToFallback(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	cookieFallback := caddyconfig.JSONModuleObject(CookieHashSelection{
+		FallbackRaw: caddyconfig.JSONModuleObject(FirstSelection{}, "policy", "first", nil),
+	}, "policy", "cookie", nil)
+
+	queryPolicy := &QueryHashSelection{
+		Key:         "shard",
+		FallbackRaw: cookieFallback,
+	}
+	if err := queryPolicy.Provision(ctx); err != nil {
+		t.Fatalf("provisioning QueryHashSelection: %v", err)
+	}
+
+	headerPolicy := &HeaderHashSelection{
+		Field:       "X-Tenant",
+		FallbackRaw: cookieFallback,
+	}
+	if err := headerPolicy.Provision(ctx); err != nil {
+		t.Fatalf("provisioning HeaderHashSelection: %v", err)
+	}
+
+	nestedPolicy := &HeaderHashSelection{
+		Field: "X-Tenant",
+		FallbackRaw: caddyconfig.JSONModuleObject(QueryHashSelection{
+			Key:         "shard",
+			FallbackRaw: cookieFallback,
+		}, "policy", "query", nil),
+	}
+	if err := nestedPolicy.Provision(ctx); err != nil {
+		t.Fatalf("provisioning nested HeaderHashSelection: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		selector   Selector
+		target     string
+		headers    map[string]string
+		allDown    bool
+		wantCookie bool
+	}{
+		{
+			name:       "query missing falls back to cookie",
+			selector:   queryPolicy,
+			target:     "/test",
+			wantCookie: true,
+		},
+		{
+			name:       "query empty falls back to cookie",
+			selector:   queryPolicy,
+			target:     "/test?shard=",
+			wantCookie: true,
+		},
+		{
+			name:       "query present hashes without cookie fallback",
+			selector:   queryPolicy,
+			target:     "/test?shard=alpha",
+			wantCookie: false,
+		},
+		{
+			name:       "header missing falls back to cookie",
+			selector:   headerPolicy,
+			target:     "/test",
+			wantCookie: true,
+		},
+		{
+			name:       "header present hashes without cookie fallback",
+			selector:   headerPolicy,
+			target:     "/test",
+			headers:    map[string]string{"X-Tenant": "acme"},
+			wantCookie: false,
+		},
+		{
+			name:       "nested header to query to cookie forwards writer",
+			selector:   nestedPolicy,
+			target:     "/test",
+			wantCookie: true,
+		},
+		{
+			name:       "fallback sets no cookie when all upstreams unavailable",
+			selector:   headerPolicy,
+			target:     "/test",
+			allDown:    true,
+			wantCookie: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool()
+			if tc.allDown {
+				for _, u := range pool {
+					u.setHealthy(false)
+				}
+			}
+
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+
+			got := tc.selector.Select(pool, req, rec)
+			cookies := rec.Result().Cookies()
+
+			if tc.allDown {
+				if got != nil {
+					t.Fatalf("expected nil upstream when all are unhealthy, got %v", got)
+				}
+				if len(cookies) != 0 {
+					t.Fatalf("expected no cookies when no upstream is available, got %d", len(cookies))
+				}
+				return
+			}
+
+			if got == nil {
+				t.Fatal("expected an available upstream, got nil")
+			}
+			if tc.wantCookie {
+				if got != pool[0] {
+					t.Errorf("expected fallback first upstream %s, got %s", pool[0], got)
+				}
+				if len(cookies) != 1 || cookies[0].Name != "lb" {
+					t.Fatalf("expected one 'lb' cookie to be set, got %v", cookies)
+				}
+			} else if len(cookies) != 0 {
+				t.Fatalf("expected no cookie to be set, got %v", cookies)
+			}
+		})
+	}
+}
