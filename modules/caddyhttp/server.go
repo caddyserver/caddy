@@ -1985,26 +1985,18 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 	return clientIP
 }
 
-// parseClientIPHeaderPart parses one comma-separated element of a client
-// IP header such as X-Forwarded-For. Surrounding whitespace is trimmed
-// first, since elements after the first are usually preceded by a space
-// and net.SplitHostPort does not recognize a bracketed IPv6 address with
-// a port (e.g. " [2001:db8::1]:443") when it does not start with '['.
-// Some proxies retain the port number, and IPv6 addresses may also be
-// bracketed without one, so both forms are accepted.
+// parseClientIPHeaderPart parses one entry of a comma-separated client IP
+// header, like "1.2.3.4" or " [2001:db8::1]:443", ignoring any spaces, brackets,
+// port and zone. Callers skip entries that don't parse and may then use an
+// earlier one, which the client can forge, so this accepts every form that a
+// trusted proxy is likely to write.
 func parseClientIPHeaderPart(part string) (netip.Addr, error) {
 	part = strings.TrimSpace(part)
 	host, _, err := net.SplitHostPort(part)
 	if err != nil {
-		host = part
-		if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
-			host = host[1 : len(host)-1]
-		}
+		host = strings.Trim(part, "[]") // no port
 	}
-
-	// Remove any zone identifier from the IP address
-	host, _, _ = strings.Cut(host, "%")
-
+	host, _, _ = strings.Cut(strings.TrimSpace(host), "%")
 	return netip.ParseAddr(host)
 }
 

@@ -2043,6 +2043,7 @@ func TestServer_FullyReadRequestBodyPreservesHTTP1Connection(t *testing.T) {
 
 func TestServer_DetermineTrustedProxy_BracketedIPv6(t *testing.T) {
 	localPrivatePrefix, _ := netip.ParsePrefix("10.0.0.0/8")
+	localPrivateIPv6Prefix, _ := netip.ParsePrefix("fd00::/8")
 
 	for _, tc := range []struct {
 		xff        string
@@ -2056,10 +2057,15 @@ func TestServer_DetermineTrustedProxy_BracketedIPv6(t *testing.T) {
 		{xff: " [2001:db8::1]:5678, 1.1.1.1", strict: 0, expectedIP: "2001:db8::1"},
 		{xff: "[2001:db8::1], 1.1.1.1", strict: 0, expectedIP: "2001:db8::1"},
 		{xff: "1.1.1.1, [fe80::1%eth0]:5678", strict: 1, expectedIP: "fe80::1"},
+		// trusted proxies are skipped
+		{xff: "1.1.1.1, [2001:db8::1]:5678, [fd00::1]:443, [fd00::2]", strict: 1, expectedIP: "2001:db8::1"},
+		// invalid entries are too
+		{xff: "[2001:db8::1]:5678, [], :, [", strict: 1, expectedIP: "2001:db8::1"},
+		{xff: "1.1.1.1, 2.2.2.2 :5678", strict: 1, expectedIP: "2.2.2.2"},
 	} {
 		server := &Server{
 			trustedProxies: &StaticIPRange{
-				ranges: []netip.Prefix{localPrivatePrefix},
+				ranges: []netip.Prefix{localPrivatePrefix, localPrivateIPv6Prefix},
 			},
 			ClientIPHeaders:      []string{"X-Forwarded-For"},
 			TrustedProxiesStrict: tc.strict,
