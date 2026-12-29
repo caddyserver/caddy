@@ -19,7 +19,7 @@ import (
 	"io"
 )
 
-// maxStderr limits how much of the responder's stderr is kept for logging.
+// maxStderr is how many bytes of the responder's stderr are kept for logging.
 const maxStderr = 64 << 10
 
 type streamReader struct {
@@ -27,8 +27,7 @@ type streamReader struct {
 	rec    record
 	stderr bytes.Buffer
 
-	// stderrDropped counts stderr bytes discarded beyond maxStderr.
-	stderrDropped int64
+	stderrDropped int // number of bytes that were removed from stderr
 }
 
 func (w *streamReader) Read(p []byte) (n int, err error) {
@@ -38,21 +37,21 @@ func (w *streamReader) Read(p []byte) (n int, err error) {
 			return 0, err
 		}
 
-		// standard error output; it is only kept if it will be logged
+		// standard error output
 		if w.rec.h.Type == Stderr {
-			if w.c.stderr {
-				room := max(maxStderr-int64(w.stderr.Len()), 0)
-				if _, err = io.Copy(&w.stderr, io.LimitReader(&w.rec, room)); err != nil {
+			if !w.c.stderr {
+				if _, err = io.Copy(io.Discard, &w.rec); err != nil {
 					return 0, err
 				}
+				continue
 			}
-			var n int64
-			n, err = io.Copy(io.Discard, &w.rec)
-			if w.c.stderr {
-				w.stderrDropped += n
-			}
-			if err != nil {
+			if _, err = io.Copy(&w.stderr, &w.rec); err != nil {
 				return 0, err
+			}
+			// only keep the end, as a fatal error usually comes last
+			if extra := w.stderr.Len() - maxStderr; extra > 0 {
+				w.stderr.Next(extra)
+				w.stderrDropped += extra
 			}
 		}
 	}

@@ -29,7 +29,8 @@ func TestStderrIsBounded(t *testing.T) {
 	for range chunks {
 		records = append(records, fcgiRecord{recType: Stderr, content: strings.Repeat("E", chunk)})
 	}
-	records = append(records, stdout(""))
+	const last = "PHP Fatal error"
+	records = append(records, fcgiRecord{recType: Stderr, content: last}, stdout(""))
 
 	t.Run("captured", func(t *testing.T) {
 		addr, closed := fcgiResponder(t, sendRecords(records...))
@@ -46,11 +47,12 @@ func TestStderrIsBounded(t *testing.T) {
 			t.Fatalf("got %d stderr log entries, want 1", len(entries))
 		}
 		fields := entries[0].ContextMap()
-		if n := len(fields["body"].(string)); n != maxStderr {
-			t.Errorf("logged %d stderr bytes, want %d", n, maxStderr)
+		logged := fields["body"].(string)
+		if len(logged) != maxStderr || !strings.HasSuffix(logged, last) {
+			t.Errorf("logged %d stderr bytes ending with %q, want the last %d", len(logged), logged[len(logged)-len(last):], maxStderr)
 		}
-		if n := fields["dropped_bytes"]; n != int64(chunks*chunk-maxStderr) {
-			t.Errorf("dropped_bytes = %v, want %d", n, chunks*chunk-maxStderr)
+		if n, want := fields["dropped_bytes"], int64(chunks*chunk+len(last)-maxStderr); n != want {
+			t.Errorf("dropped_bytes = %v, want %d", n, want)
 		}
 	})
 

@@ -231,7 +231,7 @@ func (f clientCloser) Close() error {
 	if c := f.logger.Check(logLevel, "stderr"); c != nil {
 		fields := []zap.Field{zap.ByteString("body", stderr)}
 		if f.r.stderrDropped > 0 {
-			fields = append(fields, zap.Int64("dropped_bytes", f.r.stderrDropped))
+			fields = append(fields, zap.Int("dropped_bytes", f.r.stderrDropped))
 		}
 		c.Write(fields...)
 	}
