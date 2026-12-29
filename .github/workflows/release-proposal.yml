@@ -149,25 +149,19 @@ jobs:
           # an expression, since commit subjects are untrusted.
           printf '%s\n' "$COMMITS" > "$RUNNER_TEMP/changelog.md"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Proposals are based on the release-proposals branch, which is master
-          # plus a commit with the approval tracker workflow. Having the tracker
-          # only there keeps it from running for reviews of other PRs, which
-          # would need another workflow approval for PRs from forks.
-          PROPOSALS="$RUNNER_TEMP/release-proposals"
-          git worktree add -B release-proposals "$PROPOSALS" origin/release-proposals
-          git -C "$PROPOSALS" rebase origin/master
-          git -C "$PROPOSALS" push --force-with-lease origin release-proposals
-
           # Create an empty commit for the PR. The Target-Commit trailer is the
           # source of truth for what was approved: the release workflow reads it
           # from the proposal's head commit, and only counts approvals of that
           # head commit, so it can't be changed after approval.
-          git -C "$PROPOSALS" checkout -b "$BRANCH_NAME"
-          git -C "$PROPOSALS" commit --allow-empty -m "Release proposal for $VERSION" -m "Target-Commit: $COMMIT_HASH"
-          git -C "$PROPOSALS" push origin "$BRANCH_NAME"
+          #
+          # The PR is based on the release-proposals branch, whose only file is
+          # the workflow which calls the approval tracker (auto-release-pr.yml).
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          PROPOSAL="$RUNNER_TEMP/proposal"
+          git worktree add -b "$BRANCH_NAME" "$PROPOSAL" origin/release-proposals
+          git -C "$PROPOSAL" commit --allow-empty -m "Release proposal for $VERSION" -m "Target-Commit: $COMMIT_HASH"
+          git -C "$PROPOSAL" push origin "$BRANCH_NAME"
 
           echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
 
