@@ -62,6 +62,18 @@ func TestParseLinkHeader(t *testing.T) {
 			expectedResources: []linkResource{},
 		},
 		{
+			header:            "><",
+			expectedResources: []linkResource{},
+		},
+		{
+			header:            ">foo<",
+			expectedResources: []linkResource{},
+		},
+		{
+			header:            ">/resource<; as=script",
+			expectedResources: []linkResource{},
+		},
+		{
 			header:            ",",
 			expectedResources: []linkResource{},
 		},
