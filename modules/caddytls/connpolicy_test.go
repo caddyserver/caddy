@@ -18,8 +18,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
@@ -613,4 +617,59 @@ func TestConnectionPolicySupportedCurves(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubHandshakeContext struct {
+	fn func(*tls.ClientHelloInfo) (context.Context, error)
+}
+
+func (s stubHandshakeContext) HandshakeContext(hello *tls.ClientHelloInfo) (context.Context, error) {
+	return s.fn(hello)
+}
+
+func TestConnectionPolicyHandshakeContextConcurrentRace(t *testing.T) {
+	ctx, err := caddy.ProvisionContext(&caddy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctx.App("tls"); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("boom-handshake-context")
+	policy := &ConnectionPolicy{
+		handshakeContext: stubHandshakeContext{
+			fn: func(hello *tls.ClientHelloInfo) (context.Context, error) {
+				if hello.ServerName == "fail.example" {
+					return context.Background(), sentinel
+				}
+				return context.Background(), nil
+			},
+		},
+	}
+	if err := policy.buildStandardTLSConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for range 50 {
+				name := "fail.example"
+				if i%2 == 0 {
+					name = "ok.example"
+				}
+				c1, c2 := net.Pipe()
+				_, err := policy.TLSConfig.GetCertificate(&tls.ClientHelloInfo{ServerName: name, Conn: c1})
+				_ = c1.Close()
+				_ = c2.Close()
+				if name == "fail.example" && (err == nil || !strings.Contains(err.Error(), sentinel.Error())) {
+					t.Errorf("expected error containing %q, got %v", sentinel, err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

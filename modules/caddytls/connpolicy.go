@@ -361,9 +361,10 @@ func (p *ConnectionPolicy) buildStandardTLSConfig(ctx caddy.Context) error {
 			// to modify the context before passing it into CertMagic's GetCertificate
 			ctx := hello.Context()
 			if p.handshakeContext != nil {
-				ctx, err = p.handshakeContext.HandshakeContext(hello)
-				if err != nil {
-					return nil, fmt.Errorf("handshake context: %v", err)
+				var hcErr error
+				ctx, hcErr = p.handshakeContext.HandshakeContext(hello)
+				if hcErr != nil {
+					return nil, fmt.Errorf("handshake context: %v", hcErr)
 				}
 			}
 
