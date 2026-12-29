@@ -109,11 +109,15 @@ jobs:
           COMMIT_HASH: ${{ steps.inputs.outputs.commit_hash }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          if ! git rev-parse --quiet --verify origin/release-proposal-base > /dev/null; then
-            echo "::error::The release-proposal-base branch is missing. Proposals are based on it, see auto-release-pr.yml."
-            echo "To restore it, run:"
-            echo "  git fetch https://github.com/$GITHUB_REPOSITORY.git 5290a16b71febb019331898ca50f903d59f75504"
-            echo "  git push git@github.com:$GITHUB_REPOSITORY.git 5290a16b71febb019331898ca50f903d59f75504:refs/heads/release-proposal-base"
+          # Proposals are based on the release-proposal-base branch, whose only file
+          # is the workflow which calls the approval tracker (auto-release-pr.yml).
+          # It's pinned, so update this if that branch is changed.
+          BASE_COMMIT=c36a1c3a518a2534626afdc8e9352f033ceaea06
+          if [ "$(git rev-parse --quiet --verify origin/release-proposal-base)" != "$BASE_COMMIT" ]; then
+            echo "::error::The release-proposal-base branch is missing or was changed, it should be at $BASE_COMMIT."
+            echo "If it's missing, restore it with:"
+            echo "  git fetch https://github.com/$GITHUB_REPOSITORY.git $BASE_COMMIT"
+            echo "  git push git@github.com:$GITHUB_REPOSITORY.git $BASE_COMMIT:refs/heads/release-proposal-base"
             exit 1
           fi
 
@@ -161,13 +165,10 @@ jobs:
           # source of truth for what was approved: the release workflow reads it
           # from the proposal's head commit, and only counts approvals of that
           # head commit, so it can't be changed after approval.
-          #
-          # The PR is based on the release-proposal-base branch, whose only file is
-          # the workflow which calls the approval tracker (auto-release-pr.yml).
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           PROPOSAL="$RUNNER_TEMP/proposal"
-          git worktree add -b "$BRANCH_NAME" "$PROPOSAL" origin/release-proposal-base
+          git worktree add -b "$BRANCH_NAME" "$PROPOSAL" "$BASE_COMMIT"
           git -C "$PROPOSAL" commit --allow-empty -m "Release proposal for $VERSION" -m "Target-Commit: $COMMIT_HASH"
           git -C "$PROPOSAL" push origin "$BRANCH_NAME"
 
