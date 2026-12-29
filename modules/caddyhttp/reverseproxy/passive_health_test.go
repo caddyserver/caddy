@@ -20,6 +20,9 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type recordCB struct {
@@ -429,5 +432,28 @@ func TestDynamicUpstreamMaxRequestsFromUnhealthyRequestCount(t *testing.T) {
 	_ = u.Host.countRequest(1)
 	if !u.Full() {
 		t.Error("upstream should be full at UnhealthyRequestCount concurrent requests")
+	}
+}
+
+// TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil verifies that
+// countFailure logs errors using the passive health check logger instead of
+// dereferencing a nil Active health check logger.
+func TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil(t *testing.T) {
+	resetDynamicHosts()
+	h, cancel := newPassiveHandler(t, 1, time.Millisecond)
+	defer cancel()
+	core, logs := observer.New(zapcore.ErrorLevel)
+	h.HealthChecks.Passive.logger = zap.New(core)
+
+	u, cleanup := provisionedStaticUpstream(t, h, "10.9.0.1:80")
+	defer cleanup()
+
+	// Drive fails negative so countFail(1) returns an error and triggers logging.
+	u.Host.fails.Store(-2)
+	h.countFailure(u)
+
+	entries := logs.FilterMessage("could not count failure").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 'could not count failure' log entry, got %d", len(entries))
 	}
 }
