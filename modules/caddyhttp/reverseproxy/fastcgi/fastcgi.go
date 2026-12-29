@@ -88,7 +88,8 @@ type Transport struct {
 
 	// Capture and log any messages sent by the upstream on stderr. Logs at WARN
 	// level by default. If the response has a 4xx or 5xx status ERROR level will
-	// be used instead.
+	// be used instead. If there is more than 64 KiB for a response, only the end
+	// is logged, and the size of the rest as dropped_bytes.
 	CaptureStderr bool `json:"capture_stderr,omitempty"`
 
 	serverSoftware string
