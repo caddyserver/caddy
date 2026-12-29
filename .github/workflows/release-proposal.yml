@@ -109,9 +109,7 @@ jobs:
           COMMIT_HASH: ${{ steps.inputs.outputs.commit_hash }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          # Create a new branch for the release proposal
           BRANCH_NAME="release_proposal-$VERSION"
-          git checkout -b "$BRANCH_NAME"
 
           # Describe where the commit is relative to the branch this workflow
           # was run from. The commit may be on a maintenance branch (e.g. 2.11)
@@ -151,16 +149,25 @@ jobs:
           # an expression, since commit subjects are untrusted.
           printf '%s\n' "$COMMITS" > "$RUNNER_TEMP/changelog.md"
 
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Proposals are based on the release-proposals branch, which is master
+          # plus a commit with the approval tracker workflow. Having the tracker
+          # only there keeps it from running for reviews of other PRs, which
+          # would need another workflow approval for PRs from forks.
+          PROPOSALS="$RUNNER_TEMP/release-proposals"
+          git worktree add -B release-proposals "$PROPOSALS" origin/release-proposals
+          git -C "$PROPOSALS" rebase origin/master
+          git -C "$PROPOSALS" push --force-with-lease origin release-proposals
+
           # Create an empty commit for the PR. The Target-Commit trailer is the
           # source of truth for what was approved: the release workflow reads it
           # from the proposal's head commit, and only counts approvals of that
           # head commit, so it can't be changed after approval.
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit --allow-empty -m "Release proposal for $VERSION" -m "Target-Commit: $COMMIT_HASH"
-
-          # Push the branch
-          git push origin "$BRANCH_NAME"
+          git -C "$PROPOSALS" checkout -b "$BRANCH_NAME"
+          git -C "$PROPOSALS" commit --allow-empty -m "Release proposal for $VERSION" -m "Target-Commit: $COMMIT_HASH"
+          git -C "$PROPOSALS" push origin "$BRANCH_NAME"
 
           echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
 
@@ -224,7 +231,7 @@ jobs:
               repo: context.repo.repo,
               title: proposalTitle(VERSION),
               head: BRANCH_NAME,
-              base: 'master',
+              base: 'release-proposals',
               body,
               draft: true
             });
