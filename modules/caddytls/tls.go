@@ -114,6 +114,14 @@ type TLS struct {
 	// EXPERIMENTAL. Subject to change.
 	DisableStorageClean bool `json:"disable_storage_clean,omitempty"`
 
+	// How often to check whether manually loaded certificate files
+	// (from `load_files` and `load_folders`, and from `load_storage`
+	// if it has `reload` enabled) have changed, and load them again
+	// if so. If a file is missing or invalid, its current certificate
+	// stays in use. A negative value disables the checks.
+	// Default: 10m
+	CertReloadInterval caddy.Duration `json:"cert_reload_interval,omitempty"`
+
 	// Enable Encrypted ClientHello (ECH). ECH protects the server name
 	// (SNI) and other sensitive parameters of a normally-plaintext TLS
 	// ClientHello during a handshake.
@@ -152,6 +160,11 @@ type TLS struct {
 	// and hashes of manually-loaded certificates
 	// (managing's value is an optional issuer key, for distinction)
 	managing, loaded map[string]string
+
+	// guards loaded and certFiles once the app is started
+	loadedMu    *sync.Mutex
+	certFiles   map[string]certFile
+	loadedMagic *certmagic.Config
 }
 
 // CaddyModule returns the Caddy module information.
@@ -175,6 +188,8 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	t.managing, t.loaded = make(map[string]string), make(map[string]string)
 	t.serverNames = make(map[string]serverNameRegistration)
 	t.serverNamesMu = new(sync.Mutex)
+	t.loadedMu = new(sync.Mutex)
+	t.certFiles = make(map[string]certFile)
 
 	// set up default DNS module, if any, and make sure it implements all the
 	// common libdns interfaces, since it could be used for a variety of things
@@ -265,7 +280,20 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		DisableStorageCheck: t.DisableStorageCheck,
 	})
 	certCacheMu.RUnlock()
+	t.loadedMagic = magic
 	for _, loader := range t.certificateLoaders {
+		isFiles, err := eachCertFile(loader, func(name string, load func() (Certificate, error)) error {
+			if _, err := t.reloadCertFile(ctx, name, load); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("loading certificates: %v", err)
+		}
+		if isFiles {
+			continue
+		}
 		certs, err := loader.LoadCertificates()
 		if err != nil {
 			return fmt.Errorf("loading certificates: %v", err)
@@ -492,6 +520,8 @@ func (t *TLS) Start() error {
 		}(t.bgCtx)
 	}
 
+	t.keepCertFilesReloaded()
+
 	if !t.DisableStorageClean {
 		// start the storage cleaner goroutine and ticker,
 		// which cleans out expired certificates and more
@@ -558,11 +588,13 @@ func (t *TLS) Cleanup() error {
 				}
 			}
 		}
+		t.loadedMu.Lock()
 		for hash := range t.loaded {
-			if _, ok := nextTLSApp.loaded[hash]; !ok {
+			if !nextTLSApp.hasLoaded(hash) {
 				noLongerLoaded = append(noLongerLoaded, hash)
 			}
 		}
+		t.loadedMu.Unlock()
 
 		// remove the certs
 		certCacheMu.RLock()
@@ -938,7 +970,7 @@ func (t *TLS) HasCertificateForSubject(subject string) bool {
 	certCacheMu.RUnlock()
 	for _, cert := range allMatchingCerts {
 		// check if the cert is manually loaded by this config
-		if _, ok := t.loaded[cert.Hash()]; ok {
+		if t.hasLoaded(cert.Hash()) {
 			return true
 		}
 		// check if the cert is automatically managed by this config

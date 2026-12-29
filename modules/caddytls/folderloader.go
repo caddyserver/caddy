@@ -62,10 +62,26 @@ func (fl FolderLoader) Provision(ctx caddy.Context) error {
 // same file.
 func (fl FolderLoader) LoadCertificates() ([]Certificate, error) {
 	var certs []Certificate
+	err := fl.walk(func(fpath string, load func() (Certificate, error)) error {
+		cert, err := load()
+		if err != nil {
+			return fmt.Errorf("%s: %w", fpath, err)
+		}
+		certs = append(certs, cert)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return certs, nil
+}
+
+// walk calls fn for every .pem file, with a function that loads its certificate.
+func (fl FolderLoader) walk(fn func(fpath string, load func() (Certificate, error)) error) error {
 	for _, dir := range fl {
 		root, err := os.OpenRoot(dir)
 		if err != nil {
-			return nil, fmt.Errorf("unable to open root directory %s: %w", dir, err)
+			return fmt.Errorf("unable to open root directory %s: %w", dir, err)
 		}
 		err = filepath.WalkDir(dir, func(fpath string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -83,24 +99,21 @@ func (fl FolderLoader) LoadCertificates() ([]Certificate, error) {
 				return fmt.Errorf("unable to get relative path for %s: %w", fpath, err)
 			}
 
-			bundle, err := root.ReadFile(rel)
-			if err != nil {
-				return err
-			}
-			cert, err := tlsCertFromCertAndKeyPEMBundle(bundle)
-			if err != nil {
-				return fmt.Errorf("%s: %w", fpath, err)
-			}
-
-			certs = append(certs, Certificate{Certificate: cert})
-			return nil
+			return fn(fpath, func() (Certificate, error) {
+				bundle, err := root.ReadFile(rel)
+				if err != nil {
+					return Certificate{}, err
+				}
+				cert, err := tlsCertFromCertAndKeyPEMBundle(bundle)
+				return Certificate{Certificate: cert}, err
+			})
 		})
 		_ = root.Close()
 		if err != nil {
-			return nil, fmt.Errorf("walking certificates directory %s: %w", dir, err)
+			return fmt.Errorf("walking certificates directory %s: %w", dir, err)
 		}
 	}
-	return certs, nil
+	return nil
 }
 
 func tlsCertFromCertAndKeyPEMBundle(bundle []byte) (tls.Certificate, error) {

@@ -15,10 +15,6 @@
 package caddytls
 
 import (
-	"crypto/tls"
-	"fmt"
-	"strings"
-
 	"github.com/caddyserver/certmagic"
 
 	"github.com/caddyserver/caddy/v2"
@@ -34,6 +30,11 @@ type StorageLoader struct {
 	// A list of pairs of certificate and key file names along with their
 	// encoding format so that they can be loaded from storage.
 	Pairs []CertKeyFilePair `json:"pairs,omitempty"`
+
+	// If true, the certificates are loaded again after they change in
+	// storage, like `load_files` does. How often to check is set by the
+	// TLS app's `cert_reload_interval`. Default: false
+	Reload bool `json:"reload,omitempty"`
 
 	// Reference to the globally configured storage module.
 	storage certmagic.Storage
@@ -76,39 +77,17 @@ func (sl *StorageLoader) Provision(ctx caddy.Context) error {
 func (sl StorageLoader) LoadCertificates() ([]Certificate, error) {
 	certs := make([]Certificate, 0, len(sl.Pairs))
 	for _, pair := range sl.Pairs {
-		certData, err := sl.storage.Load(sl.ctx, pair.Certificate)
+		cert, err := pair.load(sl.readFile)
 		if err != nil {
 			return nil, err
 		}
-		keyData, err := sl.storage.Load(sl.ctx, pair.Key)
-		if err != nil {
-			return nil, err
-		}
-
-		var cert tls.Certificate
-		switch pair.Format {
-		case "":
-			fallthrough
-
-		case "pem":
-			// if the start of the key file looks like an encrypted private key,
-			// reject it with a helpful error message
-			if strings.Contains(string(keyData[:40]), "ENCRYPTED") {
-				return nil, fmt.Errorf("encrypted private keys are not supported; please decrypt the key first")
-			}
-
-			cert, err = tls.X509KeyPair(certData, keyData)
-
-		default:
-			return nil, fmt.Errorf("unrecognized certificate/key encoding format: %s", pair.Format)
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		certs = append(certs, Certificate{Certificate: cert, Tags: pair.Tags})
+		certs = append(certs, cert)
 	}
 	return certs, nil
+}
+
+func (sl StorageLoader) readFile(name string) ([]byte, error) {
+	return sl.storage.Load(sl.ctx, name)
 }
 
 // Interface guard
