@@ -462,6 +462,35 @@ func TestPHPFileMatcher(t *testing.T) {
 	}
 }
 
+// The remainder after a split isn't globbed, so glob characters in it must not stay escaped.
+func TestSplitRemainderKeepsGlobCharacters(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.php"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remainders := []string{"/a[b]", "/what?", "/2*3"}
+	if runtime.GOOS != "windows" { // where backslashes are path separators
+		remainders = append(remainders, `/a\b`, `/a\[b`)
+	}
+	for _, want := range remainders {
+		m := &MatchFile{
+			fsmap:     &filesystems.FileSystemMap{},
+			Root:      root,
+			TryFiles:  []string{"{http.request.uri.path}"},
+			SplitPath: []string{".php"},
+		}
+		req := &http.Request{URL: &url.URL{Path: "/index.php" + want}}
+		repl := caddyhttp.NewTestReplacer(req)
+		if matched, err := m.MatchWithError(req); err != nil || !matched {
+			t.Errorf("%s: matched=%t, error=%v", want, matched, err)
+			continue
+		}
+		if got, _ := repl.Get("http.matchers.file.remainder"); got != want {
+			t.Errorf("got remainder %q, want %q", got, want)
+		}
+	}
+}
+
 func TestFirstSplit(t *testing.T) {
 	m := MatchFile{
 		SplitPath: []string{".php"},
@@ -819,7 +848,7 @@ func TestLiteralGlobNameMatchesOnlyAsFallback(t *testing.T) {
 			expectedPath: "/a[b].txt",
 		},
 		{
-			// the remainder isn't globbed, but it is escaped like the rest
+			// the remainder must be unescaped too
 			tryFiles:          []string{"{http.request.uri.path}"},
 			policy:            tryPolicyFirstExistFallback,
 			path:              "/absent.php/a[b]",
