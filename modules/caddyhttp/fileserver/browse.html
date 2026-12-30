@@ -5,9 +5,10 @@
 {{ if $enableCsp -}}
   {{- .RespHeader.Set "Content-Security-Policy" $csp -}}
 {{ end -}}
-{{/* Links to other directories repeat the layout so that it survives navigation.
-     The current directory's breadcrumb is empty, so it keeps the query anyway. */}}{{ $layoutQuery := "" -}}
-{{ with .Layout }}{{ $layoutQuery = print "?layout=" . }}{{ end -}}
+{{- /* Links to other directories keep the chosen layout. The current directory's
+       breadcrumb is an empty link, which already keeps the whole query. */ -}}
+{{ $layoutQuery := "" -}}
+{{ if .Layout }}{{ $layoutQuery = print "?layout=" .Layout }}{{ end -}}
 {{- define "icon"}}
 	{{- if .IsDir}}
 		{{- if .IsSymlink}}
