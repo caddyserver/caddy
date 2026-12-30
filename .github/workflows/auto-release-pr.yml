@@ -1,12 +1,13 @@
 name: Release Proposal Approval Tracker
 
+# This is called by the workflow on the release-proposal-base branch, which release
+# proposals are based on. Reviews of other PRs don't start it that way, which
+# would need another workflow approval for PRs from forks.
 on:
-  pull_request_review:
-    types: [submitted, dismissed]
-  # Release proposals originate in this repository, so the tracker needs
-  # no privileged event for fork PRs.
-  pull_request:
-    types: [labeled, unlabeled, synchronize, closed]
+  workflow_call:
+    secrets:
+      MAINTAINER_LOGINS:
+        required: true
 
 permissions:
   contents: read
