@@ -554,3 +554,34 @@ func BenchmarkResponseWriterWrapperReadFrom(b *testing.B) {
 		}
 	}
 }
+
+// A proxy may write a WebSocket close message while it is still copying.
+func TestHijackedConnConcurrentWrites(t *testing.T) {
+	underlying := newHijackRespWriter()
+	client, server := net.Pipe()
+	underlying.conn = server
+	go io.Copy(io.Discard, client) //nolint:errcheck
+	defer client.Close()
+
+	rec := NewResponseRecorder(underlying, nil, nil)
+	conn, _, err := http.NewResponseController(rec).Hijack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 100 {
+				if _, err := conn.Write([]byte("hello")); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if rec.Size() != 1000 {
+		t.Errorf("Size() = %d, want 1000", rec.Size())
+	}
+}
