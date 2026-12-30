@@ -1218,3 +1218,146 @@ func (c closeRecorder) Close() error {
 	*c.events = append(*c.events, "closed "+c.side)
 	return nil
 }
+
+// extendedConnectRaceWriter tracks whether Write/Flush/SetWriteDeadline are
+// invoked concurrently (as happens when gracefulClose emits a WebSocket close
+// control frame on the reload goroutine alongside copyFromBackend).
+type extendedConnectRaceWriter struct {
+	header          http.Header
+	mu              sync.Mutex
+	activeWriters   int
+	concurrentHit   atomic.Bool
+	writeCalls      atomic.Int32
+	deadlineCalls   atomic.Int32
+	flushed         chan struct{}
+	flushOnce       sync.Once
+	blockFirstWrite chan struct{}
+	firstWriteHit   chan struct{}
+	firstWriteDone  atomic.Bool
+}
+
+func (w *extendedConnectRaceWriter) Header() http.Header { return w.header }
+func (w *extendedConnectRaceWriter) WriteHeader(int)     {}
+
+func (w *extendedConnectRaceWriter) enter() func() {
+	w.mu.Lock()
+	if w.activeWriters > 0 {
+		w.concurrentHit.Store(true)
+	}
+	w.activeWriters++
+	w.mu.Unlock()
+	return func() {
+		w.mu.Lock()
+		w.activeWriters--
+		w.mu.Unlock()
+	}
+}
+
+func (w *extendedConnectRaceWriter) Write(p []byte) (int, error) {
+	w.writeCalls.Add(1)
+	leave := w.enter()
+	defer leave()
+	if w.blockFirstWrite != nil && w.firstWriteDone.CompareAndSwap(false, true) {
+		close(w.firstWriteHit)
+		<-w.blockFirstWrite
+	}
+	return len(p), nil
+}
+
+func (w *extendedConnectRaceWriter) Flush() {
+	leave := w.enter()
+	defer leave()
+	w.flushOnce.Do(func() {
+		if w.flushed != nil {
+			close(w.flushed)
+		}
+	})
+}
+
+func (w *extendedConnectRaceWriter) SetWriteDeadline(time.Time) error {
+	w.deadlineCalls.Add(1)
+	leave := w.enter()
+	defer leave()
+	return nil
+}
+
+func TestExtendedConnectWebsocketSkipsGracefulCloseOnReload(t *testing.T) {
+	frontBodyR, frontBodyW := io.Pipe()
+	defer frontBodyW.Close()
+	backClient, backServer := net.Pipe()
+	defer backClient.Close()
+	defer backServer.Close()
+
+	rw := &extendedConnectRaceWriter{
+		header:          make(http.Header),
+		flushed:         make(chan struct{}),
+		blockFirstWrite: make(chan struct{}),
+		firstWriteHit:   make(chan struct{}),
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/ws", http.NoBody)
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	ctx := context.WithValue(req.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+	ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{
+		"extended_connect_websocket_body": frontBodyR,
+	})
+	req = req.WithContext(ctx)
+
+	resHeader := make(http.Header)
+	resHeader.Set("Upgrade", "websocket")
+	resHeader.Set("Connection", "Upgrade")
+	res := &http.Response{
+		StatusCode: http.StatusSwitchingProtocols,
+		Header:     resHeader,
+		Body:       backClient,
+	}
+
+	ts := newTunnelTracker(caddy.Log(), 0)
+	h := &Handler{
+		logger:        zap.NewNop(),
+		tunnelTracker: ts,
+	}
+	initReverseProxyMetrics(h, prometheus.NewRegistry())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.handleUpgradeResponse(zap.NewNop(), rw, req, res, "upstream:80")
+	}()
+
+	<-rw.flushed
+
+	// Trigger a backend->client write and pause it inside rw.Write so a
+	// concurrent gracefulClose write/deadline would overlap immediately.
+	// Drain backServer concurrently so gracefulClose on the upstream side of
+	// the synchronous net.Pipe does not block waiting for a reader.
+	go func() {
+		_, _ = io.Copy(io.Discard, backServer)
+	}()
+	go func() {
+		_, _ = backServer.Write([]byte("payload"))
+	}()
+	<-rw.firstWriteHit
+
+	if err := ts.cleanupAttachedConnections(); err != nil {
+		t.Fatalf("cleanupAttachedConnections() error = %v", err)
+	}
+	close(rw.blockFirstWrite)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handleUpgradeResponse did not exit after cleanupAttachedConnections")
+	}
+
+	if rw.concurrentHit.Load() {
+		t.Fatal("extended CONNECT ResponseWriter was accessed concurrently during reload cleanup")
+	}
+	if got := rw.deadlineCalls.Load(); got != 0 {
+		t.Fatalf("SetWriteDeadline called %d times on extended CONNECT ResponseWriter, want 0", got)
+	}
+	if got := rw.writeCalls.Load(); got != 1 {
+		t.Fatalf("Write called %d times on extended CONNECT ResponseWriter, want 1 (backend payload only)", got)
+	}
+}

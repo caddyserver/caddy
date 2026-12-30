@@ -242,6 +242,13 @@ func (h *Handler) handleUpgradeResponse(logger *zap.Logger, rw http.ResponseWrit
 	// client side of the proxy. Note that gracefulClose must not capture h,
 	// since the tunnel may outlive the handler instance.
 	gracefulClose := func(conn io.ReadWriteCloser, isClient bool) func(time.Time) error {
+		if _, isExtendedConnect := conn.(extendedConnectReadWriteCloser); isExtendedConnect {
+			// extendedConnectReadWriteCloser wraps the live http.ResponseWriter
+			// (e.g. HTTP/2 or HTTP/3 stream and responseRecorder), which is not
+			// safe for concurrent Write/Flush/SetWriteDeadline alongside
+			// copyFromBackend. Skip the close control frame and rely on Close().
+			return nil
+		}
 		if isWebsocket(req) {
 			return func(deadline time.Time) error {
 				return writeCloseControl(conn, isClient, deadline)
