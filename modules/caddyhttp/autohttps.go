@@ -551,7 +551,8 @@ func (app *App) makeRedirRoute(redirToPort uint, matcherSet MatcherSet) Route {
 	// port externally, so that config parameter is for internal use only;
 	// we also do not append the port if it happens to be the HTTP port as
 	// well, obviously (for example, user defines the HTTP port explicitly
-	// in the list of listen addresses for a server)
+	// in the list of listen addresses for a server), or if it is 0, since
+	// that means the listener has no port (for example, a unix socket)
 	if redirToPort != 0 &&
 		redirToPort != uint(app.httpPort()) &&
 		redirToPort != uint(app.httpsPort()) &&
