@@ -60,6 +60,8 @@ type (
 		isComment       bool   // this token is a # comment spanning to end-of-line
 		precededBySpace bool   // whitespace separated this token from the previous one on the same line
 		continuation    bool   // this token followed a '\'+newline line continuation
+		continued       bool   // this token is a comment ending in a line continuation
+		endLine         int    // line the token ends on, including continued lines, which Line leaves out
 	}
 )
 
@@ -174,20 +176,24 @@ func (l *lexer) next() (bool, error) {
 	var val []rune
 	var comment, quoted, btQuoted, inHeredoc, heredocEscaped, escaped, continueLine bool
 	var heredocMarker string
-	var heredocWord int    // index in val of the first word on the current heredoc line
-	var tokenStartSet bool // whether l.tokenStart has been set for the current token
+	var heredocWord int       // index in val of the first word on the current heredoc line
+	var tokenStartSet bool    // whether l.tokenStart has been set for the current token
+	var commentContinued bool // whether a line continuation precedes the comment
+	escaped, continueLine = l.token.continued, l.token.continued
 
 	// format-mode separator tracking: record how this token was separated from
 	// the previous one. Only maintained when opts.Comments || opts.Raw.
 	formatMode := l.opts.Comments || l.opts.Raw
 	var sawSpace, sawContinuation bool
 
+	var endLine int
 	makeToken := func(quoted rune, trimLast bool) bool {
 		l.token.Text = string(val)
 		l.token.wasQuoted = quoted
 		l.token.heredocMarker = heredocMarker
 		if l.opts.Raw {
 			l.token.raw = l.rawSlice(trimLast)
+			l.token.endLine = endLine
 		}
 		tokenStartSet = false
 		return true
@@ -239,6 +245,7 @@ func (l *lexer) next() (bool, error) {
 			}
 			return false, err
 		}
+		endLine = l.line + l.skippedLines
 		previous := l.lastRune
 		l.lastRune = ch
 
@@ -304,9 +311,15 @@ func (l *lexer) next() (bool, error) {
 			continue
 		}
 
+		// in a comment, only a backslash at the very end continues the line,
+		// so that a directive's arguments can be commented out one by one
+		if comment && ch != '\n' && ch != '\r' {
+			escaped = commentContinued || (ch == '\\' && (previous == ' ' || previous == '\t'))
+		}
+
 		// track whether we found an escape '\' for the next
 		// iteration to be contextually aware
-		if !escaped && !btQuoted && ch == '\\' {
+		if !escaped && !btQuoted && !comment && ch == '\\' {
 			// a leading backslash starts a new token (e.g. \<<marker)
 			if len(val) == 0 {
 				l.token = Token{Line: l.line}
@@ -407,10 +420,14 @@ func (l *lexer) next() (bool, error) {
 		// in other words, preceded by space or newline
 		if ch == '#' && len(val) == 0 {
 			comment = true
+			commentContinued = escaped
 			if l.opts.Comments {
 				// begin a comment token; record its start for raw capture
-				l.tokenStart = l.pos - l.lastSize
-				tokenStartSet = true
+				// (already set if a backslash precedes the comment)
+				if !tokenStartSet {
+					l.tokenStart = l.pos - l.lastSize
+					tokenStartSet = true
+				}
 				l.token = Token{Line: l.line, isComment: true}
 				if formatMode {
 					l.token.precededBySpace = sawSpace
@@ -428,6 +445,7 @@ func (l *lexer) next() (bool, error) {
 						return false, err
 					}
 					l.token.isComment = true
+					l.token.continued = escaped
 					return makeToken(0, false), nil
 				}
 				val = append(val, ch)
@@ -597,6 +615,8 @@ func (t Token) Clone() Token {
 		isComment:       t.isComment,
 		precededBySpace: t.precededBySpace,
 		continuation:    t.continuation,
+		continued:       t.continued,
+		endLine:         t.endLine,
 	}
 }
 

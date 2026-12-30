@@ -16,6 +16,7 @@ package caddyfile
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -886,6 +887,39 @@ func TestIsHeredocMarker(t *testing.T) {
 	} {
 		if got := isHeredocMarker(tc.marker); got != tc.want {
 			t.Errorf("Test %d: isHeredocMarker(%.20q) = %v, want %v", i, tc.marker, got, tc.want)
+		}
+	}
+}
+
+func TestLexBackslashInComment(t *testing.T) {
+	for i, tc := range []struct {
+		input, expected string
+	}{
+		{"foo # matches \\d+ only\nbar", "foo|bar"},
+		{"foo # C:\\old\\\nbar", "foo|bar"},
+		{"foo # C:\\old\\\r\nbar", "foo|bar"},
+		{"foo \\\n# one \\\n# two \\\nbar", "foo bar"},
+		{"foo \\\r\n# one \\\r\nbar", "foo bar"},
+		{"foo \\ # note\nbar", "foo bar"},
+	} {
+		for _, opts := range []LexOptions{{}, {Comments: true, Raw: true}} {
+			tokens, err := Lex([]byte(tc.input), "", opts)
+			if err != nil {
+				t.Fatalf("Test %d: %v", i, err)
+			}
+			tokens = slices.DeleteFunc(tokens, func(tk Token) bool { return tk.isComment })
+			actual := tokens[0].Text
+			for j, tk := range tokens[1:] {
+				if isNextOnNewLine(tokens[j], tk) {
+					actual += "|"
+				} else {
+					actual += " "
+				}
+				actual += tk.Text
+			}
+			if actual != tc.expected {
+				t.Errorf("Test %d, options %+v: expected %q, got %q", i, opts, tc.expected, actual)
+			}
 		}
 	}
 }

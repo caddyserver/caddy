@@ -729,10 +729,26 @@ func TestFormatBlankLineCapAfterComment(t *testing.T) {
 }
 
 func TestFormatContinuationHangingIndent(t *testing.T) {
-	in := "route {\n\treverse_proxy \\\n\ta \\\n\tb\n}\n"
-	want := "route {\n\treverse_proxy \\\n\t\ta \\\n\t\tb\n}\n"
+	in := "route {\n\treverse_proxy \\\n\ta \\\n\tb\n\trespond\n}\n"
+	want := "route {\n\treverse_proxy \\\n\t\ta \\\n\t\tb\n\trespond\n}\n"
 	if got := string(Format([]byte(in))); got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestFormatCommentKeepsContinuation(t *testing.T) {
+	for i, tc := range []struct {
+		input, expected string
+	}{
+		{"x {\n\tfoo a \\\n\t# b \\\n# c \\\n\td\n}\n", "x {\n\tfoo a \\\n\t\t# b \\\n\t\t# c \\\n\t\td\n}\n"},
+		{"x {\n\tfoo a  \\ # note\n\tb\n}\n", "x {\n\tfoo a \\ # note\n\t\tb\n}\n"},
+		{"x {\n# foo a \\\n#\tb\nbar\n}\n", "x {\n\t# foo a \\\n\t#\tb\n\tbar\n}\n"},
+		{"x {\n# note \\\nbar\n}\n", "x {\n\t# note \\\n\tbar\n}\n"},
+		{"x {\n\tfoo a \\\n\t# b \\\n\n}\n", "x {\n\tfoo a \\\n\t\t# b \\\n\n}\n"},
+	} {
+		if actual := string(Format([]byte(tc.input))); actual != tc.expected {
+			t.Errorf("Test %d: expected %q, got %q", i, tc.expected, actual)
+		}
 	}
 }
 
