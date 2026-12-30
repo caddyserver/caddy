@@ -1092,7 +1092,7 @@ func TestIdleTimeoutWriter_ReadFromChunksLargeTransfer(t *testing.T) {
 	assert.Equal(t, 4, counter.calls, "expected 3 full chunks plus a partial tail chunk")
 }
 
-func TestIdleTimeoutWriter_ReadFromReusesLimitedReader(t *testing.T) {
+func TestIdleTimeoutWriter_ReadFromDoesNotNestLimitedReader(t *testing.T) {
 	const size = DefaultMaxWriteChunk * 2
 
 	counter := &readFromCounter{ResponseRecorder: httptest.NewRecorder()}
@@ -1111,10 +1111,12 @@ func TestIdleTimeoutWriter_ReadFromReusesLimitedReader(t *testing.T) {
 	assert.Equal(t, 2, counter.calls, "exact chunk multiple should not make an extra EOF call")
 	assert.LessOrEqual(t, counter.maxCall, DefaultMaxWriteChunk)
 	for _, got := range counter.readers {
-		assert.Same(t, lr, got, "must reuse caller's *io.LimitedReader so net.sendFile can unwrap it")
+		limited, ok := got.(*io.LimitedReader)
+		require.True(t, ok)
+		assert.Same(t, lr.R, limited.R, "must not nest limited readers, or net.sendFile won't find the file")
 	}
 
-	// An error mid-chunk must still restore the unread remainder to lr.N.
+	// An error mid-chunk must still update lr.N to reflect the unread remainder.
 	boom := errors.New("read failed")
 	errLR := &io.LimitedReader{
 		R: io.MultiReader(bytes.NewReader(make([]byte, 100)), iotest.ErrReader(boom)),
