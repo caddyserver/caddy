@@ -16,6 +16,7 @@ package standardstek
 
 import (
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -98,9 +99,10 @@ func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- 
 	for {
 		select {
 		case now := <-s.timer.C:
-			// copy the slice header to avoid races
+			// clone the slice so RotateSTEKs cannot mutate the global backing
+			// array in place while unlocked
 			mutex.RLock()
-			keysCopy := keys
+			keysCopy := slices.Clone(keys)
 			mutex.RUnlock()
 
 			// generate a new key, rotating old ones
@@ -109,6 +111,8 @@ func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- 
 			if err != nil {
 				// TODO: improve this handling
 				s.logger.Error("generating STEK", zap.Error(err))
+				// timer channel is already drained; reset so rotation retries
+				s.timer.Reset(time.Duration(s.stekConfig.RotationInterval))
 				continue
 			}
 
@@ -119,17 +123,20 @@ func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- 
 			lastRotation = now
 			mutex.Unlock()
 
-			// send the updated keys to the service
-			keysChan <- keysCopy
+			// send the updated keys to the service, or exit if stopped
+			select {
+			case keysChan <- keysCopy:
+			case <-doneChan:
+				s.timer.Stop()
+				return
+			}
 
 			// timer channel is already drained, so reset directly (see godoc)
 			s.timer.Reset(time.Duration(s.stekConfig.RotationInterval))
 
 		case <-doneChan:
-			// again, see godocs for why timer is stopped this way
-			if !s.timer.Stop() {
-				<-s.timer.C
-			}
+			// Go 1.23+ guarantees Stop prevents further sends on C without draining
+			s.timer.Stop()
 			return
 		}
 	}

@@ -219,20 +219,25 @@ func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) 
 			if err != nil {
 				// TODO: improve this handling
 				s.logger.Error("loading STEK", zap.Error(err))
+				// timer channel is already drained; reset so rotation retries
+				s.timer.Reset(time.Duration(s.stekConfig.RotationInterval))
 				continue
 			}
 
-			// send the updated keys to the service
-			keysChan <- dstek.Keys
+			// send the updated keys to the service, or exit if stopped
+			select {
+			case keysChan <- dstek.Keys:
+			case <-doneChan:
+				s.timer.Stop()
+				return
+			}
 
 			// timer channel is already drained, so reset directly (see godoc)
 			s.timer.Reset(time.Until(dstek.NextRotation))
 
 		case <-doneChan:
-			// again, see godocs for why timer is stopped this way
-			if !s.timer.Stop() {
-				<-s.timer.C
-			}
+			// Go 1.23+ guarantees Stop prevents further sends on C without draining
+			s.timer.Stop()
 			return
 		}
 	}
