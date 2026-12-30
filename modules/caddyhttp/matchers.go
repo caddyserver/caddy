@@ -309,15 +309,7 @@ func (m MatchHost) Match(r *http.Request) bool {
 
 // MatchWithError returns true if r matches m.
 func (m MatchHost) MatchWithError(r *http.Request) (bool, error) {
-	reqHost, _, err := net.SplitHostPort(r.Host)
-	if err != nil {
-		// OK; probably didn't have a port
-		reqHost = r.Host
-
-		// make sure we strip the brackets from IPv6 addresses
-		reqHost = strings.TrimPrefix(reqHost, "[")
-		reqHost = strings.TrimSuffix(reqHost, "]")
-	}
+	reqHost := hostWithoutPort(r.Host)
 
 	if m.large() {
 		reqHostLower := strings.ToLower(reqHost)
@@ -335,7 +327,6 @@ func (m MatchHost) MatchWithError(r *http.Request) (bool, error) {
 
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-outer:
 	for _, host := range m {
 		// fast path: if matcher is large, we already know we don't have an exact
 		// match, so we're only looking for fuzzy match now, which should be at the
@@ -347,26 +338,38 @@ outer:
 
 		host = repl.ReplaceAll(host, "")
 		if strings.Contains(host, "*") {
-			patternParts := strings.Split(host, ".")
-			incomingParts := strings.Split(reqHost, ".")
-			if len(patternParts) != len(incomingParts) {
-				continue
+			if matchWildcardHost(host, reqHost) {
+				return true, nil
 			}
-			for i := range patternParts {
-				if patternParts[i] == "*" {
-					continue
-				}
-				if !strings.EqualFold(patternParts[i], incomingParts[i]) {
-					continue outer
-				}
-			}
-			return true, nil
 		} else if strings.EqualFold(reqHost, host) {
 			return true, nil
 		}
 	}
 
 	return false, nil
+}
+
+func hostWithoutPort(host string) string {
+	if strings.Contains(host, ":") {
+		if name, _, err := net.SplitHostPort(host); err == nil {
+			return name
+		}
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+}
+
+func matchWildcardHost(pattern, host string) bool {
+	for {
+		patternLabel, patternRest, morePattern := strings.Cut(pattern, ".")
+		hostLabel, hostRest, moreHost := strings.Cut(host, ".")
+		if morePattern != moreHost || (patternLabel != "*" && !strings.EqualFold(patternLabel, hostLabel)) {
+			return false
+		}
+		if !morePattern {
+			return true
+		}
+		pattern, host = patternRest, hostRest
+	}
 }
 
 // CELLibrary produces options that expose this matcher for use in CEL

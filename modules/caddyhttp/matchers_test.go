@@ -134,6 +134,56 @@ func TestHostMatcher(t *testing.T) {
 			expect: true,
 		},
 		{
+			match:  MatchHost{"*"},
+			input:  "localhost",
+			expect: true,
+		},
+		{
+			match:  MatchHost{"*"},
+			input:  "example.com",
+			expect: false,
+		},
+		{
+			match:  MatchHost{"*.example.com"},
+			input:  "api.example.com.",
+			expect: false,
+		},
+		{
+			match:  MatchHost{"*.example.com."},
+			input:  "API.EXAMPLE.COM.:443",
+			expect: true,
+		},
+		{
+			match:  MatchHost{"*.example.com."},
+			input:  "api.example.com",
+			expect: false,
+		},
+		{
+			match:  MatchHost{"api*.*"},
+			input:  "api1.example",
+			expect: false,
+		},
+		{
+			match:  MatchHost{"*.example.com"},
+			input:  "foo.bar.example.com:443",
+			expect: false,
+		},
+		{
+			match:  MatchHost{"*.{env.GO_BENCHMARK_DOMAIN}"},
+			input:  "api.LOCALHOST:443",
+			expect: true,
+		},
+		{
+			match:  MatchHost{"::1"},
+			input:  "[::1]",
+			expect: true,
+		},
+		{
+			match:  MatchHost{"::1"},
+			input:  "[::1]:443",
+			expect: true,
+		},
+		{
 			match:  MatchHost{"example.com"},
 			input:  "example.com:5555",
 			expect: true,
@@ -1571,6 +1621,28 @@ func BenchmarkLargeHostMatcher(b *testing.B) {
 
 	for b.Loop() {
 		matcher.MatchWithError(req)
+	}
+}
+
+func BenchmarkWildcardHostMatcher(b *testing.B) {
+	for _, count := range []int{1, 32, 256} {
+		matcher := make(MatchHost, count)
+		for i := range matcher {
+			matcher[i] = fmt.Sprintf("*.tenant%03d.example.com", i)
+		}
+		if err := matcher.Provision(caddy.Context{}); err != nil {
+			b.Fatal(err)
+		}
+		for _, host := range []string{"api.tenant000.example.com", "api.other.example.com", "api.tenant000.example.com:443"} {
+			b.Run(fmt.Sprintf("%d/%s", count, host), func(b *testing.B) {
+				ctx := context.WithValue(b.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+				req := (&http.Request{Host: host}).WithContext(ctx)
+				b.ReportAllocs()
+				for b.Loop() {
+					matcher.MatchWithError(req)
+				}
+			})
+		}
 	}
 }
 
