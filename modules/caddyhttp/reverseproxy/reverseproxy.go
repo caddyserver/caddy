@@ -195,7 +195,8 @@ type Handler struct {
 	StreamTimeout caddy.Duration `json:"stream_timeout,omitempty"`
 
 	// The size of the buffer used for each direction of streaming
-	// requests such as WebSockets. If zero, the default size is 32 KiB.
+	// requests such as WebSockets. If zero, it adapts to the
+	// traffic: 4 KiB while little data arrives, otherwise 32 KiB.
 	// This only affects upgraded bidirectional streams, not normal
 	// request or response buffering.
 	StreamBufferSize int `json:"stream_buffer_size,omitempty"`

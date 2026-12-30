@@ -475,8 +475,8 @@ func (h Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInter
 		w = mlw
 	}
 
-	buf := streamingBufPool.Get().(*[]byte)
-	defer streamingBufPool.Put(buf)
+	buf := newStreamBuffer(true)
+	defer buf.release()
 
 	var copyLogger *zap.Logger
 	if h.VerboseLogs {
@@ -485,7 +485,7 @@ func (h Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInter
 		copyLogger = zap.NewNop()
 	}
 
-	_, err := h.copyBuffer(w, src, *buf, copyLogger)
+	_, err := h.copyBuffer(w, src, buf, copyLogger)
 	return err
 }
 
@@ -495,14 +495,12 @@ var errWritingDownstream = errors.New("writing")
 
 // copyBuffer returns any write errors or non-EOF read errors, and the amount
 // of bytes written.
-func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *zap.Logger) (int64, error) {
-	if len(buf) == 0 {
-		buf = make([]byte, defaultBufferSize)
-	}
+func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf *streamBuffer, logger *zap.Logger) (int64, error) {
 	var written int64
 	for {
 		logger.Debug("waiting to read from upstream")
-		nr, rerr := src.Read(buf)
+		b := buf.bytes()
+		nr, rerr := src.Read(b)
 		if c := logger.Check(zapcore.DebugLevel, "read from upstream"); c != nil {
 			c.Write(zap.Int("read", nr), zap.Error(rerr))
 		}
@@ -522,7 +520,7 @@ func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *za
 			if c := logger.Check(zapcore.DebugLevel, "writing to downstream"); c != nil {
 				c.Write(zap.Int("read", nr))
 			}
-			nw, werr := dst.Write(buf[:nr])
+			nw, werr := dst.Write(b[:nr])
 			if nw > 0 {
 				written += int64(nw)
 			}
@@ -547,6 +545,7 @@ func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *za
 			}
 			return written, fmt.Errorf("reading: %w", rerr)
 		}
+		buf.adapt(nr)
 	}
 }
 
@@ -955,17 +954,92 @@ func (c switchProtocolCopier) copyToBackend(errc chan<- error) {
 func (c switchProtocolCopier) copy(dst io.Writer, src io.Reader) (int64, error) {
 	if c.bufferSize > 0 {
 		// Expose only Read and Write so io.CopyBuffer uses the configured buffer.
-		return io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, c.buffer())
+		return io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, make([]byte, c.bufferSize))
 	}
-	return io.CopyBuffer(dst, src, c.buffer())
+
+	// This is io.Copy, but it doesn't hold on to a large buffer
+	// while the connection is quiet.
+	buf := newStreamBuffer(false)
+	defer buf.release()
+	var written int64
+	for {
+		b := buf.bytes()
+		nr, rerr := src.Read(b)
+		if nr > 0 {
+			nw, werr := dst.Write(b[:nr])
+			written += int64(nw)
+			if werr != nil {
+				return written, werr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if rerr == io.EOF {
+			return written, nil
+		}
+		if rerr != nil {
+			return written, rerr
+		}
+		buf.adapt(nr)
+	}
 }
 
-func (c switchProtocolCopier) buffer() []byte {
-	size := c.bufferSize
-	if size <= 0 {
-		size = defaultBufferSize
+// streamBuffer is a copy buffer for streams that may be quiet for a long
+// time. It is small while little data arrives, so that many idle streams
+// (WebSockets, server-sent events) don't take much memory, and large while
+// reads fill the small one.
+type streamBuffer struct {
+	small      []byte
+	large      *[]byte // from streamingBufPool; nil while small is in use
+	shortReads int     // in a row, with the large buffer
+}
+
+func newStreamBuffer(large bool) *streamBuffer {
+	b := new(streamBuffer)
+	if large {
+		b.large = streamingBufPool.Get().(*[]byte)
 	}
-	return make([]byte, size)
+	return b
+}
+
+// bytes returns the buffer for the next read.
+func (b *streamBuffer) bytes() []byte {
+	if b.large != nil {
+		return *b.large
+	}
+	if b.small == nil {
+		b.small = make([]byte, smallBufferSize)
+	}
+	return b.small
+}
+
+// adapt chooses the buffer for the next read by the size of the last one.
+// The data of the last read must not be used anymore.
+func (b *streamBuffer) adapt(n int) {
+	switch {
+	case b.large == nil:
+		if n == smallBufferSize {
+			b.large = streamingBufPool.Get().(*[]byte)
+		}
+	case n > smallBufferSize:
+		b.shortReads = 0
+	default:
+		// a single short read is common in the middle of large transfers
+		b.shortReads++
+		if b.shortReads == 2 {
+			b.release()
+		}
+	}
+}
+
+// release returns the large buffer, if any, to the pool.
+func (b *streamBuffer) release() {
+	if b.large != nil {
+		streamingBufPool.Put(b.large)
+		b.large = nil
+	}
+	b.shortReads = 0
 }
 
 var streamingBufPool = sync.Pool{
@@ -981,5 +1055,6 @@ var streamingBufPool = sync.Pool{
 
 const (
 	defaultBufferSize = 32 * 1024
+	smallBufferSize   = 4 * 1024
 	wordSize          = int(unsafe.Sizeof(uintptr(0)))
 )
