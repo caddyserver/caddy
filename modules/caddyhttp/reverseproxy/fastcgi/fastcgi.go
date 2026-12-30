@@ -18,7 +18,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -199,16 +198,18 @@ func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Request:              r,
 		ShouldLogCredentials: logCreds,
 	}
-	// Encode the fields only if something is logged. The client changes env
-	// before that, so log a copy.
+	loggableEnv := loggableEnv{vars: env, logCredentials: logCreds}
+
+	// only encode the fields once something is logged; the client only
+	// does that after sending env, so it's logged as it was sent
 	logger := t.logger.WithLazy(
 		zap.Object("request", loggableReq),
-		zap.Object("env", loggableEnv{vars: maps.Clone(env), logCredentials: logCreds}),
+		zap.Object("env", loggableEnv),
 	)
 	if c := t.logger.Check(zapcore.DebugLevel, "roundtrip"); c != nil {
 		c.Write(
 			zap.String("dial", address),
-			zap.Object("env", loggableEnv{vars: env, logCredentials: logCreds}),
+			zap.Object("env", loggableEnv),
 			zap.Object("request", loggableReq),
 		)
 	}

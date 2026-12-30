@@ -30,10 +30,9 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
-// TestStderrLogShowsOriginalEnv checks that the env is logged as it was built,
-// although it's only encoded once something is logged, and the client changes
-// some variables before that.
-func TestStderrLogShowsOriginalEnv(t *testing.T) {
+// TestStderrLogShowsSentEnv checks that the env is logged as it was sent,
+// including the variables that the client sets.
+func TestStderrLogShowsSentEnv(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -66,8 +65,8 @@ func TestStderrLogShowsOriginalEnv(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
-	if out := logs.String(); !strings.Contains(out, "PHP oops") || !strings.Contains(out, `"CONTENT_LENGTH":""`) {
-		t.Errorf("expected the stderr output and the original env, got: %s", out)
+	if out := logs.String(); !strings.Contains(out, "PHP oops") || !strings.Contains(out, `"CONTENT_LENGTH":"5"`) {
+		t.Errorf("expected the stderr output and the env as it was sent, got: %s", out)
 	}
 }
 
