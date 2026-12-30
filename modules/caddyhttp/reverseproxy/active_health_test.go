@@ -314,3 +314,48 @@ func TestActiveHealthCheckURIPreservesEscapedPathAndQuery(t *testing.T) {
 		})
 	}
 }
+
+type eventRecorder struct{ events []caddy.Event }
+
+func (er *eventRecorder) Handle(_ context.Context, e caddy.Event) error {
+	er.events = append(er.events, e)
+	return nil
+}
+
+func TestActiveHealthEventsIncludeAddr(t *testing.T) {
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+
+	// for unix sockets, the host is only a stand-in
+	const addr = "unix//run/app.sock"
+	host := srv.Listener.Addr().String()
+	h, u, cancel := newActiveHandler(t, addr, "/health", 1)
+	defer cancel()
+	rec := new(eventRecorder)
+	if err := h.events.Subscribe(&caddyevents.Subscription{Handlers: []caddyevents.Handler{rec}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		status int32
+		event  string
+	}{
+		{http.StatusInternalServerError, "unhealthy"},
+		{http.StatusOK, "healthy"},
+	} {
+		status.Store(tc.status)
+		if err := h.doActiveHealthCheck(DialInfo{}, host, addr, u); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.events) != i+1 {
+			t.Fatalf("got %d events, want %d", len(rec.events), i+1)
+		}
+		e := rec.events[i]
+		if e.Name() != tc.event || e.Data["host"] != host || e.Data["addr"] != addr {
+			t.Errorf("got event %s with %v, want %s with host %s and addr %s", e.Name(), e.Data, tc.event, host, addr)
+		}
+	}
+}
