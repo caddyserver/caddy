@@ -466,9 +466,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 
 	// set up upstreams
-	for _, u := range h.Upstreams {
-		h.provisionUpstream(u, false)
-	}
+	h.provisionUpstreams(h.Upstreams, false)
 
 	if h.HealthChecks != nil {
 		// set defaults on passive health checks, if necessary
@@ -831,9 +829,7 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 			}
 		} else {
 			upstreams = dUpstreams
-			for _, dUp := range dUpstreams {
-				h.provisionUpstream(dUp, true)
-			}
+			h.provisionUpstreams(upstreams, true)
 			if c := h.logger.Check(zapcore.DebugLevel, "provisioned dynamic upstreams"); c != nil {
 				c.Write(zap.Int("count", len(dUpstreams)))
 			}
@@ -1753,38 +1749,23 @@ func (h *Handler) directRequest(req *http.Request, di DialInfo) {
 	req.URL.Host = reqHost
 }
 
-func (h Handler) provisionUpstream(upstream *Upstream, dynamic bool) {
-	// create or get the host representation for this upstream;
-	// dynamic upstreams are tracked in a separate map with last-seen
-	// timestamps so their health state persists across requests without
-	// being reference-counted (and thus discarded between requests).
+func (h *Handler) provisionUpstreams(upstreams UpstreamPool, dynamic bool) {
 	if dynamic {
-		upstream.fillDynamicHost()
-	} else {
-		upstream.fillHost()
+		upstreams.fillDynamicHosts()
 	}
 
-	// give it the circuit breaker, if any
-	upstream.cb = h.CB
-
-	// if the passive health checker has a non-zero UnhealthyRequestCount
-	// but the upstream has no MaxRequests set (they are the same thing,
-	// but the passive health checker is a default value for upstreams
-	// without MaxRequests), copy the value into this upstream, since the
-	// value in the upstream (MaxRequests) is what is used during
-	// availability checks
-	if h.HealthChecks != nil &&
-		h.HealthChecks.Passive != nil &&
-		h.HealthChecks.Passive.UnhealthyRequestCount > 0 &&
-		upstream.MaxRequests == 0 {
-		upstream.MaxRequests = h.HealthChecks.Passive.UnhealthyRequestCount
-	}
-
-	// upstreams need independent access to the passive
-	// health check policy because passive health checks
-	// run without access to h.
-	if h.HealthChecks != nil {
-		upstream.healthCheckPolicy = h.HealthChecks.Passive
+	for _, upstream := range upstreams {
+		if !dynamic {
+			upstream.fillHost()
+		}
+		upstream.cb = h.CB
+		if h.HealthChecks != nil {
+			passive := h.HealthChecks.Passive
+			upstream.healthCheckPolicy = passive
+			if passive != nil && passive.UnhealthyRequestCount > 0 && upstream.MaxRequests == 0 {
+				upstream.MaxRequests = passive.UnhealthyRequestCount
+			}
+		}
 	}
 }
 

@@ -142,41 +142,65 @@ func (u *Upstream) fillHost() {
 	u.Host = host
 }
 
-// fillDynamicHost is like fillHost, but stores the host in the separate
-// dynamicHosts map rather than the reference-counted UsagePool. Dynamic
-// hosts are not reference-counted; instead, they are retained as long as
-// they are actively seen and are evicted by a background cleanup goroutine
-// after dynamicHostIdleExpiry of inactivity. This preserves health state
-// (e.g. passive fail counts) across sequential requests.
-func (u *Upstream) fillDynamicHost() {
-	dynamicHostsMu.Lock()
-	entry, ok := dynamicHosts[u.String()]
-	if ok {
-		entry.lastSeen = time.Now()
-		dynamicHosts[u.String()] = entry
-		u.Host = entry.host
-	} else {
-		h := new(Host)
-		dynamicHosts[u.String()] = dynamicHostEntry{host: h, lastSeen: time.Now()}
-		u.Host = h
+func (pool UpstreamPool) fillDynamicHosts() {
+	if len(pool) == 0 {
+		return
 	}
-	dynamicHostsMu.Unlock()
-
-	// ensure the cleanup goroutine is running
 	dynamicHostsCleanerOnce.Do(func() {
 		go func() {
 			for {
 				time.Sleep(dynamicHostCleanupInterval)
-				dynamicHostsMu.Lock()
-				for addr, entry := range dynamicHosts {
-					if time.Since(entry.lastSeen) > dynamicHostIdleExpiry {
-						delete(dynamicHosts, addr)
-					}
-				}
-				dynamicHostsMu.Unlock()
+				expireDynamicHosts(time.Since(dynamicHostEpoch))
 			}
 		}()
 	})
+
+	dynamicHostsMu.RLock()
+	defer dynamicHostsMu.RUnlock()
+	seenAt := time.Since(dynamicHostEpoch)
+	for _, upstream := range pool {
+		addr := upstream.String()
+		entry := dynamicHosts[addr]
+		if entry == nil {
+			dynamicHostsMu.RUnlock()
+			upstream.Host = registerDynamicHost(addr, seenAt)
+			dynamicHostsMu.RLock()
+			continue
+		}
+		entry.markSeen(seenAt)
+		upstream.Host = &entry.host
+	}
+}
+
+func registerDynamicHost(addr string, seenAt time.Duration) *Host {
+	dynamicHostsMu.Lock()
+	defer dynamicHostsMu.Unlock()
+	entry := dynamicHosts[addr]
+	if entry == nil {
+		entry = new(dynamicHostEntry)
+		dynamicHosts[addr] = entry
+	}
+	entry.markSeen(seenAt)
+	return &entry.host
+}
+
+func (entry *dynamicHostEntry) markSeen(seenAt time.Duration) {
+	for {
+		previous := entry.lastSeen.Load()
+		if previous >= int64(seenAt) || entry.lastSeen.CompareAndSwap(previous, int64(seenAt)) {
+			return
+		}
+	}
+}
+
+func expireDynamicHosts(now time.Duration) {
+	dynamicHostsMu.Lock()
+	defer dynamicHostsMu.Unlock()
+	for addr, entry := range dynamicHosts {
+		if now-time.Duration(entry.lastSeen.Load()) > dynamicHostIdleExpiry {
+			delete(dynamicHosts, addr)
+		}
+	}
 }
 
 // Host is the basic, in-memory representation of the state of a remote host.
@@ -323,7 +347,8 @@ var hosts = caddy.NewUsagePool()
 // This preserves health state (e.g. passive fail counts) across requests
 // to the same dynamic backend.
 var (
-	dynamicHosts               = make(map[string]dynamicHostEntry)
+	dynamicHostEpoch           = time.Now()
+	dynamicHosts               = make(map[string]*dynamicHostEntry)
 	dynamicHostsMu             sync.RWMutex
 	dynamicHostsCleanerOnce    sync.Once
 	dynamicHostCleanupInterval = 5 * time.Minute
@@ -333,8 +358,8 @@ var (
 // dynamicHostEntry holds a Host and the last time it was seen
 // in a set of dynamic upstreams returned for a request.
 type dynamicHostEntry struct {
-	host     *Host
-	lastSeen time.Time
+	host     Host
+	lastSeen atomic.Int64
 }
 
 // dialInfoCtxKey is the context key used for the variable that holds
