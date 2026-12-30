@@ -235,6 +235,9 @@ func (i *Intercept) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	i.responseMatchers = make(map[string]caddyhttp.ResponseMatcher)
 
 	d.Next() // consume the directive name
+	if d.NextArg() {
+		return d.Errf("unexpected argument '%s'; options must be in a block", d.Val())
+	}
 	for d.NextBlock(0) {
 		// if the subdirective has an "@" prefix then we
 		// parse it as a response matcher for use with "handle_response"
