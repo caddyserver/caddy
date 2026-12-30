@@ -597,11 +597,36 @@ func (w *IdleTimeoutWriter) Write(p []byte) (int, error) {
 }
 
 func (w *IdleTimeoutWriter) ReadFrom(r io.Reader) (int64, error) {
-	maxChunk := w.maxChunk()
+	maxChunk := int64(w.maxChunk())
+	lr, isLimited := r.(*io.LimitedReader)
+	isLimited = isLimited && lr != nil
+	var excess int64
+	if isLimited {
+		// Reuse the caller's LimitedReader instead of nesting another one,
+		// since net.sendFile / net.spliceFrom only unwrap a single layer.
+		if lr.N <= 0 {
+			return 0, nil
+		}
+		defer func() { lr.N += excess }()
+	} else {
+		lr = &io.LimitedReader{R: r}
+	}
+
 	var total int64
 	for {
+		if isLimited {
+			if lr.N > maxChunk {
+				excess = lr.N - maxChunk
+				lr.N = maxChunk
+			}
+		} else {
+			lr.N = maxChunk
+		}
+
 		w.resetDeadline()
-		n, err := w.ResponseWriterWrapper.ReadFrom(io.LimitReader(r, int64(maxChunk)))
+		n, err := w.ResponseWriterWrapper.ReadFrom(lr)
+		lr.N += excess
+		excess = 0
 		total += n
 		w.Deadline.transferred += n
 		if n > 0 {
@@ -613,7 +638,7 @@ func (w *IdleTimeoutWriter) ReadFrom(r io.Reader) (int64, error) {
 			w.clearDeadline()
 			return total, err
 		}
-		if n < int64(maxChunk) {
+		if n < maxChunk || (isLimited && lr.N <= 0) {
 			w.clearDeadline()
 			return total, nil
 		}
