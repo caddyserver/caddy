@@ -323,6 +323,9 @@ func (er *eventRecorder) Handle(_ context.Context, e caddy.Event) error {
 }
 
 func TestActiveHealthEventsIncludeAddr(t *testing.T) {
+	resetDynamicHosts()
+	defer drainHostsPool()
+
 	var status atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(int(status.Load()))
