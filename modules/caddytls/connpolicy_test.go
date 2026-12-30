@@ -203,6 +203,22 @@ func TestClientAuthenticationUnmarshalCaddyfileWithDirectiveName(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "same-line argument returns an error",
+			args:    args{d: caddyfile.NewTestDispenser(`client_auth require`)},
+			wantErr: true,
+		},
+		{
+			name: "same-line argument before a block returns an error",
+			args: args{
+				d: caddyfile.NewTestDispenser(
+					`client_auth request {
+						trust_pool system
+					}`,
+				),
+			},
+			wantErr: true,
+		},
+		{
 			name: "providing both 'trust_pool' and 'trusted_ca_cert' returns an error",
 			args: args{
 				d: caddyfile.NewTestDispenser(

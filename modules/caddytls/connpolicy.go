@@ -722,8 +722,10 @@ type ClientAuthentication struct {
 // Otherwise, it defaults to `require`. The `verify_if_given` and `require_and_verify` modes
 // need a `trust_pool`; use `trust_pool system` to verify against the system roots.
 func (ca *ClientAuthentication) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
-	for d.NextArg() {
-		// consume any tokens on the same line, if any.
+	d.NextArg() // consume the directive name
+	if d.NextArg() {
+		// ignoring it could leave client auth off, e.g. for 'client_auth require'
+		return d.Errf("client_auth takes no arguments, got '%s'; its options go in a block, for example: mode require", d.Val())
 	}
 	for nesting := d.Nesting(); d.NextBlock(nesting); {
 		subdir := d.Val()
@@ -942,6 +944,9 @@ func (clientauth *ClientAuthentication) ConfigureTLSConfig(cfg *tls.Config) erro
 	// enforce CA verification by adding CA certs to the ClientCAs pool
 	if clientauth.ca != nil {
 		cfg.ClientCAs = clientauth.ca.CertPool()
+		if clientauth.Mode == "require" && len(clientauth.verifiers) == 0 && len(clientauth.TrustedLeafCerts) == 0 {
+			caddy.Log().Named("tls.connection_policy").Warn("client auth mode 'require' accepts any client certificate, even if not signed by a CA in the trust pool; use mode 'require_and_verify' to enforce the trust pool")
+		}
 	}
 
 	// TODO: DEPRECATED: Only here for backwards compatibility.
