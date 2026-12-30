@@ -15,6 +15,7 @@
 package httpcaddyfile
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -1207,6 +1208,17 @@ func detectConflictingSchemes(srv *caddyhttp.Server, serverBlocks []serverBlock,
 	return nil
 }
 
+// joinJSONStringLists joins two non-empty JSON lists of strings. It doesn't
+// decode them, since that is slow if a list grows by one thousands of times.
+func joinJSONStringLists(a, b json.RawMessage) (json.RawMessage, bool) {
+	for _, list := range []json.RawMessage{a, b} {
+		if !bytes.HasPrefix(list, []byte(`["`)) || !bytes.HasSuffix(list, []byte(`"]`)) {
+			return nil, false
+		}
+	}
+	return slices.Concat(a[:len(a)-1], []byte(","), b[1:]), true
+}
+
 // consolidateConnPolicies sorts any catch-all policy to the end, removes empty TLS connection
 // policies, and combines equivalent ones for a cleaner overall output.
 func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.ConnectionPolicies, error) {
@@ -1223,8 +1235,14 @@ func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.Connecti
 				continue
 			}
 
+			// compare the matchers first, without reflection: this runs for
+			// every pair of policies, and there can be thousands of them
+			sameMatchers := maps.EqualFunc(cps[i].MatchersRaw, cps[j].MatchersRaw, func(a, b json.RawMessage) bool {
+				return bytes.Equal(a, b)
+			})
+
 			// if they're exactly equal in every way, just keep one of them
-			if reflect.DeepEqual(cps[i], cps[j]) {
+			if sameMatchers && reflect.DeepEqual(cps[i], cps[j]) {
 				cps = slices.Delete(cps, j, j+1)
 				i--
 				break
@@ -1234,34 +1252,18 @@ func consolidateConnPolicies(cps caddytls.ConnectionPolicies) (caddytls.Connecti
 			// by their matchers, and the matchers are specifically just ServerName ("sni") matchers
 			// (by far the most common), we can combine them into a single policy
 			if i == j-1 && len(cps[i].MatchersRaw) == 1 && len(cps[j].MatchersRaw) == 1 {
-				if iSNIMatcherJSON, ok := cps[i].MatchersRaw["sni"]; ok {
-					if jSNIMatcherJSON, ok := cps[j].MatchersRaw["sni"]; ok {
-						// position of policies and the matcher criteria check out; if settings are
-						// the same, then we can combine the policies; we have to unmarshal and
-						// remarshal the matchers though
-						if cps[i].SettingsEqual(*cps[j]) {
-							var iSNIMatcher caddytls.MatchServerName
-							if err := json.Unmarshal(iSNIMatcherJSON, &iSNIMatcher); err == nil {
-								var jSNIMatcher caddytls.MatchServerName
-								if err := json.Unmarshal(jSNIMatcherJSON, &jSNIMatcher); err == nil {
-									iSNIMatcher = append(iSNIMatcher, jSNIMatcher...)
-									cps[i].MatchersRaw["sni"], err = json.Marshal(iSNIMatcher)
-									if err != nil {
-										return nil, fmt.Errorf("recombining SNI matchers: %v", err)
-									}
-									cps = slices.Delete(cps, j, j+1)
-									i--
-									break
-								}
-							}
-						}
-					}
+				names, ok := joinJSONStringLists(cps[i].MatchersRaw["sni"], cps[j].MatchersRaw["sni"])
+				if ok && cps[i].SettingsEqual(*cps[j]) {
+					cps[i].MatchersRaw["sni"] = names
+					cps = slices.Delete(cps, j, j+1)
+					i--
+					break
 				}
 			}
 
 			// if they have the same matcher, try to reconcile each field: either they must
 			// be identical, or we have to be able to combine them safely
-			if reflect.DeepEqual(cps[i].MatchersRaw, cps[j].MatchersRaw) {
+			if sameMatchers {
 				if len(cps[i].ALPN) > 0 &&
 					len(cps[j].ALPN) > 0 &&
 					!reflect.DeepEqual(cps[i].ALPN, cps[j].ALPN) {

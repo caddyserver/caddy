@@ -1120,7 +1120,9 @@ outer:
 		// compare only with next policies; we sorted by specificity so we must not delete earlier policies
 		for j := i + 1; j < len(aps); j++ {
 			// if they're exactly equal in every way, just keep one of them
-			if reflect.DeepEqual(aps[i], aps[j]) {
+			// (comparing the subjects first is much faster with many policies)
+			if slices.Equal(aps[i].SubjectsRaw, aps[j].SubjectsRaw) &&
+				reflect.DeepEqual(aps[i], aps[j]) {
 				aps = slices.Delete(aps, j, j+1)
 				// must re-evaluate current i against next j; can't skip it!
 				// even if i decrements to -1, will be incremented to 0 immediately
@@ -1258,7 +1260,7 @@ func subjectQualifiesForPublicCert(ap *caddytls.AutomationPolicy, subj string) b
 }
 
 func automationPoliciesHaveSameIssuers(a, b *caddytls.AutomationPolicy) bool {
-	if reflect.DeepEqual(a.IssuersRaw, b.IssuersRaw) {
+	if slices.EqualFunc(a.IssuersRaw, b.IssuersRaw, func(x, y json.RawMessage) bool { return bytes.Equal(x, y) }) {
 		return automationPoliciesHaveCompatibleImplicitIssuers(a, b)
 	}
 	return automationPolicyUsesDefaultInternalIssuer(a) && automationPolicyUsesDefaultInternalIssuer(b)
