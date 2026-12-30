@@ -929,6 +929,12 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 		return true, term.error
 	}
 
+	// a 4xx from the transport means the request itself can't be proxied,
+	// so don't retry it or count it against the upstream
+	if herr, ok := errors.AsType[caddyhttp.HandlerError](proxyErr); ok && herr.StatusCode >= 400 && herr.StatusCode < 500 {
+		return true, proxyErr
+	}
+
 	// remember this failure (if enabled); response-based retries
 	// are not counted as failures since the upstream did respond
 	// successfully - only the response content triggered a retry
