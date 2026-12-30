@@ -16,6 +16,7 @@ package caddyhttp
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 
 	"github.com/caddyserver/caddy/v2"
@@ -44,10 +45,22 @@ func (Invoke) CaddyModule() caddy.ModuleInfo {
 
 func (invoke *Invoke) ServeHTTP(w http.ResponseWriter, r *http.Request, next Handler) error {
 	server := r.Context().Value(ServerCtxKey).(*Server)
-	if route, ok := server.NamedRoutes[invoke.Name]; ok {
-		return route.Compile(next).ServeHTTP(w, r)
+	route, ok := server.NamedRoutes[invoke.Name]
+	if !ok {
+		return fmt.Errorf("invoke: route '%s' not found", invoke.Name)
 	}
-	return fmt.Errorf("invoke: route '%s' not found", invoke.Name)
+
+	// a named route can be invoked more than once per request, so the
+	// groups satisfied by an earlier invocation must not affect this one
+	groups, _ := r.Context().Value(routeGroupCtxKey).(map[string]struct{})
+	outer := maps.Clone(groups)
+	clear(groups)
+
+	return route.Compile(HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		clear(groups)
+		maps.Copy(groups, outer)
+		return next.ServeHTTP(w, r)
+	})).ServeHTTP(w, r)
 }
 
 // Interface guards
