@@ -719,6 +719,9 @@ func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 	if h.NextArg() {
 		code = h.Val()
 	}
+	if h.NextArg() {
+		return nil, h.Errf("unexpected argument '%s'", h.Val())
+	}
 
 	var body string
 	var hdr http.Header
