@@ -222,7 +222,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	body := bodyRepl.ReplaceKnown(s.Body, "")
 	if body != "" && w.Header().Get("Content-Type") == "" {
 		content := strings.TrimSpace(body)
-		if len(content) > 2 &&
+		if len(content) >= 2 &&
 			(content[0] == '{' && content[len(content)-1] == '}' ||
 				(content[0] == '[' && content[len(content)-1] == ']')) &&
 			json.Valid([]byte(content)) {
