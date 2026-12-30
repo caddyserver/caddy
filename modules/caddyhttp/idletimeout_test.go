@@ -1045,6 +1045,7 @@ type readFromCounter struct {
 	calls        int
 	maxCall      int
 	total        int64
+	readers      []io.Reader
 	writeCalls   int
 	maxWriteCall int
 }
@@ -1053,6 +1054,7 @@ func (c *readFromCounter) SetWriteDeadline(time.Time) error { return nil }
 
 func (c *readFromCounter) ReadFrom(r io.Reader) (int64, error) {
 	c.calls++
+	c.readers = append(c.readers, r)
 	n, err := io.Copy(io.Discard, r)
 	c.total += n
 	if int(n) > c.maxCall {
@@ -1088,6 +1090,42 @@ func TestIdleTimeoutWriter_ReadFromChunksLargeTransfer(t *testing.T) {
 		"no single underlying ReadFrom call should cover more than DefaultMaxWriteChunk bytes, "+
 			"since SetWriteDeadline bounds the whole call it precedes, not just a stall within it")
 	assert.Equal(t, 4, counter.calls, "expected 3 full chunks plus a partial tail chunk")
+}
+
+func TestIdleTimeoutWriter_ReadFromDoesNotNestLimitedReader(t *testing.T) {
+	const size = DefaultMaxWriteChunk * 2
+
+	counter := &readFromCounter{ResponseRecorder: httptest.NewRecorder()}
+	wrapped := &IdleTimeoutWriter{
+		ResponseWriterWrapper: &ResponseWriterWrapper{ResponseWriter: counter},
+		Ctrl:                  http.NewResponseController(counter),
+		Deadline:              IdleDeadline{Timeout: time.Second},
+		Logger:                zap.NewNop(),
+	}
+
+	lr := &io.LimitedReader{R: bytes.NewReader(make([]byte, size+100)), N: size}
+	n, err := wrapped.ReadFrom(lr)
+	require.NoError(t, err)
+	assert.EqualValues(t, size, n)
+	assert.EqualValues(t, 0, lr.N)
+	assert.Equal(t, 2, counter.calls, "exact chunk multiple should not make an extra EOF call")
+	assert.LessOrEqual(t, counter.maxCall, DefaultMaxWriteChunk)
+	for _, got := range counter.readers {
+		limited, ok := got.(*io.LimitedReader)
+		require.True(t, ok)
+		assert.Same(t, lr.R, limited.R, "must not nest limited readers, or net.sendFile won't find the file")
+	}
+
+	// An error mid-chunk must still update lr.N to reflect the unread remainder.
+	boom := errors.New("read failed")
+	errLR := &io.LimitedReader{
+		R: io.MultiReader(bytes.NewReader(make([]byte, 100)), iotest.ErrReader(boom)),
+		N: size,
+	}
+	n, err = wrapped.ReadFrom(errLR)
+	require.ErrorIs(t, err, boom)
+	assert.EqualValues(t, 100, n)
+	assert.EqualValues(t, size-100, errLR.N)
 }
 
 func TestIdleTimeoutWriter_WriteChunksLargePayload(t *testing.T) {

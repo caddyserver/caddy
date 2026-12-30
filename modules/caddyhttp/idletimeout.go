@@ -597,11 +597,24 @@ func (w *IdleTimeoutWriter) Write(p []byte) (int, error) {
 }
 
 func (w *IdleTimeoutWriter) ReadFrom(r io.Reader) (int64, error) {
-	maxChunk := w.maxChunk()
+	maxChunk := int64(w.maxChunk())
+
+	// The net package can only use sendfile if the file is in at most one
+	// io.LimitedReader. http.ServeContent already passes one, so read the
+	// chunks from what's inside it instead of wrapping it in another.
+	src, ok := r.(*io.LimitedReader)
+	if !ok || src == nil {
+		src = &io.LimitedReader{R: r, N: math.MaxInt64}
+	}
+	chunk := &io.LimitedReader{R: src.R}
+
 	var total int64
-	for {
+	for src.N > 0 {
+		size := min(src.N, maxChunk)
+		chunk.N = size
 		w.resetDeadline()
-		n, err := w.ResponseWriterWrapper.ReadFrom(io.LimitReader(r, int64(maxChunk)))
+		n, err := w.ResponseWriterWrapper.ReadFrom(chunk)
+		src.N -= size - chunk.N
 		total += n
 		w.Deadline.transferred += n
 		if n > 0 {
@@ -613,11 +626,12 @@ func (w *IdleTimeoutWriter) ReadFrom(r io.Reader) (int64, error) {
 			w.clearDeadline()
 			return total, err
 		}
-		if n < int64(maxChunk) {
-			w.clearDeadline()
-			return total, nil
+		if n < size {
+			break
 		}
 	}
+	w.clearDeadline()
+	return total, nil
 }
 
 // FlushError flushes the underlying writer under the idle deadline. A
