@@ -275,3 +275,42 @@ func TestActiveHealthCheckSchemeUsesHealthCheckPort(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveHealthCheckURIPreservesEscapedPathAndQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		uri  string
+		want string
+	}{
+		{name: "escaped slash with query", uri: "/ready/a%2Fb?x=1", want: "/ready/a%2Fb?x=1"},
+		{name: "lowercase escaped slash", uri: "/ready/a%2fb", want: "/ready/a%2fb"},
+		{name: "explicit empty query", uri: "/ready?", want: "/ready?"},
+		{name: "escaped slash with empty query", uri: "/ready/a%2Fb?", want: "/ready/a%2Fb?"},
+		{name: "bare empty query", uri: "?", want: "/?"},
+		{name: "encoded space", uri: "/ready%20now", want: "/ready%20now"},
+		{name: "plain path", uri: "/ready/a/b", want: "/ready/a/b"},
+		{name: "escaped query value", uri: "/ready?x=a%2Fb", want: "/ready?x=a%2Fb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDynamicHosts()
+			defer drainHostsPool()
+
+			var gotURI atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotURI.Store(r.RequestURI)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			addr := strings.TrimPrefix(srv.URL, "http://")
+			h, u, cancel := newActiveHandler(t, addr, tc.uri, 1)
+			defer cancel()
+
+			runActiveHealthCheck(t, h, u)
+
+			if got, _ := gotURI.Load().(string); got != tc.want {
+				t.Errorf("health check RequestURI = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

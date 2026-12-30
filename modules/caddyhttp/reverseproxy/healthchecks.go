@@ -424,7 +424,9 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// the deprecated Path option
 	if h.HealthChecks.Active.uri != nil {
 		u.Path = h.HealthChecks.Active.uri.Path
+		u.RawPath = h.HealthChecks.Active.uri.RawPath
 		u.RawQuery = h.HealthChecks.Active.uri.RawQuery
+		u.ForceQuery = h.HealthChecks.Active.uri.ForceQuery
 	} else {
 		u.Path = h.HealthChecks.Active.Path
 	}
