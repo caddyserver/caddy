@@ -127,6 +127,32 @@ func TestEncodeNotModifiedETag(t *testing.T) {
 	}
 }
 
+// These headers on a 304 make init() run even though there's no body,
+// which must not append the encoding to the ETag a second time.
+func TestEncodeNotModifiedETagOnlyOnce(t *testing.T) {
+	encCase := standardEncoderCases(t)[0]
+	name := encCase.encoding.AcceptEncoding()
+	for header, value := range map[string]string{"Content-Length": "5000", "Incremental": "?1"} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Accept-Encoding", name)
+		r.Header.Set("If-None-Match", `"response-`+name+`"`)
+		w := httptest.NewRecorder()
+		err := newEncodeHandler(t, encCase, 1).ServeHTTP(w, r, caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+			w.Header().Set("Content-Type", conformanceContentType)
+			w.Header().Set("Etag", `"response"`)
+			w.Header().Set(header, value)
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := w.Header().Get("Etag"), `"response-`+name+`"`; got != want {
+			t.Errorf("with %s: Etag = %s, want %s", header, got, want)
+		}
+	}
+}
+
 // TestStandardEncoderContract verifies Reset, Flush, Close, and Reset-after-Close
 // reuse for each encoder using the same HTML/JSON/JS/CSS payloads as the benchmark suite.
 func TestStandardEncoderContract(t *testing.T) {
