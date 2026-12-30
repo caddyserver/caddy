@@ -466,9 +466,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 
 	// set up upstreams
-	for _, u := range h.Upstreams {
-		h.provisionUpstream(u, false)
-	}
+	h.provisionUpstreams(h.Upstreams, false)
 
 	if h.HealthChecks != nil {
 		// set defaults on passive health checks, if necessary
@@ -831,9 +829,7 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 			}
 		} else {
 			upstreams = dUpstreams
-			for _, dUp := range dUpstreams {
-				h.provisionUpstream(dUp, true)
-			}
+			h.provisionUpstreams(dUpstreams, true)
 			if c := h.logger.Check(zapcore.DebugLevel, "provisioned dynamic upstreams"); c != nil {
 				c.Write(zap.Int("count", len(dUpstreams)))
 			}
@@ -1753,17 +1749,26 @@ func (h *Handler) directRequest(req *http.Request, di DialInfo) {
 	req.URL.Host = reqHost
 }
 
-func (h Handler) provisionUpstream(upstream *Upstream, dynamic bool) {
-	// create or get the host representation for this upstream;
+func (h *Handler) provisionUpstreams(upstreams UpstreamPool, dynamic bool) {
+	// create or get the host representation for each upstream;
 	// dynamic upstreams are tracked in a separate map with last-seen
 	// timestamps so their health state persists across requests without
 	// being reference-counted (and thus discarded between requests).
 	if dynamic {
-		upstream.fillDynamicHost()
+		upstreams.fillDynamicHosts()
 	} else {
-		upstream.fillHost()
+		for _, upstream := range upstreams {
+			upstream.fillHost()
+		}
 	}
 
+	for _, upstream := range upstreams {
+		h.configureUpstream(upstream)
+	}
+}
+
+// configureUpstream sets the options of h that the upstream needs.
+func (h *Handler) configureUpstream(upstream *Upstream) {
 	// give it the circuit breaker, if any
 	upstream.cb = h.CB
 

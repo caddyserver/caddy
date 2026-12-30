@@ -90,7 +90,7 @@ func newPassiveHandler(t *testing.T, maxFails int, failDuration time.Duration) (
 func provisionedStaticUpstream(t *testing.T, h *Handler, addr string) (*Upstream, func()) {
 	t.Helper()
 	u := &Upstream{Dial: addr}
-	h.provisionUpstream(u, false)
+	h.provisionUpstreams(UpstreamPool{u}, false)
 	return u, func() { _, _ = hosts.Delete(addr) }
 }
 
@@ -99,7 +99,7 @@ func provisionedStaticUpstream(t *testing.T, h *Handler, addr string) (*Upstream
 func provisionedDynamicUpstream(t *testing.T, h *Handler, addr string) (*Upstream, func()) {
 	t.Helper()
 	u := &Upstream{Dial: addr}
-	h.provisionUpstream(u, true)
+	h.provisionUpstreams(UpstreamPool{u}, true)
 	return u, func() {
 		dynamicHostsMu.Lock()
 		delete(dynamicHosts, addr)
@@ -266,7 +266,7 @@ func TestStaticUpstreamRecoversAfterFailDuration(t *testing.T) {
 }
 
 // TestStaticUpstreamHealthPersistedAcrossReprovisioning verifies that static
-// upstreams share a Host via the UsagePool, so a second call to provisionUpstream
+// upstreams share a Host via the UsagePool, so a second call to provisionUpstreams
 // for the same address (as happens on config reload) sees the accumulated state.
 func TestStaticUpstreamHealthPersistedAcrossReprovisioning(t *testing.T) {
 	resetDynamicHosts()
@@ -341,7 +341,7 @@ func TestDynamicUpstreamFailCountPersistedBetweenRequests(t *testing.T) {
 
 	// --- first request ---
 	u1 := &Upstream{Dial: "10.3.0.3:80"}
-	h.provisionUpstream(u1, true)
+	h.provisionUpstreams(UpstreamPool{u1}, true)
 	h.countFailure(u1)
 
 	if u1.Host.Fails() != 1 {
@@ -353,7 +353,7 @@ func TestDynamicUpstreamFailCountPersistedBetweenRequests(t *testing.T) {
 
 	// --- second request: brand-new *Upstream struct, same dial address ---
 	u2 := &Upstream{Dial: "10.3.0.3:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if u1.Host != u2.Host {
 		t.Fatal("expected both requests to share the same *Host pointer from dynamicHosts")
@@ -394,7 +394,7 @@ func TestDynamicUpstreamRecoveryAfterFailDuration(t *testing.T) {
 
 	// Re-provision (as a new request would) to get fresh *Upstream with policy set.
 	u2 := &Upstream{Dial: "10.3.0.4:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if !u2.Healthy() {
 		t.Errorf("dynamic upstream should recover to healthy after FailDuration, Fails=%d", u2.Host.Fails())

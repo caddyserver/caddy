@@ -15,6 +15,7 @@
 package reverseproxy
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -25,22 +26,28 @@ import (
 // resetDynamicHosts clears global dynamic host state between tests.
 func resetDynamicHosts() {
 	dynamicHostsMu.Lock()
-	dynamicHosts = make(map[string]dynamicHostEntry)
+	dynamicHosts = make(map[string]*dynamicHostEntry)
 	dynamicHostsMu.Unlock()
 	// Reset the Once so cleanup goroutine tests can re-trigger if needed.
 	dynamicHostsCleanerOnce = sync.Once{}
 }
 
-// TestFillDynamicHostCreatesEntry verifies that calling fillDynamicHost on a
+func newDynamicHostEntry(host *Host, lastSeen time.Time) *dynamicHostEntry {
+	entry := &dynamicHostEntry{host: host}
+	entry.lastSeen.Store(lastSeen.Unix())
+	return entry
+}
+
+// TestFillDynamicHostCreatesEntry verifies that calling fillDynamicHosts on a
 // new address inserts an entry into dynamicHosts and assigns a non-nil Host.
 func TestFillDynamicHostCreatesEntry(t *testing.T) {
 	resetDynamicHosts()
 
 	u := &Upstream{Dial: "192.0.2.1:80"}
-	u.fillDynamicHost()
+	UpstreamPool{u}.fillDynamicHosts()
 
 	if u.Host == nil {
-		t.Fatal("expected Host to be set after fillDynamicHost")
+		t.Fatal("expected Host to be set after fillDynamicHosts")
 	}
 
 	dynamicHostsMu.RLock()
@@ -53,7 +60,7 @@ func TestFillDynamicHostCreatesEntry(t *testing.T) {
 	if entry.host != u.Host {
 		t.Error("dynamicHosts entry host should be the same pointer assigned to Upstream.Host")
 	}
-	if entry.lastSeen.IsZero() {
+	if entry.lastSeen.Load() == 0 {
 		t.Error("expected lastSeen to be set")
 	}
 }
@@ -64,10 +71,10 @@ func TestFillDynamicHostReusesSameHost(t *testing.T) {
 	resetDynamicHosts()
 
 	u1 := &Upstream{Dial: "192.0.2.2:80"}
-	u1.fillDynamicHost()
+	UpstreamPool{u1}.fillDynamicHosts()
 
 	u2 := &Upstream{Dial: "192.0.2.2:80"}
-	u2.fillDynamicHost()
+	UpstreamPool{u2}.fillDynamicHosts()
 
 	if u1.Host != u2.Host {
 		t.Error("expected both upstreams to share the same *Host pointer")
@@ -79,25 +86,17 @@ func TestFillDynamicHostReusesSameHost(t *testing.T) {
 func TestFillDynamicHostUpdatesLastSeen(t *testing.T) {
 	resetDynamicHosts()
 
+	first := time.Now().Add(-time.Minute)
+	entry := newDynamicHostEntry(new(Host), first)
+	dynamicHostsMu.Lock()
+	dynamicHosts["192.0.2.3:80"] = entry
+	dynamicHostsMu.Unlock()
+
 	u := &Upstream{Dial: "192.0.2.3:80"}
-	u.fillDynamicHost()
+	UpstreamPool{u}.fillDynamicHosts()
 
-	dynamicHostsMu.RLock()
-	first := dynamicHosts["192.0.2.3:80"].lastSeen
-	dynamicHostsMu.RUnlock()
-
-	// Ensure measurable time passes.
-	time.Sleep(2 * time.Millisecond)
-
-	u2 := &Upstream{Dial: "192.0.2.3:80"}
-	u2.fillDynamicHost()
-
-	dynamicHostsMu.RLock()
-	second := dynamicHosts["192.0.2.3:80"].lastSeen
-	dynamicHostsMu.RUnlock()
-
-	if !second.After(first) {
-		t.Error("expected lastSeen to be updated on second fillDynamicHost call")
+	if entry.lastSeen.Load() <= first.Unix() {
+		t.Error("expected lastSeen to be updated by the fillDynamicHosts call")
 	}
 }
 
@@ -107,10 +106,10 @@ func TestFillDynamicHostIndependentAddresses(t *testing.T) {
 	resetDynamicHosts()
 
 	u1 := &Upstream{Dial: "192.0.2.4:80"}
-	u1.fillDynamicHost()
+	UpstreamPool{u1}.fillDynamicHosts()
 
 	u2 := &Upstream{Dial: "192.0.2.5:80"}
-	u2.fillDynamicHost()
+	UpstreamPool{u2}.fillDynamicHosts()
 
 	if u1.Host == u2.Host {
 		t.Error("different addresses should have different *Host entries")
@@ -118,14 +117,14 @@ func TestFillDynamicHostIndependentAddresses(t *testing.T) {
 }
 
 // TestFillDynamicHostPreservesFailCount verifies that fail counts on a dynamic
-// host survive across multiple fillDynamicHost calls (simulating sequential
+// host survive across multiple fillDynamicHosts calls (simulating sequential
 // requests), which is the core behaviour fixed by this change.
 func TestFillDynamicHostPreservesFailCount(t *testing.T) {
 	resetDynamicHosts()
 
 	// First "request": provision and record a failure.
 	u1 := &Upstream{Dial: "192.0.2.6:80"}
-	u1.fillDynamicHost()
+	UpstreamPool{u1}.fillDynamicHosts()
 	_ = u1.Host.countFail(1)
 
 	if u1.Host.Fails() != 1 {
@@ -134,15 +133,15 @@ func TestFillDynamicHostPreservesFailCount(t *testing.T) {
 
 	// Second "request": provision the same address again (new *Upstream, same address).
 	u2 := &Upstream{Dial: "192.0.2.6:80"}
-	u2.fillDynamicHost()
+	UpstreamPool{u2}.fillDynamicHosts()
 
 	if u2.Host.Fails() != 1 {
-		t.Errorf("expected fail count to persist across fillDynamicHost calls, got %d", u2.Host.Fails())
+		t.Errorf("expected fail count to persist across fillDynamicHosts calls, got %d", u2.Host.Fails())
 	}
 }
 
-// TestProvisionUpstreamDynamic verifies that provisionUpstream with dynamic=true
-// uses fillDynamicHost (not the UsagePool) and sets healthCheckPolicy /
+// TestProvisionUpstreamDynamic verifies that provisionUpstreams with dynamic=true
+// uses fillDynamicHosts (not the UsagePool) and sets healthCheckPolicy /
 // MaxRequests correctly from handler config.
 func TestProvisionUpstreamDynamic(t *testing.T) {
 	resetDynamicHosts()
@@ -159,10 +158,10 @@ func TestProvisionUpstreamDynamic(t *testing.T) {
 	}
 
 	u := &Upstream{Dial: "192.0.2.7:80"}
-	h.provisionUpstream(u, true)
+	h.provisionUpstreams(UpstreamPool{u}, true)
 
 	if u.Host == nil {
-		t.Fatal("Host should be set after provisionUpstream")
+		t.Fatal("Host should be set after provisionUpstreams")
 	}
 	if u.healthCheckPolicy != passive {
 		t.Error("healthCheckPolicy should point to the handler's PassiveHealthChecks")
@@ -184,7 +183,7 @@ func TestProvisionUpstreamDynamic(t *testing.T) {
 	}
 }
 
-// TestProvisionUpstreamStatic verifies that provisionUpstream with dynamic=false
+// TestProvisionUpstreamStatic verifies that provisionUpstreams with dynamic=false
 // uses the UsagePool and does NOT insert into dynamicHosts.
 func TestProvisionUpstreamStatic(t *testing.T) {
 	resetDynamicHosts()
@@ -192,10 +191,10 @@ func TestProvisionUpstreamStatic(t *testing.T) {
 	h := Handler{}
 
 	u := &Upstream{Dial: "192.0.2.8:80"}
-	h.provisionUpstream(u, false)
+	h.provisionUpstreams(UpstreamPool{u}, false)
 
 	if u.Host == nil {
-		t.Fatal("Host should be set after provisionUpstream")
+		t.Fatal("Host should be set after provisionUpstreams")
 	}
 
 	refs, inPool := hosts.References("192.0.2.8:80")
@@ -234,14 +233,14 @@ func TestDynamicHostHealthyConsultsFails(t *testing.T) {
 
 	// First request: provision and record two failures.
 	u1 := &Upstream{Dial: "192.0.2.9:80"}
-	h.provisionUpstream(u1, true)
+	h.provisionUpstreams(UpstreamPool{u1}, true)
 
 	_ = u1.Host.countFail(1)
 	_ = u1.Host.countFail(1)
 
 	// Second request: fresh *Upstream, same address.
 	u2 := &Upstream{Dial: "192.0.2.9:80"}
-	h.provisionUpstream(u2, true)
+	h.provisionUpstreams(UpstreamPool{u2}, true)
 
 	if u2.Healthy() {
 		t.Error("upstream should be unhealthy after MaxFails failures have been recorded against its shared Host")
@@ -257,20 +256,10 @@ func TestDynamicHostCleanupEvictsStaleEntries(t *testing.T) {
 
 	// Insert an entry directly with a lastSeen far in the past.
 	dynamicHostsMu.Lock()
-	dynamicHosts[addr] = dynamicHostEntry{
-		host:     new(Host),
-		lastSeen: time.Now().Add(-2 * dynamicHostIdleExpiry),
-	}
+	dynamicHosts[addr] = newDynamicHostEntry(new(Host), time.Now().Add(-2*dynamicHostIdleExpiry))
 	dynamicHostsMu.Unlock()
 
-	// Run the cleanup logic inline (same logic as the goroutine).
-	dynamicHostsMu.Lock()
-	for a, entry := range dynamicHosts {
-		if time.Since(entry.lastSeen) > dynamicHostIdleExpiry {
-			delete(dynamicHosts, a)
-		}
-	}
-	dynamicHostsMu.Unlock()
+	expireDynamicHosts()
 
 	dynamicHostsMu.RLock()
 	_, stillPresent := dynamicHosts[addr]
@@ -289,20 +278,10 @@ func TestDynamicHostCleanupRetainsFreshEntries(t *testing.T) {
 	const addr = "192.0.2.11:80"
 
 	dynamicHostsMu.Lock()
-	dynamicHosts[addr] = dynamicHostEntry{
-		host:     new(Host),
-		lastSeen: time.Now(),
-	}
+	dynamicHosts[addr] = newDynamicHostEntry(new(Host), time.Now())
 	dynamicHostsMu.Unlock()
 
-	// Run the cleanup logic inline.
-	dynamicHostsMu.Lock()
-	for a, entry := range dynamicHosts {
-		if time.Since(entry.lastSeen) > dynamicHostIdleExpiry {
-			delete(dynamicHosts, a)
-		}
-	}
-	dynamicHostsMu.Unlock()
+	expireDynamicHosts()
 
 	dynamicHostsMu.RLock()
 	_, stillPresent := dynamicHosts[addr]
@@ -314,7 +293,7 @@ func TestDynamicHostCleanupRetainsFreshEntries(t *testing.T) {
 }
 
 // TestDynamicHostConcurrentFillHost verifies that concurrent calls to
-// fillDynamicHost for the same address all get the same *Host pointer and
+// fillDynamicHosts for the same address all get the same *Host pointer and
 // don't race (run with -race).
 func TestDynamicHostConcurrentFillHost(t *testing.T) {
 	resetDynamicHosts()
@@ -325,15 +304,19 @@ func TestDynamicHostConcurrentFillHost(t *testing.T) {
 	var wg sync.WaitGroup
 	hosts := make([]*Host, goroutines)
 
+	start := make(chan struct{})
 	for i := range goroutines {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			u := &Upstream{Dial: addr}
-			u.fillDynamicHost()
-			hosts[idx] = u.Host
-		}(i)
+		wg.Go(func() {
+			pool := UpstreamPool{{Dial: addr}, {Dial: "192.0.2.13:" + strconv.Itoa(i+1)}, {Dial: addr}}
+			<-start
+			pool.fillDynamicHosts()
+			if pool[0].Host == nil || pool[0].Host != pool[2].Host || pool[0].Host == pool[1].Host {
+				t.Error("expected one host per address during concurrent registration")
+			}
+			hosts[i] = pool[0].Host
+		})
 	}
+	close(start)
 	wg.Wait()
 
 	first := hosts[0]
@@ -341,5 +324,55 @@ func TestDynamicHostConcurrentFillHost(t *testing.T) {
 		if h != first {
 			t.Errorf("goroutine %d got a different *Host pointer; expected all to share the same entry", i)
 		}
+	}
+}
+
+// TestProvisionDynamicPool verifies that upstreams of the same request that
+// are already known, new, or listed twice each get the right shared Host.
+func TestProvisionDynamicPool(t *testing.T) {
+	resetDynamicHosts()
+	t.Cleanup(resetDynamicHosts)
+	passive := &PassiveHealthChecks{UnhealthyRequestCount: 5, MaxFails: 1}
+	h := Handler{HealthChecks: &HealthChecks{Passive: passive}}
+	const first = "192.0.2.1:80"
+	const second = "192.0.2.2:80"
+	initial := UpstreamPool{{Dial: first}}
+	h.provisionUpstreams(initial, true)
+	_ = initial[0].countFail(1)
+
+	pool := UpstreamPool{{Dial: second}, {Dial: first, MaxRequests: 2}, {Dial: second}}
+	h.provisionUpstreams(pool, true)
+	if pool[0].Host == nil || pool[0].Host != pool[2].Host || pool[0].Host == pool[1].Host {
+		t.Fatal("expected one shared host per address")
+	}
+	if pool[1].Host != initial[0].Host || pool[1].Healthy() || !pool[0].Healthy() {
+		t.Fatal("expected only the previously failed host to be unhealthy")
+	}
+	if pool[0].MaxRequests != 5 || pool[1].MaxRequests != 2 || pool[2].MaxRequests != 5 {
+		t.Fatal("expected explicit limits to override the passive health policy")
+	}
+}
+
+func BenchmarkProvisionDynamicUpstreams(b *testing.B) {
+	b.Cleanup(resetDynamicHosts)
+	for _, size := range []int{1, 8, 128} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			var h Handler
+			addresses := make([]string, size)
+			for i := range addresses {
+				addresses[i] = "192.0.2." + strconv.Itoa(i+1) + ":80"
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				pool := make(UpstreamPool, size)
+				for i, addr := range addresses {
+					pool[i] = &Upstream{Dial: addr}
+				}
+				for pb.Next() {
+					h.provisionUpstreams(pool, true)
+				}
+			})
+		})
 	}
 }

@@ -54,7 +54,7 @@ func newActiveHandler(t *testing.T, addr, uri string, fails int) (*Handler, *Ups
 			},
 		},
 	}
-	h.provisionUpstream(u, false)
+	h.provisionUpstreams(UpstreamPool{u}, false)
 	if err := h.HealthChecks.Active.Provision(caddyCtx, h); err != nil {
 		t.Fatalf("provisioning active health checks: %v", err)
 	}
