@@ -21,6 +21,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
@@ -92,7 +94,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	if h.Request != nil {
-		h.Request.ApplyToRequest(r)
+		if err := h.Request.applyToRequest(r); err != nil {
+			return caddyhttp.Error(http.StatusBadRequest, err)
+		}
 	}
 
 	if h.Response != nil {
@@ -103,8 +107,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 				require:               h.Response.Require,
 				headerOps:             h.Response.HeaderOps,
 			}
-		} else {
-			h.Response.ApplyTo(w.Header(), repl)
+		} else if err := h.Response.applyTo(w.Header(), repl); err != nil {
+			return caddyhttp.Error(http.StatusBadRequest, err)
 		}
 	}
 
@@ -232,10 +236,23 @@ type RespHeaderOps struct {
 }
 
 // ApplyTo applies ops to hdr using repl.
+// Invalid header field names or values (such as control bytes disallowed
+// by RFC 9110 §5.5) are skipped.
 func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
+	_ = ops.applyTo(hdr, repl)
+}
+
+func (ops *HeaderOps) applyTo(hdr http.Header, repl *caddy.Replacer) error {
 	if ops == nil {
-		return
+		return nil
 	}
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
 	// before manipulating headers in other ways, check if there
 	// is configuration to delete all headers, and do that first
 	// because if a header is to be added, we don't want to delete
@@ -250,8 +267,17 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 	// add
 	for fieldName, vals := range ops.Add {
 		fieldName = repl.ReplaceKnown(fieldName, "")
+		if !httpguts.ValidHeaderFieldName(fieldName) {
+			recordErr(fmt.Errorf("invalid header field name %q", fieldName))
+			continue
+		}
 		for _, v := range vals {
-			hdr.Add(fieldName, repl.ReplaceKnown(v, ""))
+			v = repl.ReplaceKnown(v, "")
+			if !httpguts.ValidHeaderFieldValue(v) {
+				recordErr(fmt.Errorf("invalid header field value for %q: %q", fieldName, v))
+				continue
+			}
+			hdr.Add(fieldName, v)
 		}
 	}
 
@@ -260,9 +286,22 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 		if expanded := repl.ReplaceKnown(fieldName, ""); expanded != fieldName {
 			fieldName = http.CanonicalHeaderKey(expanded)
 		}
+		if !httpguts.ValidHeaderFieldName(fieldName) {
+			recordErr(fmt.Errorf("invalid header field name %q", fieldName))
+			continue
+		}
 		newVals := make([]string, len(vals))
+		valid := true
 		for i := range vals {
 			newVals[i] = repl.ReplaceKnown(vals[i], "")
+			if !httpguts.ValidHeaderFieldValue(newVals[i]) {
+				recordErr(fmt.Errorf("invalid header field value for %q: %q", fieldName, newVals[i]))
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
 		}
 		if fieldName == "Set-Cookie" && len(newVals) > 1 {
 			hdr.Del(fieldName)
@@ -326,23 +365,37 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 				}
 				// never write in place: the backing array may be shared across requests
 				newVals := make([]string, len(vals))
+				valid := true
 				for i, v := range vals {
 					if re != nil {
 						newVals[i] = re.ReplaceAllString(v, replace)
 					} else {
 						newVals[i] = strings.ReplaceAll(v, search, replace)
 					}
+					if !httpguts.ValidHeaderFieldValue(newVals[i]) {
+						recordErr(fmt.Errorf("invalid header field value for %q: %q", hdrFieldName, newVals[i]))
+						valid = false
+						break
+					}
 				}
-				hdr[hdrFieldName] = newVals
+				if valid {
+					hdr[hdrFieldName] = newVals
+				}
 			}
 		}
 	}
+
+	return firstErr
 }
 
 // ApplyToRequest applies ops to r, specially handling the Host
 // header which the standard library does not include with the
 // header map with all the others. This method mutates r.Host.
 func (ops HeaderOps) ApplyToRequest(r *http.Request) {
+	_ = ops.applyToRequest(r)
+}
+
+func (ops HeaderOps) applyToRequest(r *http.Request) error {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	// capture the current Host header so we can
@@ -358,7 +411,7 @@ func (ops HeaderOps) ApplyToRequest(r *http.Request) {
 	r.Header["Host"] = append(r.Header["Host"], r.Host)
 
 	// apply header operations
-	ops.ApplyTo(r.Header, repl)
+	err := ops.applyTo(r.Header, repl)
 
 	// retrieve the last Host value (likely the one we appended)
 	if len(r.Header["Host"]) > 0 {
@@ -373,6 +426,8 @@ func (ops HeaderOps) ApplyToRequest(r *http.Request) {
 	} else {
 		delete(r.Header, "Host")
 	}
+
+	return err
 }
 
 // responseWriterWrapper defers response header

@@ -31,6 +31,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
+	"golang.org/x/net/http/httpguts"
 
 	caddycmd "github.com/caddyserver/caddy/v2/cmd"
 
@@ -188,25 +189,44 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 		panic(http.ErrAbortHandler)
 	}
 
+	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+
+	// expand and validate all headers before mutating w.Header()
+	type resolvedHeader struct {
+		field string
+		vals  []string
+	}
+	var resolved []resolvedHeader
+	if len(s.Headers) > 0 {
+		resolved = make([]resolvedHeader, 0, len(s.Headers))
+		for field, vals := range s.Headers {
+			field = textproto.CanonicalMIMEHeaderKey(repl.ReplaceKnown(field, ""))
+			if !httpguts.ValidHeaderFieldName(field) {
+				return Error(http.StatusBadRequest, fmt.Errorf("invalid header field name %q", field))
+			}
+			newVals := make([]string, len(vals))
+			for i := range vals {
+				newVals[i] = repl.ReplaceKnown(vals[i], "")
+				if !httpguts.ValidHeaderFieldValue(newVals[i]) {
+					return Error(http.StatusBadRequest, fmt.Errorf("invalid header field value for %q: %q", field, newVals[i]))
+				}
+			}
+			resolved = append(resolved, resolvedHeader{field: field, vals: newVals})
+		}
+	}
+
 	// close the connection after responding
 	if s.Close {
 		r.Close = true
 		w.Header().Set("Connection", "close")
 	}
 
-	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-
 	// set all headers
 	var isHTML bool
-	for field, vals := range s.Headers {
-		field = textproto.CanonicalMIMEHeaderKey(repl.ReplaceKnown(field, ""))
-		newVals := make([]string, len(vals))
-		for i := range vals {
-			newVals[i] = repl.ReplaceKnown(vals[i], "")
-		}
-		w.Header()[field] = newVals
-		if field == "Content-Type" && len(newVals) > 0 {
-			isHTML = strings.HasPrefix(newVals[0], "text/html")
+	for _, h := range resolved {
+		w.Header()[h.field] = h.vals
+		if h.field == "Content-Type" && len(h.vals) > 0 {
+			isHTML = strings.HasPrefix(h.vals[0], "text/html")
 		}
 	}
 
