@@ -29,14 +29,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -174,7 +170,15 @@ func (c *client) Do(p map[string]string, req io.Reader) (r io.Reader, err error)
 		return nil, caddyhttp.Error(http.StatusLengthRequired, errNoContentLength)
 	}
 
-	writer := &streamWriter{c: c}
+	// collect the small records, so that they take fewer writes to the connection
+	out := connWriterPool.Get().(*bufio.Writer)
+	out.Reset(c.rwc)
+	defer func() {
+		out.Reset(nil) // don't keep the connection in the pool
+		connWriterPool.Put(out)
+	}()
+
+	writer := &streamWriter{c: c, out: out}
 	writer.buf = bufPool.Get().(*bytes.Buffer)
 	writer.buf.Reset()
 	defer bufPool.Put(writer.buf)
@@ -192,12 +196,23 @@ func (c *client) Do(p map[string]string, req io.Reader) (r io.Reader, err error)
 
 	writer.recType = Stdin
 	if req != nil {
-		_, err = io.Copy(writer, req)
+		// the responder can start before the body arrives
+		err = out.Flush()
+		if err != nil {
+			return nil, err
+		}
+		copyBuf := copyBufPool.Get().(*[copyBufSize]byte)
+		defer copyBufPool.Put(copyBuf)
+		_, err = io.CopyBuffer(writer, req, copyBuf[:])
 		if err != nil {
 			return nil, err
 		}
 	}
 	err = writer.FlushStream()
+	if err != nil {
+		return nil, err
+	}
+	err = out.Flush()
 	if err != nil {
 		return nil, err
 	}
@@ -407,55 +422,6 @@ func (c *client) Post(p map[string]string, method string, bodyType string, body 
 	}
 
 	return c.Request(p, body)
-}
-
-// PostForm issues a POST to the fcgi responder, with form
-// as a string key to a list values (url.Values)
-func (c *client) PostForm(p map[string]string, data url.Values) (resp *http.Response, err error) {
-	body := bytes.NewReader([]byte(data.Encode()))
-	return c.Post(p, "POST", "application/x-www-form-urlencoded", body, int64(body.Len()))
-}
-
-// PostFile issues a POST to the fcgi responder in multipart(RFC 2046) standard,
-// with form as a string key to a list values (url.Values),
-// and/or with file as a string key to a list file path.
-func (c *client) PostFile(p map[string]string, data url.Values, file map[string]string) (resp *http.Response, err error) {
-	buf := &bytes.Buffer{}
-	writer := multipart.NewWriter(buf)
-	bodyType := writer.FormDataContentType()
-
-	for key, val := range data {
-		for _, v0 := range val {
-			err = writer.WriteField(key, v0)
-			if err != nil {
-				return resp, err
-			}
-		}
-	}
-
-	for key, val := range file {
-		fd, e := os.Open(val)
-		if e != nil {
-			return nil, e
-		}
-		defer fd.Close()
-
-		part, e := writer.CreateFormFile(key, filepath.Base(val))
-		if e != nil {
-			return nil, e
-		}
-		_, err = io.Copy(part, fd)
-		if err != nil {
-			return resp, err
-		}
-	}
-
-	err = writer.Close()
-	if err != nil {
-		return resp, err
-	}
-
-	return c.Post(p, "POST", bodyType, buf, int64(buf.Len()))
 }
 
 // SetReadTimeout sets the read timeout for future calls that read from the

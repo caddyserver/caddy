@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -27,6 +28,7 @@ import (
 // It only writes maxWrite bytes at a time.
 type streamWriter struct {
 	c       *client
+	out     io.Writer
 	h       header
 	buf     *bytes.Buffer
 	recType uint8
@@ -38,7 +40,7 @@ func (w *streamWriter) writeRecord(recType uint8, content []byte) (err error) {
 	w.writeHeader()
 	w.buf.Write(content)
 	w.buf.Write(pad[:w.h.PaddingLength])
-	_, err = w.buf.WriteTo(w.c.rwc)
+	_, err = w.buf.WriteTo(w.out)
 	return err
 }
 
@@ -146,7 +148,7 @@ func (w *streamWriter) Flush() error {
 	w.h.init(w.recType, w.c.reqID, w.buf.Len()-8)
 	w.writeHeader()
 	w.buf.Write(pad[:w.h.PaddingLength])
-	_, err := w.buf.WriteTo(w.c.rwc)
+	_, err := w.buf.WriteTo(w.out)
 	return err
 }
 

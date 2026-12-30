@@ -41,7 +41,7 @@ func cgiBackend(t *testing.T, stdout string) string {
 		}
 		defer conn.Close()
 
-		w := &streamWriter{c: &client{rwc: conn, reqID: 1}, buf: new(bytes.Buffer), recType: Stdout}
+		w := &streamWriter{c: &client{reqID: 1}, out: conn, buf: new(bytes.Buffer), recType: Stdout}
 		if _, err := w.Write([]byte(stdout)); err != nil {
 			return
 		}

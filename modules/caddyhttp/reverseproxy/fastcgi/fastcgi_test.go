@@ -3,6 +3,7 @@ package fastcgi
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -338,24 +339,32 @@ func TestSplitPosUnicodeSecurityRegression(t *testing.T) {
 // survive untouched at the server layer are sanitized by the underscore/dot
 // filter in caddyhttp.Server.serveHTTP (see GHSA-f59h-q822-g45g,
 // GHSA-49wc-4hcv-v58q).
-func TestHeaderNameReplacer(t *testing.T) {
+func TestHeaderEnvName(t *testing.T) {
 	tests := []struct {
 		in, want string
 	}{
-		{"X-Forwarded-For", "X_Forwarded_For"},
-		{"Remote-User", "Remote_User"},
+		{"X-Forwarded-For", "HTTP_X_FORWARDED_FOR"},
+		{"Remote-User", "HTTP_REMOTE_USER"},
 		// Underscores are preserved (the server has already dropped any
 		// underscore-named headers when the filter is on).
-		{"Remote_User", "Remote_User"},
-		// Dots are preserved by this replacer too; the server-layer filter is
+		{"Remote_User", "HTTP_REMOTE_USER"},
+		// Dots are preserved, too; the server-layer filter is
 		// what prevents a dotted alias (e.g. Remote.User) from reaching here.
-		{"Remote.User", "Remote.User"},
+		{"Remote.User", "HTTP_REMOTE.USER"},
 		// Spaces are not rewritten because Go's HTTP parser rejects whitespace in
 		// header field names.
-		{"Foo Bar", "Foo Bar"},
+		{"Foo Bar", "HTTP_FOO BAR"},
 	}
 	for _, tt := range tests {
-		assert.Equal(t, tt.want, headerNameReplacer.Replace(tt.in), "input %q", tt.in)
+		r := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+		r.Header = http.Header{tt.in: []string{"value"}}
+		ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+		ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+		ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *r)
+
+		env, err := Transport{}.buildEnv(r.WithContext(ctx))
+		require.NoError(t, err)
+		assert.Equal(t, "value", env[tt.want], "input %q", tt.in)
 	}
 }
 
@@ -749,5 +758,34 @@ func TestBuildEnvRootPlaceholderDotSegments(t *testing.T) {
 			assert.Equal(t, want, env["DOCUMENT_ROOT"])
 			assert.Equal(t, filepath.Join(want, "index.php"), env["SCRIPT_FILENAME"])
 		})
+	}
+}
+
+func BenchmarkBuildEnv(b *testing.B) {
+	r := httptest.NewRequest(http.MethodGet, "https://example.com/index.php?page=2", nil)
+	r.Header = http.Header{
+		"Accept":            {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+		"Accept-Encoding":   {"gzip, deflate, br, zstd"},
+		"Accept-Language":   {"en-US,en;q=0.5"},
+		"Cookie":            {"PHPSESSID=0123456789abcdef0123456789abcdef; theme=dark"},
+		"Referer":           {"https://example.com/index.php"},
+		"Sec-Fetch-Dest":    {"document"},
+		"Sec-Fetch-Mode":    {"navigate"},
+		"Sec-Fetch-Site":    {"same-origin"},
+		"User-Agent":        {"Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"},
+		"X-Forwarded-For":   {"192.0.2.1"},
+		"X-Forwarded-Host":  {"example.com"},
+		"X-Forwarded-Proto": {"https"},
+	}
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256}
+	r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 443}))
+	r = caddyhttp.PrepareRequest(r, caddy.NewReplacer(), nil, &caddyhttp.Server{})
+	tr := Transport{Root: "/var/www/html", SplitPath: []string{".php"}}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := tr.buildEnv(r); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
