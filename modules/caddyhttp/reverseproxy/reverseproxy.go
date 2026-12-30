@@ -1332,7 +1332,8 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// emit debug log with values we know are safe,
 	// or if there is no error, emit fuller log entry
-	logger := h.logger.With(
+	// (lazily, as With would encode the request even if nothing is logged)
+	logger := h.logger.WithLazy(
 		zap.String("upstream", di.Upstream.String()),
 		zap.Duration("duration", duration),
 		zap.Object("request", caddyhttp.LoggableHTTPRequest{

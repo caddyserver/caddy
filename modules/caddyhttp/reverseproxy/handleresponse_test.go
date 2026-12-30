@@ -16,10 +16,19 @@ package reverseproxy
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -52,5 +61,63 @@ func TestHandleResponseInvalidStatusCodeClosesBody(t *testing.T) {
 	}
 	if !body.closed {
 		t.Error("upstream response body was not closed")
+	}
+}
+
+// middlewareFunc is a handler for handle_response routes.
+type middlewareFunc func(http.ResponseWriter, *http.Request, caddyhttp.Handler) error
+
+func (f middlewareFunc) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	return f(w, r, next)
+}
+
+// TestLogShowsRequestAsSent checks that log entries written after the
+// handle_response routes still have the request as it was sent to the
+// upstream, since the request is only encoded once something is logged.
+func TestLogShowsRequestAsSent(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	for _, level := range []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel} {
+		var logs bytes.Buffer
+		h := minimalHandler(0, &Upstream{Host: new(Host), Dial: "unused.invalid:80"})
+		h.logger = zap.New(zapcore.NewCore(
+			zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&logs), level))
+		h.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(failingReader{errors.New("backend failed")}),
+				Request:    req,
+			}, nil
+		})
+		route := caddyhttp.Route{
+			Handlers: []caddyhttp.MiddlewareHandler{middlewareFunc(func(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+				r.Method, r.Host, r.RequestURI = "CHANGED", "changed", "/changed"
+				r.URL.Path = "/changed"
+				r.Header.Set("X-Test", "changed")
+				return next.ServeHTTP(w, r)
+			})},
+			HandlersRaw: []json.RawMessage{json.RawMessage(`{"handler":"copy_response"}`)},
+		}
+		if err := route.ProvisionHandlers(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		h.HandleResponse = []caddyhttp.ResponseHandler{{Routes: caddyhttp.RouteList{route}}}
+
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/sent", nil)
+		req.Header.Set("X-Test", "sent")
+		func() {
+			defer func() { _ = recover() }() // an incomplete response is aborted with a panic
+			_ = h.ServeHTTP(httptest.NewRecorder(), prepareTestRequest(req), nil)
+		}()
+
+		out := logs.String()
+		if !strings.Contains(out, "aborting with incomplete response") {
+			t.Fatalf("%s: expected a warning, got: %s", level, out)
+		}
+		if !strings.Contains(out, `"X-Test":["sent"]`) || strings.Contains(strings.ToLower(out), "changed") {
+			t.Errorf("%s: expected the request as it was sent, got: %s", level, out)
+		}
 	}
 }
