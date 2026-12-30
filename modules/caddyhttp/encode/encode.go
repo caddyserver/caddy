@@ -170,7 +170,7 @@ func hasNonEmptyValue(h http.Header, key string) bool {
 }
 
 func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	var encodingName string
+	var encodingName, ifNoneMatch string
 	for _, encName := range AcceptedEncodings(r, enc.Prefer) {
 		if _, ok := enc.writerPools[encName]; !ok {
 			continue // encoding not offered
@@ -189,6 +189,9 @@ func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 			if stripped != etag || len(etags) > 1 {
 				r.Header["If-None-Match"] = []string{stripped}
 			}
+			if stripped != etag {
+				ifNoneMatch = etag
+			}
 		}
 
 		break
@@ -197,6 +200,7 @@ func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 	// wrap even when no encoding was negotiated so eligible identity responses
 	// still carry Vary: Accept-Encoding for shared caches
 	w = enc.openResponseWriter(encodingName, w, r.Method == http.MethodConnect)
+	w.(*responseWriter).ifNoneMatch = ifNoneMatch
 	defer w.(*responseWriter).Close()
 
 	err := next.ServeHTTP(w, r)
@@ -267,6 +271,11 @@ type responseWriter struct {
 	incremental  bool
 	isConnect    bool
 	disabled     bool // disable encoding for this response
+	etagEncoded  bool // the encoding was already appended to the ETag
+
+	// the client's original If-None-Match value, if it
+	// had an ETag that we appended the encoding to
+	ifNoneMatch string
 }
 
 // WriteHeader stores the status to write when the time comes
@@ -300,6 +309,15 @@ func (rw *responseWriter) WriteHeader(status int) {
 	// header in the responseWriter.init() method but that is only called if we are writing a response body
 	if status == http.StatusNotModified && !httpguts.HeaderValuesContainsToken(h["Vary"], "Accept-Encoding") {
 		h["Vary"] = append(h["Vary"], "Accept-Encoding")
+	}
+
+	// A 304 must also have the same ETag as a 200, but init() usually isn't called
+	// without a body, so append the encoding here if the client has that version.
+	if status == http.StatusNotModified && rw.ifNoneMatch != "" {
+		if etag, ok := rw.encodedETag(); ok && strings.Contains(rw.ifNoneMatch, etag) {
+			h["Etag"] = []string{etag}
+			rw.etagEncoded = true
+		}
 	}
 
 	// write status immediately if status is 2xx and the request is CONNECT
@@ -533,6 +551,16 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
+// encodedETag returns the response's ETag with the encoding appended. It returns
+// false if there is none, if it's a weak one, or if this was already done.
+func (rw *responseWriter) encodedETag() (string, bool) {
+	etag := firstValue(rw.Header()["Etag"])
+	if etag == "" || strings.HasPrefix(etag, "W/") || rw.etagEncoded {
+		return "", false
+	}
+	return strings.TrimSuffix(etag, `"`) + "-" + rw.encodingName + `"`, true
+}
+
 // init should be called before we write a response, if rw.buf has contents.
 func (rw *responseWriter) init() {
 	// Don't initialize encoder for responses that must not be encoded.
@@ -565,9 +593,9 @@ func (rw *responseWriter) init() {
 		// (We have to strip the value we append from If-None-Match headers before
 		// sending subsequent requests back upstream, however, since upstream handlers
 		// don't know about our appending to their Etag since they've already done their work)
-		if etag := firstValue(hdr["Etag"]); etag != "" && !strings.HasPrefix(etag, "W/") {
-			etag = strings.TrimSuffix(etag, `"`) + "-" + rw.encodingName + `"`
+		if etag, ok := rw.encodedETag(); ok {
 			hdr["Etag"] = []string{etag}
+			rw.etagEncoded = true
 		}
 	}
 }
