@@ -167,7 +167,7 @@ func (r *Route) ProvisionHandlers(ctx caddy.Context, metrics *Metrics) error {
 	}
 
 	// Store metrics info for route-level instrumentation (applied once
-	// per route in wrapRoute, instead of per-handler which was redundant).
+	// per route in compiledRoute, instead of per-handler which was redundant).
 	r.metrics = metrics
 	r.metricsCtx = ctx
 	if len(r.Handlers) > 0 {
@@ -188,7 +188,7 @@ func (r *Route) ProvisionHandlers(ctx caddy.Context, metrics *Metrics) error {
 // This should only be done once during the request, just
 // before the middleware chain is executed.
 func (r Route) Compile(next Handler) Handler {
-	return wrapRoute(r)(next)
+	return &compiledRoute{route: &r, next: next}
 }
 
 // RouteList is a list of server routes that can
@@ -236,96 +236,85 @@ func (routes RouteList) ProvisionHandlers(ctx caddy.Context, metrics *Metrics) e
 // This should only be done either once during provisioning
 // for top-level routes, or on each request just before the
 // middleware chain is executed for subroutes.
+// The routes must not be modified afterward.
 func (routes RouteList) Compile(next Handler) Handler {
-	mid := make([]Middleware, 0, len(routes))
-	for _, route := range routes {
-		mid = append(mid, wrapRoute(route))
+	// subroutes are compiled on each request, so
+	// allocate all the links of the chain at once
+	chain := make([]compiledRoute, len(routes))
+	for i := len(routes) - 1; i >= 0; i-- {
+		chain[i] = compiledRoute{route: &routes[i], next: next}
+		next = &chain[i]
 	}
-	stack := next
-	for _, middleware := range slices.Backward(mid) {
-		stack = middleware(stack)
-	}
-	return stack
+	return next
 }
 
-// wrapRoute wraps route with a middleware and handler so that it can
-// be chained in and defer evaluation of its matchers to request-time.
-// Like wrapMiddleware, it is vital that this wrapping takes place in
-// its own stack frame so as to not overwrite the reference to the
-// intended route by looping and changing the reference each time.
-func wrapRoute(route Route) Middleware {
-	return func(next Handler) Handler {
-		return HandlerFunc(func(rw http.ResponseWriter, req *http.Request) error {
-			// TODO: Update this comment, it seems we've moved the copy into the handler?
-			// copy the next handler (it's an interface, so it's just
-			// a very lightweight copy of a pointer); this is important
-			// because this is a closure to the func below, which
-			// re-assigns the value as it compiles the middleware stack;
-			// if we don't make this copy, we'd affect the underlying
-			// pointer for all future request (yikes); we could
-			// alternatively solve this by moving the func below out of
-			// this closure and into a standalone package-level func,
-			// but I just thought this made more sense
-			nextCopy := next
+// compiledRoute is a handler that defers evaluation of its route's
+// matchers to request-time. It can be shared by concurrent requests
+// and must not be modified while serving them.
+type compiledRoute struct {
+	route *Route
+	next  Handler
+}
 
-			// if route is part of a group, ensure only the
-			// first matching route in the group is applied
-			var groups map[string]struct{}
-			if route.Group != "" {
-				groups = req.Context().Value(routeGroupCtxKey).(map[string]struct{})
+func (cr *compiledRoute) ServeHTTP(rw http.ResponseWriter, req *http.Request) error {
+	route, next := cr.route, cr.next
 
-				if _, ok := groups[route.Group]; ok {
-					// this group has already been satisfied by a
-					// matching route; skip without running matchers
-					return nextCopy.ServeHTTP(rw, req)
-				}
-			}
+	// if route is part of a group, ensure only the
+	// first matching route in the group is applied
+	var groups map[string]struct{}
+	if route.Group != "" {
+		groups = req.Context().Value(routeGroupCtxKey).(map[string]struct{})
 
-			// route must match at least one of the matcher sets
-			matches, err := route.MatcherSets.AnyMatchWithError(req)
-			if err != nil {
-				// allow matchers the opportunity to short circuit
-				// the request and trigger the error handling chain
-				return err
-			}
-			if !matches {
-				// call the next handler, and skip this one,
-				// since the matcher didn't match
-				return nextCopy.ServeHTTP(rw, req)
-			}
-
-			// this matching route satisfies the group
-			if groups != nil {
-				groups[route.Group] = struct{}{}
-			}
-
-			// make terminal routes terminate
-			if route.Terminal {
-				if _, ok := req.Context().Value(ErrorCtxKey).(error); ok {
-					nextCopy = errorEmptyHandler
-				} else {
-					nextCopy = emptyHandler
-				}
-			}
-
-			// compile this route's handler stack
-			for _, middleware := range slices.Backward(route.middleware) {
-				nextCopy = middleware(nextCopy)
-			}
-
-			// Apply metrics instrumentation once for the entire route,
-			// rather than wrapping each individual handler. This avoids
-			// redundant metrics collection that caused significant CPU
-			// overhead (see issue #4644).
-			if route.metrics != nil {
-				nextCopy = newMetricsInstrumentedRoute(
-					route.metricsCtx, route.handlerName, nextCopy, route.metrics,
-				)
-			}
-
-			return nextCopy.ServeHTTP(rw, req)
-		})
+		if _, ok := groups[route.Group]; ok {
+			// this group has already been satisfied by a
+			// matching route; skip without running matchers
+			return next.ServeHTTP(rw, req)
+		}
 	}
+
+	// route must match at least one of the matcher sets
+	matches, err := route.MatcherSets.AnyMatchWithError(req)
+	if err != nil {
+		// allow matchers the opportunity to short circuit
+		// the request and trigger the error handling chain
+		return err
+	}
+	if !matches {
+		// call the next handler, and skip this one,
+		// since the matcher didn't match
+		return next.ServeHTTP(rw, req)
+	}
+
+	// this matching route satisfies the group
+	if groups != nil {
+		groups[route.Group] = struct{}{}
+	}
+
+	// make terminal routes terminate
+	if route.Terminal {
+		if _, ok := req.Context().Value(ErrorCtxKey).(error); ok {
+			next = errorEmptyHandler
+		} else {
+			next = emptyHandler
+		}
+	}
+
+	// compile this route's handler stack
+	for _, middleware := range slices.Backward(route.middleware) {
+		next = middleware(next)
+	}
+
+	// Apply metrics instrumentation once for the entire route,
+	// rather than wrapping each individual handler. This avoids
+	// redundant metrics collection that caused significant CPU
+	// overhead (see issue #4644).
+	if route.metrics != nil {
+		next = newMetricsInstrumentedRoute(
+			route.metricsCtx, route.handlerName, next, route.metrics,
+		)
+	}
+
+	return next.ServeHTTP(rw, req)
 }
 
 // wrapMiddleware wraps mh such that it can be correctly
