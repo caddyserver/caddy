@@ -36,7 +36,7 @@ func init() {
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next() // consume directive name
 	if h.NextArg() {
-		return nil, h.ArgErr()
+		return nil, h.Errf("unexpected argument '%s'; options must be in a block", h.Val())
 	}
 	t := new(Templates)
 	for h.NextBlock(0) {

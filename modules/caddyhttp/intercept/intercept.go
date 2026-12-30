@@ -236,7 +236,7 @@ func (i *Intercept) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 	d.Next() // consume the directive name
 	if d.NextArg() {
-		return d.ArgErr()
+		return d.Errf("unexpected argument '%s'; options must be in a block", d.Val())
 	}
 	for d.NextBlock(0) {
 		// if the subdirective has an "@" prefix then we

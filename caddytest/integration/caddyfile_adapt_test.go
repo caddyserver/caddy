@@ -94,7 +94,7 @@ func TestCaddyfileBlockOnlyDirectivesRejectInlineArgs(t *testing.T) {
 	} {
 		out, _, err := adapter.Adapt([]byte(":8080 {\n"+tc.directive+"\n}"), nil)
 		if tc.wantErr {
-			if err == nil || !strings.Contains(err.Error(), "wrong argument count") {
+			if err == nil || !strings.Contains(err.Error(), "options must be in a block") {
 				t.Errorf("%q: expected argument error, got %v", tc.directive, err)
 			}
 			continue
