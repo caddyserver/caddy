@@ -1436,6 +1436,14 @@ func (s *Server) shouldLogRequest(r *http.Request) bool {
 		hostWithoutPort = r.Host
 	}
 
+	// an exact match is more specific than any wildcard
+	if _, ok := s.Logs.LoggerNames[strings.ToLower(hostWithoutPort)]; ok {
+		return true
+	}
+	if slices.ContainsFunc(s.Logs.SkipHosts, func(h string) bool { return strings.EqualFold(h, hostWithoutPort) }) {
+		return false
+	}
+
 	for loggerName := range s.Logs.LoggerNames {
 		if certmagic.MatchWildcard(hostWithoutPort, loggerName) {
 			// this host is mapped to a particular logger name

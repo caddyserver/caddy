@@ -2081,3 +2081,30 @@ func TestServer_DetermineTrustedProxy_BracketedIPv6(t *testing.T) {
 		assert.Equal(t, tc.expectedIP, clientIP, "X-Forwarded-For: %q, strict: %d", tc.xff, tc.strict)
 	}
 }
+
+func TestServer_ShouldLogRequest(t *testing.T) {
+	s := &Server{
+		accessLogger: zap.NewNop(),
+		Logs: &ServerLogConfig{
+			LoggerNames: map[string]StringArray{
+				"*.example.com":     {""},
+				"foo.other.example": {""},
+			},
+			SkipHosts: []string{"skip.example.com", "*.other.example"},
+		},
+	}
+	for host, expect := range map[string]bool{
+		"any.example.com":       true,
+		"skip.example.com":      false,
+		"SKIP.example.com:8443": false,
+		"any.other.example":     false,
+		"foo.other.example":     true,
+		"unmapped.net":          true,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = host
+		if actual := s.shouldLogRequest(r); actual != expect {
+			t.Errorf("%s: expected %t, got %t", host, expect, actual)
+		}
+	}
+}

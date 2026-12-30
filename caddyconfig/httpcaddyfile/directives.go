@@ -17,10 +17,8 @@ package httpcaddyfile
 import (
 	"encoding/json"
 	"maps"
-	"net"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
@@ -573,9 +571,8 @@ type serverBlock struct {
 // server block is interpreted to effectively match all hosts. An empty
 // string is never added to the slice.
 //
-// If loggerMode is true, then the non-standard ports of keys will be
-// joined to the hostnames. This is to effectively match the Host
-// header of requests that come in for that key.
+// If loggerMode is true, the hostnames are returned even if there
+// is also a key with an empty hostname portion.
 //
 // The resulting slice is not sorted but will never have duplicates.
 func (sb serverBlock) hostsFromKeys(loggerMode bool) []string {
@@ -591,14 +588,7 @@ func (sb serverBlock) hostsFromKeys(loggerMode bool) []string {
 			// never append an empty string
 			continue
 		}
-		if loggerMode &&
-			addr.Port != "" &&
-			addr.Port != strconv.Itoa(caddyhttp.DefaultHTTPPort) &&
-			addr.Port != strconv.Itoa(caddyhttp.DefaultHTTPSPort) {
-			hostMap[net.JoinHostPort(addr.Host, addr.Port)] = struct{}{}
-		} else {
-			hostMap[addr.Host] = struct{}{}
-		}
+		hostMap[addr.Host] = struct{}{}
 	}
 
 	// convert map to slice
