@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 // adminHandlerFixture sets up the global host state for an admin endpoint test
@@ -36,7 +37,7 @@ func adminHandlerFixture(t *testing.T, staticAddrs, dynamicAddrs []string) func(
 
 	dynamicHostsMu.Lock()
 	for _, addr := range dynamicAddrs {
-		dynamicHosts[addr] = new(dynamicHostEntry)
+		dynamicHosts[addr] = newDynamicHostEntry(new(Host), time.Now())
 	}
 	dynamicHostsMu.Unlock()
 
@@ -224,11 +225,11 @@ func TestAdminUpstreamsReportsFailCounts(t *testing.T) {
 	resetDynamicHosts()
 
 	const addr = "10.0.4.1:80"
-	entry := new(dynamicHostEntry)
-	_ = entry.host.countFail(3)
+	h := new(Host)
+	_ = h.countFail(3)
 
 	dynamicHostsMu.Lock()
-	dynamicHosts[addr] = entry
+	dynamicHosts[addr] = newDynamicHostEntry(h, time.Now())
 	dynamicHostsMu.Unlock()
 	defer func() {
 		dynamicHostsMu.Lock()

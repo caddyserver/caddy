@@ -265,6 +265,9 @@ func TestStaticUpstreamRecoversAfterFailDuration(t *testing.T) {
 	}
 }
 
+// TestStaticUpstreamHealthPersistedAcrossReprovisioning verifies that static
+// upstreams share a Host via the UsagePool, so a second call to provisionUpstreams
+// for the same address (as happens on config reload) sees the accumulated state.
 func TestStaticUpstreamHealthPersistedAcrossReprovisioning(t *testing.T) {
 	resetDynamicHosts()
 	h, cancel := newPassiveHandler(t, 2, time.Minute)
