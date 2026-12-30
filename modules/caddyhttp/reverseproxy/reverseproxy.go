@@ -678,6 +678,13 @@ func (b *bodyNopCloserIfNotRead) isEmpty() bool {
 	return b.empty && !b.consumed
 }
 
+// isExtendedConnectWebsocket reports whether r is an HTTP/2 or HTTP/3 Extended
+// CONNECT request upgrading to WebSocket.
+func isExtendedConnectWebsocket(r *http.Request) bool {
+	return (r.ProtoMajor == 2 && r.Method == http.MethodConnect && r.Header.Get(":protocol") == "websocket") ||
+		(r.ProtoMajor == 3 && r.Method == http.MethodConnect && r.Proto == "websocket")
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
@@ -695,8 +702,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	// Both use the same upgrade mechanism: server advertizes extended connect support, and client sends the pseudo header :protocol in a CONNECT request
 	// The quic-go http3 implementation also puts :protocol in r.Proto for CONNECT requests (quic-go/http3/headers.go@70-72,185,203)
 	// TODO: once we can reliably detect backend support this, it can be removed for those backends
-	if (r.ProtoMajor == 2 && r.Method == http.MethodConnect && r.Header.Get(":protocol") == "websocket") ||
-		(r.ProtoMajor == 3 && r.Method == http.MethodConnect && r.Proto == "websocket") {
+	if isExtendedConnectWebsocket(r) {
 		clonedReq.Header.Del(":protocol")
 		// keep the body for later use. http1.1 upgrade uses http.NoBody
 		caddyhttp.SetVar(clonedReq.Context(), "extended_connect_websocket_body", clonedReq.Body)
@@ -1045,7 +1051,12 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 	// attacks, so it is strongly recommended to only use this
 	// feature if absolutely required, if read timeouts are
 	// set, and if body size is limited
-	if h.RequestBuffers != 0 && req.Body != nil && !caddyhttp.IsIncremental(req.Header) {
+	//
+	// Never buffer bidirectional extended CONNECT streams (WebSocket /
+	// WebTransport): clients wait for the upgrade response before sending
+	// stream data, so buffering deadlocks the request.
+	if h.RequestBuffers != 0 && req.Body != nil && !caddyhttp.IsIncremental(req.Header) &&
+		!isExtendedConnectWebsocket(req) && !isWebTransportExtendedConnect(req) {
 		var readBytes int64
 		req.Body, readBytes = h.bufferedBody(req.Body, h.RequestBuffers)
 		// set Content-Length when body is fully buffered, and clear any

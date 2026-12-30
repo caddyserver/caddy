@@ -12,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 )
@@ -363,3 +364,49 @@ type upgradeHeaderRecorder struct{ *httptest.ResponseRecorder }
 
 // Stop after the headers are committed, before the tunnel starts.
 func (upgradeHeaderRecorder) FlushError() error { return io.ErrClosedPipe }
+
+type panicIfReadBody struct{}
+
+func (panicIfReadBody) Read([]byte) (int, error) {
+	panic("prepareRequest must not read or buffer extended CONNECT stream body")
+}
+func (panicIfReadBody) Close() error { return nil }
+
+func TestPrepareRequestSkipsBufferingForExtendedConnect(t *testing.T) {
+	tests := []struct {
+		name       string
+		protoMajor int
+		proto      string
+		headers    map[string]string
+		bufSize    int64
+	}{
+		{name: "h2 websocket 4k", protoMajor: 2, proto: "HTTP/2.0", headers: map[string]string{":protocol": "websocket"}, bufSize: 4096},
+		{name: "h2 websocket unbounded", protoMajor: 2, proto: "HTTP/2.0", headers: map[string]string{":protocol": "websocket"}, bufSize: -1},
+		{name: "h3 websocket 4k", protoMajor: 3, proto: "websocket", bufSize: 4096},
+		{name: "h3 webtransport 4k", protoMajor: 3, proto: webtransportProtocol, bufSize: 4096},
+		{name: "h3 webtransport unbounded", protoMajor: 3, proto: webtransportProtocol, bufSize: -1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origBody := panicIfReadBody{}
+			req := httptest.NewRequest(http.MethodConnect, "https://example.test/stream", origBody)
+			req.ProtoMajor = tc.protoMajor
+			req.Proto = tc.proto
+			req.ContentLength = -1
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			req = caddyhttp.PrepareRequest(req, caddy.NewReplacer(), httptest.NewRecorder(), nil)
+
+			h := &Handler{RequestBuffers: tc.bufSize}
+			clonedReq, err := h.prepareRequest(req, caddy.NewReplacer())
+			if err != nil {
+				t.Fatalf("prepareRequest() error = %v", err)
+			}
+			if _, buffered := clonedReq.Body.(*bodyReadCloser); buffered {
+				t.Fatal("prepareRequest() wrapped extended CONNECT body in bodyReadCloser")
+			}
+		})
+	}
+}
