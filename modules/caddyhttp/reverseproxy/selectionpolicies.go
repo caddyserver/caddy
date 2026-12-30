@@ -858,7 +858,7 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 		if !up.Available() {
 			continue
 		}
-		h := hash(up.String() + s) // important to hash key and server together
+		h := hash(up.String(), s) // important to hash key and server together
 		if h > highestHash {
 			highestHash = h
 			upstream = up
@@ -867,9 +867,13 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 	return upstream
 }
 
-// hash calculates a fast hash based on s.
-func hash(s string) uint64 {
-	return xxhash.Sum64String(s)
+// hash calculates a fast hash of s1 and s2 as if they were
+// one string, without allocating memory to join them.
+func hash(s1, s2 string) uint64 {
+	h := xxhash.New()
+	_, _ = h.WriteString(s1)
+	_, _ = h.WriteString(s2)
+	return h.Sum64()
 }
 
 func loadFallbackPolicy(d *caddyfile.Dispenser) (json.RawMessage, error) {
