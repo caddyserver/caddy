@@ -50,6 +50,15 @@ func (invoke *Invoke) ServeHTTP(w http.ResponseWriter, r *http.Request, next Han
 		return fmt.Errorf("invoke: route '%s' not found", invoke.Name)
 	}
 
+	// a route that keeps invoking itself would overflow the
+	// stack, which can't be recovered from and ends the process
+	count, _ := GetVar(r.Context(), invokeCountVar).(int)
+	if count >= maxInvokes {
+		return Error(http.StatusInternalServerError,
+			fmt.Errorf("invoke: route '%s' not run after %d invocations in one request; check whether it invokes itself", invoke.Name, count))
+	}
+	SetVar(r.Context(), invokeCountVar, count+1)
+
 	// a named route can be invoked more than once per request, so the
 	// groups satisfied by an earlier invocation must not affect this one
 	groups, _ := r.Context().Value(routeGroupCtxKey).(map[string]struct{})
@@ -62,6 +71,11 @@ func (invoke *Invoke) ServeHTTP(w http.ResponseWriter, r *http.Request, next Han
 		return next.ServeHTTP(w, r)
 	})).ServeHTTP(w, r)
 }
+
+const (
+	invokeCountVar = "invoke_count"
+	maxInvokes     = 1000
+)
 
 // Interface guards
 var (
