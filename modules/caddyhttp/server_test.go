@@ -90,7 +90,7 @@ func TestServer_LogRequest(t *testing.T) {
 
 	buf := bytes.Buffer{}
 	accLog := testLogger(buf.Write)
-	s.logRequest(accLog, req, wrec, &duration, nil, repl, bodyReader, shouldLogCredentials)
+	s.logRequest(accLog, zap.Skip(), req, wrec, &duration, nil, repl, bodyReader, shouldLogCredentials)
 
 	assert.JSONEq(t, `{
 		"msg":"handled request", "level":"info", "bytes_read":0,
@@ -118,7 +118,7 @@ func TestServer_LogRequest_WithTrace(t *testing.T) {
 
 	buf := bytes.Buffer{}
 	accLog := testLogger(buf.Write)
-	s.logRequest(accLog, req, wrec, &duration, nil, repl, bodyReader, shouldLogCredentials)
+	s.logRequest(accLog, zap.Skip(), req, wrec, &duration, nil, repl, bodyReader, shouldLogCredentials)
 
 	assert.JSONEq(t, `{
 		"msg":"handled request", "level":"info", "bytes_read":0,
@@ -147,7 +147,7 @@ func BenchmarkServer_LogRequest(b *testing.B) {
 	accLog := testLogger(buf.Write)
 
 	for b.Loop() {
-		s.logRequest(accLog, req, wrec, &duration, nil, repl, bodyReader, false)
+		s.logRequest(accLog, zap.Skip(), req, wrec, &duration, nil, repl, bodyReader, false)
 	}
 }
 
@@ -168,7 +168,7 @@ func BenchmarkServer_LogRequest_NopLogger(b *testing.B) {
 	accLog := zap.NewNop()
 
 	for b.Loop() {
-		s.logRequest(accLog, req, wrec, &duration, nil, repl, bodyReader, false)
+		s.logRequest(accLog, zap.Skip(), req, wrec, &duration, nil, repl, bodyReader, false)
 	}
 }
 
@@ -192,7 +192,7 @@ func BenchmarkServer_LogRequest_WithTrace(b *testing.B) {
 	accLog := testLogger(buf.Write)
 
 	for b.Loop() {
-		s.logRequest(accLog, req, wrec, &duration, nil, repl, bodyReader, false)
+		s.logRequest(accLog, zap.Skip(), req, wrec, &duration, nil, repl, bodyReader, false)
 	}
 }
 
@@ -1458,7 +1458,7 @@ func TestServer_LogRequest_WithWriteError(t *testing.T) {
 	accLog := testLogger(buf.Write)
 
 	writeErr := errors.New("write tcp: i/o timeout")
-	s.logRequest(accLog, req, wrec, &duration, &writeErr, repl, bodyReader, false)
+	s.logRequest(accLog, zap.Skip(), req, wrec, &duration, &writeErr, repl, bodyReader, false)
 
 	assert.JSONEq(t, `{
 		"msg":"handled request", "level":"info", "bytes_read":0,
@@ -1862,7 +1862,7 @@ func TestServerLogLevel(t *testing.T) {
 			rec := NewResponseRecorder(httptest.NewRecorder(), nil, nil)
 			rec.WriteHeader(tc.status)
 			duration := time.Millisecond
-			(&Server{}).logRequest(zap.New(core), req, rec, &duration, nil, NewTestReplacer(req), nil, false)
+			(&Server{}).logRequest(zap.New(core), zap.Skip(), req, rec, &duration, nil, NewTestReplacer(req), nil, false)
 			require.Equal(t, tc.count, logs.Len())
 			if tc.count > 0 {
 				assert.Equal(t, tc.want, logs.All()[0].Level)

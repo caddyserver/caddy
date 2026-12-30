@@ -2,7 +2,6 @@ package internal
 
 import (
 	"net/http"
-	"strings"
 
 	"go.uber.org/zap/zapcore"
 )
@@ -23,8 +22,8 @@ func (h LoggableHTTPHeader) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	}
 	for key, val := range h.Header {
 		if !h.ShouldLogCredentials {
-			switch strings.ToLower(key) {
-			case "cookie", "set-cookie", "authorization", "proxy-authorization":
+			switch http.CanonicalHeaderKey(key) { // unlike ToLower, rarely allocates
+			case "Cookie", "Set-Cookie", "Authorization", "Proxy-Authorization":
 				val = []string{"REDACTED"} // see #5669. I still think ▒▒▒▒ would be cool.
 			}
 		}

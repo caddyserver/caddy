@@ -135,6 +135,10 @@ func (slc ServerLogConfig) wrapLogger(logger *zap.Logger, req *http.Request) []*
 }
 
 func (slc ServerLogConfig) getLoggerHosts(host string) []string {
+	if len(slc.LoggerNames) == 0 {
+		return []string{slc.DefaultLoggerName}
+	}
+
 	// hostnames are case insensitive, keys were lowercased during provisioning
 	host = strings.ToLower(host)
 

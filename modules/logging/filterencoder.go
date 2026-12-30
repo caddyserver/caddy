@@ -459,8 +459,9 @@ func (fe FilterEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (
 	// ones, and I'm not 100% sure why; see end of
 	// https://github.com/uber-go/zap/issues/750
 	fe.wrapped = fe.wrapped.Clone()
+	var enc zapcore.ObjectEncoder = fe // convert once, it copies fe to the heap
 	for _, field := range fields {
-		field.AddTo(fe)
+		field.AddTo(enc)
 	}
 	return fe.wrapped.EncodeEntry(ent, nil)
 }
