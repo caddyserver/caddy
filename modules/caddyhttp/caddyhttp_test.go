@@ -3,6 +3,7 @@ package caddyhttp
 import (
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -151,6 +152,10 @@ func TestSanitizedPathJoin(t *testing.T) {
 
 func TestExpandRoot(t *testing.T) {
 	t.Setenv("CADDY_TEST_ROOT", "../srv/../app")
+	rootFile := filepath.Join(t.TempDir(), "root")
+	if err := os.WriteFile(rootFile, []byte("../app"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	r, repl := newVarsTestRequest(t, "", nil, nil)
 
 	for i, tc := range []struct {
@@ -182,6 +187,7 @@ func TestExpandRoot(t *testing.T) {
 		{root: "{v}/{v}", value: "..", wantErr: true},
 		{root: "{env.CADDY_TEST_ROOT}/{v}", value: "a", want: "../srv/../app/a"},
 		{root: "/srv/{env.CADDY_TEST_ROOT}", want: "/srv/../srv/../app"},
+		{root: "/srv/{file." + rootFile + "}", want: "/srv/../app"},
 		{root: "{http.vars.root}/public", value: "/srv/../app", want: "/srv/../app/public"},
 	} {
 		repl.Set("v", tc.value)

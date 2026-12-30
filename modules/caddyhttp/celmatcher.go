@@ -63,7 +63,7 @@ func init() {
 // subject to Caddy's compatibility guarantee.
 //
 // Placeholders passed to template matchers are literal values, except for
-// environment variables. Static strings retain the matcher's placeholder and
+// environment variables and files. Static strings retain the matcher's placeholder and
 // wildcard syntax, including when concatenated with placeholders, as long as
 // the placeholder values don't have wildcards. Regexp and URL-pattern matchers
 // retain their respective pattern languages.
@@ -539,8 +539,8 @@ func celMatcherIsRuntime(v ref.Val) bool {
 
 // celMatcherResolve returns the text of a string argument, and whether to compare
 // it literally. If not, it is a template for the matcher. Values containing any
-// of the wildcards make it literal, except for environment variables, which the
-// operator controls.
+// of the wildcards make it literal, except for environment variables and files,
+// which the operator controls.
 func celMatcherResolve(v ref.Val, repl *caddy.Replacer, wildcards string) (text string, literal bool) {
 	arg, ok := v.(celMatcherRuntimeString)
 	if !ok {
@@ -551,7 +551,7 @@ func celMatcherResolve(v ref.Val, repl *caddy.Replacer, wildcards string) (text 
 	}
 	text, _ = repl.ReplaceFunc(arg.template, func(key string, val any) (any, error) {
 		s := caddy.ToString(val)
-		if !strings.HasPrefix(key, "env.") && strings.ContainsAny(s, wildcards) {
+		if !isOperatorPlaceholder(key) && strings.ContainsAny(s, wildcards) {
 			literal = true
 		}
 		return s, nil
@@ -616,7 +616,7 @@ func celMatcherTemplate(e ast.Expr) (template string, pattern, ok bool) {
 		if strings.ContainsAny(name, `{}\`) {
 			return "", false, false
 		}
-		return "{" + name + "}", strings.HasPrefix(name, "env."), true
+		return "{" + name + "}", isOperatorPlaceholder(name), true
 	}
 	if e.AsCall().FunctionName() != operators.Add {
 		return "", false, false
