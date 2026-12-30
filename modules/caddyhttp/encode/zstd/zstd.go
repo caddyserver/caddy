@@ -149,7 +149,8 @@ func (z Zstd) encoderLevel() zstd.EncoderLevel {
 }
 
 func parseEncoderLevel(level string) (zstd.EncoderLevel, error) {
-	if ok, encLevel := zstd.EncoderLevelFromString(level); ok {
+	// levels above best need far too much memory and CPU for a web server
+	if ok, encLevel := zstd.EncoderLevelFromString(level); ok && encLevel <= zstd.SpeedBestCompression {
 		return encLevel, nil
 	}
 	return 0, fmt.Errorf("unexpected compression level, use one of '%s', '%s', '%s', '%s'",

@@ -41,6 +41,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/contrib/propagators/autoprop"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1703,7 +1704,24 @@ func (lb LoadBalancing) tryAgain(ctx caddy.Context, start time.Time, retries int
 func newTracedTransport(rt http.RoundTripper) http.RoundTripper {
 	return otelhttp.NewTransport(rt,
 		otelhttp.WithPropagators(autoprop.NewTextMapPropagator()),
+		otelhttp.WithClientTrace(tracePeer),
 	)
+}
+
+// tracePeer records the address of the upstream in the client span of ctx.
+// The span's server.address doesn't show it, since that is the Host header.
+func tracePeer(ctx context.Context) *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			span := oteltrace.SpanFromContext(ctx)
+			addr := info.Conn.RemoteAddr().String()
+			if ip, err := netip.ParseAddrPort(addr); err == nil {
+				addr = ip.Addr().String()
+				span.SetAttributes(semconv.NetworkPeerPort(int(ip.Port())))
+			}
+			span.SetAttributes(semconv.NetworkPeerAddress(addr))
+		},
+	}
 }
 
 // roundTrip sends req to the upstream. If req carries a valid span context,

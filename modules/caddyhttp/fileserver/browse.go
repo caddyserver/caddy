@@ -205,11 +205,9 @@ func (fsrv *FileServer) serveBrowse(fileSystem fs.FS, root, dirPath string, w ht
 		}
 
 		tplCtx := &templateContext{
-			TemplateContext: templates.TemplateContext{
-				Root:       fs,
-				Req:        r,
-				RespHeader: templates.WrappedHeader{Header: w.Header()},
-			},
+			Root:                  fs,
+			Req:                   r,
+			RespHeader:            templates.WrappedHeader{Header: w.Header()},
 			browseTemplateContext: listing,
 		}
 

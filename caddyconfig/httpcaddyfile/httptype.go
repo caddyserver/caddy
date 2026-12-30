@@ -266,7 +266,7 @@ func (st ServerType) Setup(
 			customLogs = append(customLogs, namedCustomLog{
 				name: caddy.DefaultLoggerName,
 				log: &caddy.CustomLog{
-					BaseLog: caddy.BaseLog{Level: zap.DebugLevel.CapitalString()},
+					Level: zap.DebugLevel.CapitalString(),
 				},
 			})
 		}

@@ -79,11 +79,10 @@ func parseUpstreamDialAddress(upstreamAddr string) (parsedAddr, error) {
 			// try to replace the port range with a dummy
 			// single port so that url.Parse() will succeed
 			if strings.Contains(err.Error(), "invalid port") && strings.Contains(err.Error(), "-") {
-				index := strings.LastIndex(upstreamAddr, ":")
-				if index == -1 {
+				_, portRange, ok := strings.CutLast(upstreamAddr, ":")
+				if !ok {
 					return parsedAddr{}, fmt.Errorf("parsing upstream URL: %v", err)
 				}
-				portRange := upstreamAddr[index+1:]
 				if strings.Count(portRange, "-") != 1 {
 					return parsedAddr{}, fmt.Errorf("parsing upstream URL: parse \"%v\": port range invalid: %v", upstreamAddr, portRange)
 				}
