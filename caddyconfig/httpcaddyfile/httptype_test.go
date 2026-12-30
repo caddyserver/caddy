@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -608,5 +609,33 @@ func TestWarnIfAdminAddress(t *testing.T) {
 		if actual != tc.expected {
 			t.Errorf("Test %d: expected %d warnings, got %d: %v", i, tc.expected, actual, warnings)
 		}
+	}
+}
+
+// BenchmarkAdaptManySites adapts sites with the patterns that scale worst:
+// a snippet imported by each one, own certificates, own or shared TLS
+// options, and a wildcard site with many matchers and handle blocks.
+func BenchmarkAdaptManySites(b *testing.B) {
+	for _, n := range []int{100, 1000} {
+		var sb strings.Builder
+		sb.WriteString("(common) {\n vars site {args[0]}\n redir /old /new\n respond ok\n}\n")
+		for i := range n {
+			tls := []string{"tls %d.crt %d.key", "tls user%d@example.com", "tls {\n protocols tls1.3\n }"}[i*3/n]
+			fmt.Fprintf(&sb, "site%d.example.com {\n %s\n import common %d\n}\n", i, strings.ReplaceAll(tls, "%d", strconv.Itoa(i)), i)
+		}
+		sb.WriteString("*.example.net {\n tls internal\n")
+		for i := range n {
+			fmt.Fprintf(&sb, " @%d host %d.example.net\n handle @%d {\n respond ok\n }\n", i, i, i)
+		}
+		sb.WriteString("}\n")
+
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := (caddyfile.Adapter{ServerType: ServerType{}}).Adapt([]byte(sb.String()), nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

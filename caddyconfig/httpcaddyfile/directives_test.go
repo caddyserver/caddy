@@ -359,3 +359,24 @@ func TestRegisterDirectiveOrderWithOrderOption(t *testing.T) {
 		t.Errorf("the order option leaked past its own adaptation, got: %s", out)
 	}
 }
+
+func TestNamedMatcherScope(t *testing.T) {
+	for i, tc := range []struct {
+		input   string
+		wantErr bool
+	}{
+		// blocks can use the matchers of their parents
+		{input: "handle {\n handle {\n respond @outer ok\n }\n }"},
+		{input: "handle {\n @inner path /b\n respond @outer ok\n respond @inner ok\n }"},
+		// but not the ones defined in their child or sibling blocks
+		{input: "handle {\n @inner path /b\n }\n respond @inner ok", wantErr: true},
+		{input: "handle /x {\n @inner path /b\n }\n handle {\n respond @inner ok\n }", wantErr: true},
+	} {
+		input := ":8080 {\n @outer path /a\n " + tc.input + "\n}"
+		adapter := caddyfile.Adapter{ServerType: ServerType{}}
+		_, _, err := adapter.Adapt([]byte(input), nil)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("Test %d: wantErr=%v, got error: %v", i, tc.wantErr, err)
+		}
+	}
+}
