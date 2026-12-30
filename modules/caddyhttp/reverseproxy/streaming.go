@@ -425,7 +425,7 @@ func makeStreamLogFields(streamUUID string) []zap.Field {
 
 // flushInterval returns the p.FlushInterval value, conditionally
 // overriding its value for a specific request/response.
-func (h Handler) flushInterval(req *http.Request, res *http.Response, incremental bool) time.Duration {
+func (h *Handler) flushInterval(req *http.Request, res *http.Response, incremental bool) time.Duration {
 	// The upstream asked for the response to be forwarded incrementally.
 	// See RFC 10036: https://www.rfc-editor.org/rfc/rfc10036.html
 	if incremental || caddyhttp.IsIncremental(res.Header) {
@@ -449,7 +449,7 @@ func (h Handler) flushInterval(req *http.Request, res *http.Response, incrementa
 	return time.Duration(h.FlushInterval)
 }
 
-func (h Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInterval time.Duration, logger *zap.Logger) error {
+func (h *Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInterval time.Duration, logger *zap.Logger) error {
 	var w io.Writer = dst
 
 	if flushInterval != 0 {
@@ -495,7 +495,7 @@ var errWritingDownstream = errors.New("writing")
 
 // copyBuffer returns any write errors or non-EOF read errors, and the amount
 // of bytes written.
-func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf *streamBuffer, logger *zap.Logger) (int64, error) {
+func (h *Handler) copyBuffer(dst io.Writer, src io.Reader, buf *streamBuffer, logger *zap.Logger) (int64, error) {
 	var written int64
 	for {
 		logger.Debug("waiting to read from upstream")

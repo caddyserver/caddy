@@ -503,11 +503,11 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-func (h Handler) streamLogsSkipHandshake() bool {
+func (h *Handler) streamLogsSkipHandshake() bool {
 	return h.StreamLogs != nil && h.StreamLogs.SkipHandshake
 }
 
-func (h Handler) streamLoggerForRequest(req *http.Request) *zap.Logger {
+func (h *Handler) streamLoggerForRequest(req *http.Request) *zap.Logger {
 	name := strings.TrimSpace(h.streamLogLoggerName)
 	if name == "" {
 		name = defaultStreamLoggerName
@@ -999,7 +999,7 @@ func normalizeWebsocketHeaders(header http.Header) {
 // properties of the cloned request and should be done just once (before
 // proxying) regardless of proxy retries. This assumes that no mutations
 // of the cloned request are performed by h during or after proxying.
-func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.Request, error) {
+func (h *Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.Request, error) {
 	// before cloning, so that a later handler also gets the whole body
 	normalizeEmptyHTTP3Body(req)
 
@@ -1162,7 +1162,7 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 // sitting in front of this server). If the request didn't have
 // the headers at all, then they will be added with the values
 // that we can glean from the request.
-func (h Handler) addForwardedHeaders(req *http.Request) error {
+func (h *Handler) addForwardedHeaders(req *http.Request) error {
 	// Check if the client is a trusted proxy
 	trusted := caddyhttp.GetVar(req.Context(), caddyhttp.TrustedProxyVarKey).(bool)
 
@@ -1874,7 +1874,7 @@ func (h *Handler) configureUpstream(upstream *Upstream) {
 // if it's explicitly configured to buffer all or EOF is reached when reading.
 // If reading fails, the body is returned as partially buffered, so the read error
 // is not hidden from the caller.
-func (h Handler) bufferedBody(originalBody io.ReadCloser, limit int64) (io.ReadCloser, int64) {
+func (h *Handler) bufferedBody(originalBody io.ReadCloser, limit int64) (io.ReadCloser, int64) {
 	if limit == 0 {
 		return originalBody, 0
 	}
