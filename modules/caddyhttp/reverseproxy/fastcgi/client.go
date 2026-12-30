@@ -320,15 +320,17 @@ func (c *client) Request(p map[string]string, req io.Reader) (resp *http.Respons
 	}
 	resp.Header = http.Header(mimeHeader)
 
-	if resp.Header.Get("Status") != "" {
-		statusNumber, statusInfo, statusIsCut := strings.Cut(resp.Header.Get("Status"), " ")
+	if status := resp.Header.Get("Status"); status != "" {
+		statusNumber, statusInfo, statusIsCut := strings.Cut(status, " ")
 		resp.StatusCode, err = strconv.Atoi(statusNumber)
-		if err != nil {
-			return resp, err
+		if err != nil || resp.StatusCode < 100 || resp.StatusCode > 999 {
+			return resp, fmt.Errorf("upstream sent an invalid status: %q", status)
 		}
 		if statusIsCut {
 			resp.Status = statusInfo
 		}
+		// it tells the server which status to send, it's not for the client (RFC 3875 section 6.3.3)
+		resp.Header.Del("Status")
 	} else if resp.Header.Get("Location") != "" {
 		resp.StatusCode = http.StatusFound
 	} else {

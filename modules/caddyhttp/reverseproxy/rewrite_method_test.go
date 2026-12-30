@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/rewrite"
 )
@@ -136,5 +137,20 @@ func TestRewriteMethodRemovesRequestBody(t *testing.T) {
 				t.Errorf("upstream request body = %q, want %q", gotRequestBody, tc.wantRequestBody)
 			}
 		})
+	}
+}
+
+// FastCGI takes CONTENT_LENGTH from the header, so it has to go with the body.
+func TestRewriteMethodRemovesContentLength(t *testing.T) {
+	req := prepareTestRequest(httptest.NewRequest(http.MethodPost, "http://example.com/", strings.NewReader("abc")))
+	req.Header.Set("Content-Length", "3")
+	repl := req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+
+	out, err := (&Handler{Rewrite: &rewrite.Rewrite{Method: http.MethodGet}}).prepareRequest(req, repl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := out.Header["Content-Length"]; ok || out.Body != nil {
+		t.Errorf("got Content-Length %q and body %v, want neither", got, out.Body)
 	}
 }

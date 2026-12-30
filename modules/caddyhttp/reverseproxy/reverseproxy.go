@@ -990,6 +990,7 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 		if changed && h.Rewrite.Method != "" && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
 			req.ContentLength = 0
 			req.Body = nil
+			req.Header.Del("Content-Length") // FastCGI takes CONTENT_LENGTH from it
 		}
 	}
 
