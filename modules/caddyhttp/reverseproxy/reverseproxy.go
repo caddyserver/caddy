@@ -1332,7 +1332,8 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// emit debug log with values we know are safe,
 	// or if there is no error, emit fuller log entry
-	// (lazily, as With would encode the request even if nothing is logged)
+	// (req is only encoded once something is logged; that is safe since it's
+	// our own clone, and http.RoundTripper forbids changing it from here on)
 	logger := h.logger.WithLazy(
 		zap.String("upstream", di.Upstream.String()),
 		zap.Duration("duration", duration),

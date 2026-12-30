@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -74,16 +75,19 @@ func (f middlewareFunc) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 // TestLogShowsRequestAsSent checks that log entries written after the
 // handle_response routes still have the request as it was sent to the
 // upstream, since the request is only encoded once something is logged.
+// So nothing may change it after the round trip.
 func TestLogShowsRequestAsSent(t *testing.T) {
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	defer cancel()
 
 	for _, level := range []zapcore.Level{zapcore.DebugLevel, zapcore.InfoLevel} {
 		var logs bytes.Buffer
+		var sent, sentCopy *http.Request
 		h := minimalHandler(0, &Upstream{Host: new(Host), Dial: "unused.invalid:80"})
 		h.logger = zap.New(zapcore.NewCore(
 			zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&logs), level))
 		h.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sent, sentCopy = req, req.Clone(req.Context())
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
@@ -118,6 +122,9 @@ func TestLogShowsRequestAsSent(t *testing.T) {
 		}
 		if !strings.Contains(out, `"X-Test":["sent"]`) || strings.Contains(strings.ToLower(out), "changed") {
 			t.Errorf("%s: expected the request as it was sent, got: %s", level, out)
+		}
+		if !reflect.DeepEqual(sent, sentCopy) {
+			t.Errorf("%s: the request was changed after the round trip: %+v, want %+v", level, sent, sentCopy)
 		}
 	}
 }
