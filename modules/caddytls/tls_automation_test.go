@@ -1,10 +1,17 @@
 package caddytls
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/caddyserver/certmagic"
 	"go.uber.org/zap"
+
+	"github.com/caddyserver/caddy/v2"
 )
 
 func TestAutomationPolicyIDNIssuerSelection(t *testing.T) {
@@ -173,4 +180,97 @@ func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {
 		ap.magic.ShouldEmitFunc = func(string) bool { return false }
 	}
 	return tlsApp
+}
+
+func TestTLSProvisionOnDemandAskBeforePolicies(t *testing.T) {
+	var askCalls atomic.Int32
+	askSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		askCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer askSrv.Close()
+
+	for _, tc := range []struct {
+		name     string
+		policies []*AutomationPolicy
+	}{
+		{
+			name: "catch-all on_demand policy",
+			policies: []*AutomationPolicy{
+				{
+					OnDemand:   true,
+					IssuersRaw: []json.RawMessage{json.RawMessage(`{"module":"acme"}`)},
+				},
+			},
+		},
+		{
+			name: "wildcard on_demand policy",
+			policies: []*AutomationPolicy{
+				{
+					SubjectsRaw: []string{"*.example.com"},
+					OnDemand:    true,
+					IssuersRaw:  []json.RawMessage{json.RawMessage(`{"module":"acme"}`)},
+				},
+			},
+		},
+		{
+			name: "catch-all get_certificate manager fallback",
+			policies: []*AutomationPolicy{
+				{
+					ManagersRaw: []json.RawMessage{json.RawMessage(`{"via":"http","url":"` + askSrv.URL + `"}`)},
+					IssuersRaw:  []json.RawMessage{json.RawMessage(`{"module":"acme"}`)},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			askCalls.Store(0)
+			tlsApp := &TLS{
+				Automation: &AutomationConfig{
+					Policies: tc.policies,
+					OnDemand: &OnDemandConfig{Ask: askSrv.URL},
+				},
+			}
+			ctx, err := caddy.ProvisionContext(new(caddy.Config))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = tlsApp.Cleanup() })
+
+			if err := tlsApp.Provision(ctx); err != nil {
+				t.Fatalf("TLS.Provision() failed with on_demand.ask configured: %v", err)
+			}
+
+			cfg := tlsApp.Automation.Policies[0].magic
+			if cfg.OnDemand == nil {
+				t.Fatal("expected OnDemand config to be set on automation policy")
+			}
+			if err := cfg.OnDemand.DecisionFunc(context.Background(), "tenant.example.com"); err != nil {
+				t.Fatalf("DecisionFunc() unexpected error: %v", err)
+			}
+			if got := askCalls.Load(); got != 1 {
+				t.Fatalf("expected ask endpoint to be called once, got %d", got)
+			}
+		})
+	}
+}
+
+func TestTLSProvisionOnDemandAskAndPermissionConflict(t *testing.T) {
+	tlsApp := &TLS{
+		Automation: &AutomationConfig{
+			OnDemand: &OnDemandConfig{
+				Ask:           "http://127.0.0.1:9999/check",
+				PermissionRaw: json.RawMessage(`{"module":"http","endpoint":"http://127.0.0.1:9999/perm"}`),
+			},
+		},
+	}
+	ctx, err := caddy.ProvisionContext(new(caddy.Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsApp.Cleanup() })
+
+	if err := tlsApp.Provision(ctx); err == nil {
+		t.Fatal("expected conflict error when both ask and permission are configured")
+	}
 }
