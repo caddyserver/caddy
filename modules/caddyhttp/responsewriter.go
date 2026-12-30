@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+	"sync/atomic"
 
 	"github.com/caddyserver/caddy/v2"
 )
@@ -154,7 +155,10 @@ type responseRecorder struct {
 	hijacked     bool
 	detached     bool
 
-	readSize *int
+	// hijackedSize is atomic because a proxy may write a WebSocket
+	// close message to the connection while it is still copying to it
+	hijackedSize atomic.Int64
+	readSize     *int
 }
 
 // NewResponseRecorder returns a new ResponseRecorder that can be
@@ -292,7 +296,7 @@ func (rr *responseRecorder) Status() int {
 // Size returns the number of bytes written,
 // not including the response headers.
 func (rr *responseRecorder) Size() int {
-	return rr.size
+	return rr.size + int(rr.hijackedSize.Load())
 }
 
 // Buffer returns the body buffer that rr was created with.
@@ -415,13 +419,13 @@ func (hc *hijackedConn) WriteTo(w io.Writer) (int64, error) {
 
 func (hc *hijackedConn) Write(p []byte) (int, error) {
 	n, err := hc.Conn.Write(p)
-	hc.rr.size += n
+	hc.rr.hijackedSize.Add(int64(n))
 	return n, err
 }
 
 func (hc *hijackedConn) ReadFrom(r io.Reader) (int64, error) {
 	n, err := io.Copy(hc.Conn, r)
-	hc.rr.size += int(n)
+	hc.rr.hijackedSize.Add(n)
 	return n, err
 }
 
