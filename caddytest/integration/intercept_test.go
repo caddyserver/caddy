@@ -131,6 +131,17 @@ func TestInterceptResponseOwnership(t *testing.T) {
 			header Content-Type application/replacement
 			respond "Hello, Caddy2!"
 		}
+		handle /auth {
+			header Content-Type text/plain
+			header X-Auth allowed
+			respond "auth service reply"
+		}
+		handle /auth-outside-copy {
+			forward_auth localhost:9080 {
+				uri /auth
+			}
+			copy_response
+		}
 		handle {
 			intercept {
 				handle_response {
@@ -164,6 +175,25 @@ func TestInterceptResponseOwnership(t *testing.T) {
 						}
 						respond "Hello, Caddy2!"
 					}
+					handle /auth-copy {
+						forward_auth localhost:9080 {
+							uri /auth
+						}
+						copy_response 201
+					}
+					handle /auth-copy-headers {
+						route {
+							forward_auth localhost:9080 {
+								uri /auth
+								copy_headers X-Auth
+							}
+							header X-Seen-Auth {http.request.header.X-Auth}
+							copy_response_headers {
+								include Content-Type X-Auth
+							}
+							respond "Hello, Caddy2!"
+						}
+					}
 					handle /error {
 						header X-Original changed
 						error "fallback" 503
@@ -193,6 +223,9 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		{"/copy-no-content", 204, "", map[string]string{"Content-Length": ""}},
 		{"/copy-not-modified", 304, "", nil},
 		{"/copy-headers", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/example"}},
+		{"/auth-copy", 201, "Hello, World!", map[string]string{"Content-Length": "13", "Content-Type": "application/example", "X-Auth": ""}},
+		{"/auth-copy-headers", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/example", "X-Auth": "", "X-Seen-Auth": "allowed"}},
+		{"/auth-outside-copy", 500, "fallback", nil},
 		{"/error", 503, "fallback", map[string]string{"X-Original": "", "Content-Length": "8"}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {

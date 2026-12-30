@@ -1480,8 +1480,19 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		}
 		ctx := context.WithValue(origReq.Context(), caddyhttp.ResponseCopyCtxKey, copyContext)
 
+		// restore any outer ResponseCopyContext (or clear this proxy's)
+		// when falling through to handlers past this proxy (e.g.
+		// forward_auth's 2xx response flow)
+		outerCopyContext := origReq.Context().Value(caddyhttp.ResponseCopyCtxKey)
+		routeNext := next
+		if next != nil {
+			routeNext = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				return next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), caddyhttp.ResponseCopyCtxKey, outerCopyContext)))
+			})
+		}
+
 		// pass the request through the response handler routes
-		routeErr := rh.Routes.Compile(next).ServeHTTP(rw, origReq.WithContext(ctx))
+		routeErr := rh.Routes.Compile(routeNext).ServeHTTP(rw, origReq.WithContext(ctx))
 
 		// close the response body afterwards, since we don't need it anymore;
 		// either a route had 'copy_response' which already consumed the body,
