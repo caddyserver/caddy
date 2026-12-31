@@ -16,65 +16,67 @@ package fileserver
 
 import (
 	"context"
-	"io/fs"
+	"net/http"
 	"net/http/httptest"
-	"os"
+	"strings"
 	"testing"
 
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2"
 )
 
-// TestNatLexSort confirms that both sort methods work: For "lex", a
-// lexicographic sort returns "foo1.txt" < "foo10.txt" < "foo2.txt", while a
-// "natural" sort returns a human-intuitive order: "foo2.txt" < "foo10.txt"
-func TestNatLexSort(t *testing.T) {
-	fsrv := &FileServer{Browse: &Browse{}}
-
-	base := "./testdata"
-	dirName := "natsort"
-
-	fsys := os.DirFS(base)
-	f, err := fsys.Open(dirName)
-	if err != nil {
-		t.Fatalf("opening testdata dir: %v", err)
+func TestNaturalLess(t *testing.T) {
+	// every element must sort before all the ones after it
+	sorted := []string{
+		"", "0", "00", "1", "1.2", "1.10", "01", "2", "10", "99999999999999999998", "99999999999999999999",
+		"report.txt", "report1.txt", "report1a.txt", "report01.txt", "report2.txt", "report10.txt", "reports.txt", "é",
 	}
-	defer f.Close()
-
-	repl := caddyhttp.NewTestReplacer(httptest.NewRequest("GET", "/", nil))
-
-	listing, err := fsrv.loadDirectoryContents(context.Background(), fsys, f.(fs.ReadDirFile), base, "/natsort/", repl)
-	if err != nil {
-		t.Fatalf("loadDirectoryContents returned error: %v", err)
-	}
-
-	if len(listing.Items) != 3 {
-		t.Fatalf("expected 3 items in listing, got %d", len(listing.Items))
-	}
-
-	cases := []struct {
-		Method string
-		Want   []string
-	}{
-		{sortMethodNatural, []string{"foo1.txt", "foo2.txt", "foo10.txt"}},
-		{sortMethodLexicographic, []string{"foo1.txt", "foo10.txt", "foo2.txt"}},
-	}
-
-	for _, c := range cases {
-		listing.applySortAndLimit(sortByNameDirFirst, sortOrderAsc, c.Method, "", "")
-
-		got := []string{}
-		for _, item := range listing.Items {
-			got = append(got, item.Name)
-		}
-
-		if len(got) != len(c.Want) {
-			t.Fatalf("expected %v items, got %v", len(got), len(c.Want))
-		}
-
-		for i := range c.Want {
-			if got[i] != c.Want[i] {
-				t.Fatalf("unexpected item at index %v: got %v, want %v", i, got, c.Want)
+	for i, a := range sorted {
+		for j, b := range sorted {
+			if actual := naturalLess(a, b); actual != (i < j) {
+				t.Errorf("naturalLess(%q, %q): expected %t, got %t", a, b, i < j, actual)
 			}
+		}
+	}
+}
+
+func TestBrowseSortMethod(t *testing.T) {
+	const natural, lexical = "d3 d10 a2 b", "d10 d3 a2 b"
+	for i, tc := range []struct {
+		config, query string
+		expected      string
+		wantErr       bool
+	}{
+		{expected: natural},
+		{config: "lexical", expected: lexical},
+		{config: "natural", expected: natural},
+		{config: "bogus", wantErr: true},
+		{query: "?sort_method=lexical", expected: lexical},
+		{config: "lexical", query: "?sort_method=natural", expected: natural},
+		{config: "lexical", query: "?sort_method=bogus", expected: lexical},
+		{query: "?sort=name", expected: "a2 b d3 d10"},
+		{query: "?sort=name&order=desc", expected: "d10 d3 b a2"},
+		{query: "?sort=name&sort_method=lexical", expected: "a2 b d10 d3"},
+	} {
+		ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+		defer cancel()
+		fsrv := &FileServer{Browse: &Browse{SortMethod: tc.config}}
+		if err := fsrv.Provision(ctx); (err != nil) != tc.wantErr {
+			t.Errorf("Test %d: expected error: %t, got: %v", i, tc.wantErr, err)
+		}
+		if tc.wantErr {
+			continue
+		}
+
+		listing := &browseTemplateContext{Items: []fileInfo{
+			{Name: "b"}, {Name: "d10", IsDir: true}, {Name: "a2"}, {Name: "d3", IsDir: true},
+		}}
+		fsrv.browseApplyQueryParams(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/"+tc.query, nil), listing)
+		var names []string
+		for _, item := range listing.Items {
+			names = append(names, item.Name)
+		}
+		if actual := strings.Join(names, " "); actual != tc.expected {
+			t.Errorf("Test %d: expected %s, got %s", i, tc.expected, actual)
 		}
 	}
 }

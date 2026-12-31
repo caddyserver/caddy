@@ -1,65 +1,53 @@
+// Copyright 2015 Matthew Holt and The Caddy Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package fileserver
 
-func isDigit(b byte) bool { return '0' <= b && b <= '9' }
+import "strings"
 
-// naturalLess compares two strings using natural ordering. This means that e.g.
-// "abc2" < "abc12".
-//
-// Non-digit sequences and numbers are compared separately. The former are
-// compared bytewise, while digits are compared numerically (except that
-// the number of leading zeros is used as a tie-breaker, so e.g. "2" < "02")
-//
-// Limitation: only ASCII digits (0-9) are considered.
-//
-// This implementation is copied from https://github.com/fvbommel/sortorder,
-// which is MIT licensed.
-func naturalLess(str1, str2 string) bool {
-	idx1, idx2 := 0, 0
-	for idx1 < len(str1) && idx2 < len(str2) {
-		c1, c2 := str1[idx1], str2[idx2]
-		dig1, dig2 := isDigit(c1), isDigit(c2)
-		switch {
-		case dig1 != dig2: // Digits before other characters.
-			return dig1 // True if LHS is a digit, false if the RHS is one.
-		case !dig1: // && !dig2, because dig1 == dig2
-			// UTF-8 compares bytewise-lexicographically, no need to decode
-			// codepoints.
-			if c1 != c2 {
-				return c1 < c2
+// naturalLess reports whether a sorts before b when runs of ASCII digits
+// are compared by numeric value and everything else bytewise. Equal numbers
+// with fewer leading zeros sort first.
+func naturalLess(a, b string) bool {
+	for a != "" && b != "" {
+		numA, numB := a[:digitPrefixLen(a)], b[:digitPrefixLen(b)]
+		if numA == "" || numB == "" {
+			if a[0] != b[0] {
+				return a[0] < b[0]
 			}
-			idx1++
-			idx2++
-		default: // Digits
-			// Eat zeros.
-			for ; idx1 < len(str1) && str1[idx1] == '0'; idx1++ {
-			}
-			for ; idx2 < len(str2) && str2[idx2] == '0'; idx2++ {
-			}
-			// Eat all digits.
-			nonZero1, nonZero2 := idx1, idx2
-			for ; idx1 < len(str1) && isDigit(str1[idx1]); idx1++ {
-			}
-			for ; idx2 < len(str2) && isDigit(str2[idx2]); idx2++ {
-			}
-			// If lengths of numbers with non-zero prefix differ, the shorter
-			// one is less.
-			if len1, len2 := idx1-nonZero1, idx2-nonZero2; len1 != len2 {
-				return len1 < len2
-			}
-			// If they're equally long, string comparison is correct.
-			if nr1, nr2 := str1[nonZero1:idx1], str2[nonZero2:idx2]; nr1 != nr2 {
-				return nr1 < nr2
-			}
-			// Otherwise, the one with less zeros is less.
-			// Because everything up to the number is equal, comparing the index
-			// after the zeros is sufficient.
-			if nonZero1 != nonZero2 {
-				return nonZero1 < nonZero2
-			}
+			a, b = a[1:], b[1:]
+			continue
 		}
-		// They're identical so far, so continue comparing.
+		valA, valB := strings.TrimLeft(numA, "0"), strings.TrimLeft(numB, "0")
+		if len(valA) != len(valB) {
+			return len(valA) < len(valB)
+		}
+		if valA != valB {
+			return valA < valB
+		}
+		if len(numA) != len(numB) {
+			return len(numA) < len(numB)
+		}
+		a, b = a[len(numA):], b[len(numB):]
 	}
-	// So far they are identical. At least one is ended. If the other continues,
-	// it sorts last.
-	return len(str1) < len(str2)
+	return len(a) < len(b)
+}
+
+func digitPrefixLen(s string) int {
+	n := 0
+	for n < len(s) && '0' <= s[n] && s[n] <= '9' {
+		n++
+	}
+	return n
 }
