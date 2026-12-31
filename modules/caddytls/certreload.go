@@ -22,6 +22,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -107,34 +108,87 @@ func (t *TLS) reloadCertFile(ctx context.Context, file certFile) (changed bool, 
 		return false, err
 	}
 
-	t.loadedMu.Lock()
-	defer t.loadedMu.Unlock()
 	if ctx.Err() != nil {
 		return false, ctx.Err() // the app was stopped in the meantime
 	}
-	hash, err := t.loadedMagic.CacheUnmanagedTLSCertificate(ctx, cert.Certificate, cert.Tags)
+	hash, err := t.cacheLoadedCert(ctx, cert)
 	if err != nil {
 		return false, fmt.Errorf("caching certificate: %w", err)
 	}
+	t.loadedMu.Lock()
+	defer t.loadedMu.Unlock()
 	t.certFiles[file.name] = loadedCertFile{sum: sum, hash: hash}
-	t.loaded[hash] = ""
-
-	// remove the previous certificate, unless another file has the same one
-	if _, ok := t.loaded[old.hash]; !ok || old.hash == hash {
-		return true, nil
-	}
-	for _, other := range t.certFiles {
-		if other.hash == old.hash {
-			return true, nil
-		}
-	}
-	delete(t.loaded, old.hash)
-	certCacheMu.RLock()
-	defer certCacheMu.RUnlock()
-	if certCache != nil {
-		certCache.Remove([]string{old.hash})
+	if old.hash != "" {
+		t.unloadCert(old.hash)
 	}
 	return true, nil
+}
+
+// certUsers counts how many times each certificate is loaded by all configs. During
+// a config reload, two of them share the cache and may reload files at any time.
+var (
+	certUsers   = make(map[[sha256.Size]byte]int)
+	certUsersMu sync.Mutex
+)
+
+// loadedCert is a certificate that this config has loaded at least once.
+type loadedCert struct {
+	id    [sha256.Size]byte // in certUsers
+	count int
+}
+
+// cacheLoadedCert adds a manually loaded certificate to the cache. Don't hold a lock when
+// calling it: event handlers run meanwhile, and may use this app or load another config.
+func (t *TLS) cacheLoadedCert(ctx context.Context, cert Certificate) (hash string, err error) {
+	id := sha256.Sum256(slices.Concat(cert.Certificate.Certificate...))
+
+	// count it before it is cached, so that no other config removes it
+	certUsersMu.Lock()
+	certUsers[id]++
+	certUsersMu.Unlock()
+	hash, err = t.loadedMagic.CacheUnmanagedTLSCertificate(ctx, cert.Certificate, cert.Tags)
+	if err != nil {
+		releaseCert(id, "", 1)
+		return "", err
+	}
+
+	t.loadedMu.Lock()
+	defer t.loadedMu.Unlock()
+	if t.cleanedUp {
+		releaseCert(id, hash, 1)
+		return "", context.Canceled
+	}
+	t.loaded[hash] = loadedCert{id: id, count: t.loaded[hash].count + 1}
+	return hash, nil
+}
+
+// unloadCert undoes one call of cacheLoadedCert. t.loadedMu must be locked.
+func (t *TLS) unloadCert(hash string) {
+	cert, ok := t.loaded[hash]
+	if !ok {
+		return // the app was cleaned up
+	}
+	if cert.count--; cert.count == 0 {
+		delete(t.loaded, hash)
+	} else {
+		t.loaded[hash] = cert
+	}
+	releaseCert(cert.id, hash, 1)
+}
+
+// releaseCert removes a certificate from the cache if there are no other users.
+func releaseCert(id [sha256.Size]byte, hash string, count int) {
+	certUsersMu.Lock()
+	defer certUsersMu.Unlock()
+	if certUsers[id] -= count; certUsers[id] > 0 {
+		return
+	}
+	delete(certUsers, id)
+	certCacheMu.RLock()
+	defer certCacheMu.RUnlock()
+	if certCache != nil && hash != "" {
+		certCache.Remove([]string{hash})
+	}
 }
 
 // keepCertFilesReloaded starts checking certificate files for changes.
