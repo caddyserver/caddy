@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/caddyserver/certmagic"
 	"github.com/tailscale/tscert"
@@ -110,6 +111,11 @@ type HTTPCertGetter struct {
 	ctx context.Context
 }
 
+// httpCertGetterClient has a timeout because other handshakes for the
+// same name wait until a request is finished. It's long because the
+// server may only obtain the certificate when it gets the request.
+var httpCertGetterClient = &http.Client{Timeout: time.Minute}
+
 // CaddyModule returns the Caddy module information.
 func (hcg HTTPCertGetter) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -155,7 +161,7 @@ func (hcg HTTPCertGetter) GetCertificate(ctx context.Context, hello *tls.ClientH
 		return nil, err
 	}
 
-	resp, err := http.DefaultClient.Do(req) //nolint:gosec // SSRF false positive... request URI comes from config
+	resp, err := httpCertGetterClient.Do(req) //nolint:gosec // SSRF false positive... request URI comes from config
 	if err != nil {
 		return nil, err
 	}
