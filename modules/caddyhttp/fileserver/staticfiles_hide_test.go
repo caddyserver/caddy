@@ -212,3 +212,30 @@ func TestHideRelativeConfigDir(t *testing.T) {
 		t.Errorf("caddyfile.go is hidden; hide list: %v", fsrv.Hide)
 	}
 }
+
+func TestHideEscapedBrace(t *testing.T) {
+	root := t.TempDir()
+	fsrv := FileServer{Root: root, Hide: []string{root + separator + `a\}b`}}
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+	if err := fsrv.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	name := filepath.Join(root, "a}b", "secret.txt")
+	if hide := fsrv.transformHidePaths(caddy.NewReplacer()); !fileHidden(name, hide) {
+		t.Errorf("%s is not hidden; hide list: %v", name, hide)
+	}
+}
+
+func BenchmarkTransformHidePaths(b *testing.B) {
+	repl := caddy.NewReplacer()
+	fsrv := &FileServer{
+		Hide:       []string{"/etc/caddy/Caddyfile", ".git", "/var/www/secret"},
+		hideStatic: true, // all entries static; set during Provision in real use
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = fsrv.transformHidePaths(repl)
+	}
+}

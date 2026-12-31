@@ -185,6 +185,9 @@ type FileServer struct {
 
 	fsmap caddy.FileSystems
 
+	// true if no Hide entry needs the replacer, so Hide can be used as is
+	hideStatic bool
+
 	logger *zap.Logger
 }
 
@@ -231,8 +234,14 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 
 	// for hide paths that are static (i.e. no placeholders), we can transform them into
 	// absolute paths before the server starts for very slight performance improvement
+	fsrv.hideStatic = true
 	for i, h := range fsrv.Hide {
-		if !strings.Contains(h, "{") && strings.Contains(h, separator) {
+		// the replacer also unescapes "\}", so look for both braces
+		if strings.ContainsAny(h, "{}") {
+			fsrv.hideStatic = false
+			continue
+		}
+		if strings.Contains(h, separator) {
 			if abs, err := caddy.FastAbs(h); err == nil {
 				fsrv.Hide[i] = abs
 			}
@@ -708,9 +717,12 @@ func (fsrv *FileServer) mapDirOpenError(fileSystem fs.FS, originalErr error, nam
 }
 
 // transformHidePaths performs replacements for all the elements of fsrv.Hide and
-// makes them absolute paths (if they contain a path separator), then returns a
-// new list of the transformed values.
+// makes them absolute paths (if they contain a path separator), then returns the
+// transformed values. The returned list must not be modified.
 func (fsrv *FileServer) transformHidePaths(repl *caddy.Replacer) []string {
+	if fsrv.hideStatic {
+		return fsrv.Hide
+	}
 	hide := make([]string, len(fsrv.Hide))
 	for i := range fsrv.Hide {
 		hide[i] = repl.ReplaceAll(fsrv.Hide[i], "")
