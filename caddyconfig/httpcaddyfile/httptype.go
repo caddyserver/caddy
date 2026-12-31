@@ -804,6 +804,7 @@ func (st *ServerType) serversFromPairings(
 			// tls: connection policies
 			if cpVals, ok := sblock.pile["tls.connection_policy"]; ok {
 				// tls connection policies
+				var clientAuthUsed, clientAuthTurnedOff bool
 				for _, cpVal := range cpVals {
 					// Policies are parsed once per original server block. Each listener
 					// rewrites and consolidates them independently.
@@ -837,6 +838,11 @@ func (st *ServerType) serversFromPairings(
 					}
 
 					clientAuthOff := cp.ClientAuthentication != nil && !cp.ClientAuthentication.Active()
+					clientAuthTurnedOff = clientAuthTurnedOff || clientAuthOff
+					clientAuthUsed = clientAuthUsed || (cp.ClientAuthentication != nil && !clientAuthOff)
+					if clientAuthTurnedOff && clientAuthUsed {
+						return nil, fmt.Errorf("client_auth is both configured and turned off with 'mode off' for the same site: %v", hosts)
+					}
 					if clientAuthOff {
 						cp.ClientAuthentication = nil
 					}

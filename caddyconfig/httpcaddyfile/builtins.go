@@ -253,6 +253,8 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 				if cp.ClientAuthentication.Active() {
 					return nil, segment.Err("client_auth mode off cannot be combined with other client authentication options")
 				}
+			} else if !cp.ClientAuthentication.Active() {
+				return nil, segment.Err("client_auth has no options; to turn off client authentication, use: mode off")
 			}
 		case "alpn":
 			args := h.RemainingArgs()

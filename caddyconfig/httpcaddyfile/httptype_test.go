@@ -508,6 +508,30 @@ func TestClientAuthOffValidation(t *testing.T) {
 			input:   "example.com {\n\ttls {\n\t\tclient_auth {\n\t\t\tmode off\n\t\t\ttrusted_leaf_cert AA==\n\t\t}\n\t}\n}",
 			wantErr: "client_auth mode off cannot be combined with other client authentication options",
 		},
+		{
+			name:    "no options",
+			input:   "example.com {\n\ttls {\n\t\tclient_auth {\n\t\t}\n\t}\n}",
+			wantErr: "client_auth has no options",
+		},
+		{
+			name: "off and configured for the same site",
+			input: `(common) {
+				tls {
+					client_auth {
+						mode off
+					}
+				}
+			}
+			*.example.com, example.com {
+				import common
+				tls {
+					client_auth {
+						mode require
+					}
+				}
+			}`,
+			wantErr: "client_auth is both configured and turned off",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := caddyfile.Adapter{ServerType: ServerType{}}
