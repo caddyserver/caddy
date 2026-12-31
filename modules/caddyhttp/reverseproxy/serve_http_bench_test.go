@@ -65,9 +65,7 @@ func BenchmarkServeHTTP(b *testing.B) {
 		"Vary":                   {"Accept-Encoding"},
 		"X-Content-Type-Options": {"nosniff"},
 	}}
-	for _, u := range h.Upstreams {
-		h.provisionUpstream(u, false)
-	}
+	h.provisionUpstreams(h.Upstreams, false)
 
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/some/path?query=1", nil)
 	req.RemoteAddr = "192.0.2.1:54321"
