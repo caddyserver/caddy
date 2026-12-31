@@ -140,7 +140,6 @@ type TLS struct {
 	bgCtx              context.Context
 	bgCancel           context.CancelFunc
 	bgWg               *sync.WaitGroup
-	storageCleanTicker *time.Ticker
 	echRotateInterval  time.Duration
 	logger             *zap.Logger
 	events             *caddyevents.App
@@ -506,9 +505,6 @@ func (t *TLS) Stop() error {
 	// cancel all background goroutines (storage cleaner, ECH rotation/publication, etc.)
 	if t.bgCancel != nil {
 		t.bgCancel()
-	}
-	if t.storageCleanTicker != nil {
-		t.storageCleanTicker.Stop()
 	}
 	// wait for all background goroutines to finish before returning,
 	// ensuring no background storage users are active when module Cleanup() runs
@@ -953,7 +949,7 @@ func (t *TLS) HasCertificateForSubject(subject string) bool {
 
 // keepStorageClean starts a goroutine that immediately cleans up all
 // known storage units if it was not recently done, and then runs the
-// operation at every tick from t.storageCleanTicker.
+// operation at every storage clean interval.
 func (t *TLS) keepStorageClean() {
 	if t.bgCtx == nil {
 		parentCtx := t.ctx.Context
@@ -965,7 +961,6 @@ func (t *TLS) keepStorageClean() {
 	if t.bgWg == nil {
 		t.bgWg = new(sync.WaitGroup)
 	}
-	t.storageCleanTicker = time.NewTicker(t.storageCleanInterval())
 	t.bgWg.Add(1)
 	go func(ctx context.Context) {
 		defer t.bgWg.Done()
@@ -974,12 +969,14 @@ func (t *TLS) keepStorageClean() {
 				log.Printf("[PANIC] storage cleaner: %v\n%s", err, debug.Stack())
 			}
 		}()
+		ticker := time.NewTicker(t.storageCleanInterval())
+		defer ticker.Stop()
 		t.cleanStorageUnits(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.storageCleanTicker.C:
+			case <-ticker.C:
 				t.cleanStorageUnits(ctx)
 			}
 		}
