@@ -18,9 +18,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,4 +109,58 @@ func TestLoggerNamesCaseInsensitive(t *testing.T) {
 		}
 	}
 	t.Errorf("no access log entry from logger %q for host %q, got %q", "http.log.access.mixed", "MIXED.example.org", logs)
+}
+
+func TestAccessLogExternalRotation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open file can't be renamed on Windows")
+	}
+	filename := filepath.Join(t.TempDir(), "access.log")
+	tester := caddytest.NewTester(t)
+	load := func() {
+		t.Helper()
+		config := fmt.Sprintf("{\n admin localhost:2999\n}\nhttp://localhost:9080 {\n respond ok\n log {\n output file %q {\n roll_disabled\n }\n }\n}", filename)
+		req, err := http.NewRequest(http.MethodPost, "http://localhost:2999/load", strings.NewReader(config))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "text/caddyfile")
+		req.Header.Set("Cache-Control", "must-revalidate") // like caddy reload --force
+		tester.AssertResponseCode(req, http.StatusOK).Body.Close()
+	}
+	expectRequestLogged := func(uri, file string) {
+		t.Helper()
+		tester.AssertGetResponse("http://localhost:9080"+uri, http.StatusOK, "ok")
+		// the entry may be written after the response was received
+		for range 300 {
+			if logs, _ := os.ReadFile(file); bytes.Contains(logs, []byte(`"uri":"`+uri+`"`)) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s wasn't logged to %s", uri, file)
+	}
+
+	tester.InitServer(`{"admin": {"listen": "localhost:2999"}}`, "json")
+	load()
+	expectRequestLogged("/before", filename)
+	if err := os.Rename(filename, filename+".1"); err != nil {
+		t.Fatal(err)
+	}
+	expectRequestLogged("/rotated", filename+".1")
+	load()
+	expectRequestLogged("/reloaded", filename)
+
+	// some tools create the new file themselves
+	if err := os.Rename(filename, filename+".2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filename, []byte("existing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load()
+	expectRequestLogged("/again", filename)
+	if logs, _ := os.ReadFile(filename); !bytes.HasPrefix(logs, []byte("existing\n")) {
+		t.Error("the new file was truncated")
+	}
 }

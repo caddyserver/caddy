@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DeRuina/timberjack"
@@ -100,7 +101,9 @@ type FileWriter struct {
 	DirMode string `json:"dir_mode,omitempty"`
 
 	// Roll toggles log rolling or rotation, which is
-	// enabled by default.
+	// enabled by default. When disabled, reloading the configuration reopens
+	// the file if an external rotator has moved it. Use `caddy reload --force`
+	// when the configuration is unchanged.
 	Roll *bool `json:"roll,omitempty"`
 
 	// When a log file reaches approximately this size,
@@ -183,15 +186,11 @@ func (fw FileWriter) WriterKey() string {
 	return "file:" + fw.Filename
 }
 
-// OpenWriter opens a new file writer.
-func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
+func (fw FileWriter) openFile() (*os.File, error) {
 	modeIfCreating := os.FileMode(fw.Mode)
 	if modeIfCreating == 0 {
 		modeIfCreating = 0o600
 	}
-
-	// roll log files as a sensible default to avoid disk space exhaustion
-	roll := fw.Roll == nil || *fw.Roll
 
 	// Ensure directory exists before opening the file.
 	dirPath := filepath.Dir(fw.Filename)
@@ -224,38 +223,31 @@ func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	closeFile := true
-	defer func() {
-		if closeFile {
-			_ = file.Close()
+	if mode := os.FileMode(fw.Mode); mode != 0 {
+		info, err := file.Stat()
+		if err == nil && info.Mode().Perm() != mode.Perm() {
+			err = file.Chmod(mode)
 		}
-	}()
-	info, err := file.Stat()
-	if roll {
-		_ = file.Close() // timberjack will reopen it on its own
-		closeFile = false
-	}
-
-	// Ensure already existing files have the right mode, since OpenFile will not set the mode in such case.
-	if configuredMode := os.FileMode(fw.Mode); configuredMode != 0 {
 		if err != nil {
-			return nil, fmt.Errorf("unable to stat log file to see if we need to set permissions: %v", err)
-		}
-		// only chmod if the configured mode is different
-		if info.Mode()&os.ModePerm != configuredMode&os.ModePerm {
-			if err = os.Chmod(fw.Filename, configuredMode); err != nil {
-				return nil, err
-			}
+			_ = file.Close()
+			return nil, err
 		}
 	}
+	return file, nil
+}
 
-	// if not rolling, then the plain file handle is all we need
-	if !roll {
-		closeFile = false
-		return file, nil
+// OpenWriter opens a new file writer.
+func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
+	file, err := fw.openFile()
+	if err != nil {
+		return nil, err
 	}
+	if fw.Roll != nil && !*fw.Roll {
+		return &reopenableFile{config: fw, file: file}, nil
+	}
+	_ = file.Close() // timberjack will reopen it on its own
 
-	// otherwise, return a rolling log
+	// Apply the defaults for a rolling log.
 	if fw.RollSizeMB == 0 {
 		fw.RollSizeMB = 100
 	}
@@ -301,6 +293,49 @@ func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
 		BackupTimeFormat: fw.BackupTimeFormat,
 		FileMode:         os.FileMode(fw.Mode),
 	}, nil
+}
+
+// reopenableFile is shared by loggers in overlapping configurations.
+type reopenableFile struct {
+	config FileWriter
+	mu     sync.RWMutex
+	file   *os.File
+}
+
+func (w *reopenableFile) Write(p []byte) (int, error) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.file.Write(p)
+}
+
+// Close only takes the read lock, because a write to a pipe
+// may be stalled until the file is closed.
+func (w *reopenableFile) Close() error {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.file.Close()
+}
+
+// Reopen switches to the file at the configured path
+// if that is no longer the file that is open.
+// It must not be called concurrently.
+func (w *reopenableFile) Reopen() error {
+	old, err := w.file.Stat()
+	if err != nil {
+		return err
+	}
+	if current, err := os.Stat(w.config.Filename); err == nil && os.SameFile(old, current) {
+		return nil
+	}
+	file, err := w.config.openFile()
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.file.Close()
+	w.file = file
+	return nil
 }
 
 // normalizeDirPerm ensures that read bits also have execute bits set.

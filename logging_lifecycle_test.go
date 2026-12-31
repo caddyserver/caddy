@@ -216,19 +216,71 @@ func (w *lifecycleLogWriter) Write(p []byte) (int, error) {
 	}
 	return w.buffer.Write(p)
 }
+
 func (w *lifecycleLogWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
 	return nil
 }
+
 func (w *lifecycleLogWriter) contents() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buffer.String()
 }
+
 func (w *lifecycleLogWriter) isClosed() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.closed
+}
+
+func TestLoggingReopenSharedWriters(t *testing.T) {
+	prepareLoggingLifecycle(t)
+	first := &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: t.Name() + "/first"}}
+	second := &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: t.Name() + "/second"}}
+	config := func() *Config {
+		return &Config{Admin: &AdminConfig{Disabled: true}, Logging: &Logging{Logs: map[string]*CustomLog{
+			DefaultLoggerName: {BaseLog: BaseLog{writerOpener: first}},
+			"shared":          {BaseLog: BaseLog{writerOpener: first}},
+			"second":          {BaseLog: BaseLog{writerOpener: second}},
+		}}}
+	}
+	provisionLifecycleLogging(t, config().Logging)
+	if err := Validate(config()); err != nil {
+		t.Fatal(err)
+	}
+	broken := config()
+	broken.Admin.Config = &ConfigSettings{LoadRaw: json.RawMessage(`{"module":"nonexistent"}`)}
+	if _, err := run(broken, true); err == nil {
+		t.Fatal("expected missing config loader to fail")
+	}
+	for _, w := range []*lifecycleReopener{first, second} {
+		if w.reopened != 0 {
+			t.Errorf("%s reopened by validation or a failed reload", w.key)
+		}
+	}
+	ctx, err := run(config(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.cfg.cancelFunc(nil)
+	for _, w := range []*lifecycleReopener{first, second} {
+		if w.reopened != 1 {
+			t.Errorf("%s reopened %d times, want 1", w.key, w.reopened)
+		}
+	}
+}
+
+type lifecycleReopener struct {
+	lifecycleLogWriter
+	reopened int
+}
+
+func (w *lifecycleReopener) OpenWriter() (io.WriteCloser, error) { return w, nil }
+
+func (w *lifecycleReopener) Reopen() error {
+	w.reopened++
+	return nil
 }

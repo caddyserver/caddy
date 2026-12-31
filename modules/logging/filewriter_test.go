@@ -17,10 +17,12 @@
 package logging
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -734,5 +736,81 @@ func TestCaddyfile_RollInterval(t *testing.T) {
 				t.Errorf("got %v seconds, want %v", gotSecs, tt.wantSecs)
 			}
 		})
+	}
+}
+
+func TestReopenFile(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "access.log")
+	noRoll := false
+	opened, err := FileWriter{Filename: filename, Roll: &noRoll}.OpenWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := opened.(*reopenableFile)
+	defer w.Close()
+
+	file := w.file
+	if err := w.Reopen(); err != nil || w.file != file {
+		t.Errorf("the same file must not be reopened (error: %v)", err)
+	}
+
+	// if it can't be opened, keep the old one
+	if err := os.Rename(filename, filename+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filename, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Reopen(); err == nil || w.file != file {
+		t.Errorf("expected an error and the old file to be kept (error: %v)", err)
+	}
+	if err := os.Remove(filename); err != nil {
+		t.Fatal(err)
+	}
+
+	// no entry may be lost or written twice
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			if _, err := w.Write([]byte("entry\n")); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err := w.Reopen(); err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
+	before, _ := os.ReadFile(filename + ".1")
+	after, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(before, []byte("entry\n")) + bytes.Count(after, []byte("entry\n")); n != 100 {
+		t.Errorf("expected 100 entries, got %d", n)
+	}
+}
+
+// Writing to a pipe that nobody reads must not prevent closing it.
+func TestCloseFileDuringStalledWrite(t *testing.T) {
+	r, pipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := &reopenableFile{file: pipe}
+	go func() { _, _ = w.Write(make([]byte, 1<<20)) }() // more than a pipe holds
+	if _, err := r.Read(make([]byte, 1)); err != nil {  // the write has started
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- w.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("closing waited for the stalled write")
 	}
 }
