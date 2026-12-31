@@ -147,7 +147,7 @@ func TestCacheUsesRunningApp(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if err := caddy.Run(&caddy.Config{
 		Admin:   &caddy.AdminConfig{Disabled: true},
-		AppsRaw: caddy.ModuleMap{"tls": []byte(`{"disable_storage_clean": true}`)},
+		AppsRaw: caddy.ModuleMap{"tls": []byte(`{"disable_storage_clean": true, "cache": {"capacity": 1}}`)},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -186,11 +186,17 @@ func TestCacheUsesRunningApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := &TLS{DisableStorageClean: true, Automation: &AutomationConfig{}}
+	next := &TLS{DisableStorageClean: true, Automation: &AutomationConfig{}, Cache: &CertCacheOptions{Capacity: 2}}
 	if err := next.Provision(ctx); err != nil {
 		t.Fatal(err)
 	}
 	expectCalls("next app provisioned", 1)
+
+	// other apps may load certificates before the next app is started
+	if err := cfg.ManageSync(t.Context(), []string{"example.net"}); err != nil {
+		t.Fatal(err)
+	}
+	expectCalls("next app has more capacity", 2)
 	if err := next.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +206,7 @@ func TestCacheUsesRunningApp(t *testing.T) {
 	if err := errors.Join(next.Stop(), next.Cleanup()); err != nil {
 		t.Fatal(err)
 	}
-	expectCalls("next config failed", 1)
+	expectCalls("next config failed", 2)
 }
 
 func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {

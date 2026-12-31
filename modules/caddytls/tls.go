@@ -222,6 +222,12 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	certCacheMu.Lock()
 	if certCache == nil {
 		certCache = certmagic.NewCache(cacheOpts)
+	} else if running, err := caddy.ActiveContext().AppIfConfigured("tls"); err == nil && running != nil {
+		// but make room for this config's certificates, because
+		// they may be loaded before this app is started
+		opts := running.(*TLS).cacheOpts
+		opts.Capacity = max(opts.Capacity, cacheOpts.Capacity)
+		certCache.SetOptions(opts)
 	}
 	certCacheMu.Unlock()
 
