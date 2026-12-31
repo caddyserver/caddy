@@ -16,6 +16,7 @@ package caddyhttp
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 
 	"github.com/caddyserver/caddy/v2"
@@ -44,11 +45,37 @@ func (Invoke) CaddyModule() caddy.ModuleInfo {
 
 func (invoke *Invoke) ServeHTTP(w http.ResponseWriter, r *http.Request, next Handler) error {
 	server := r.Context().Value(ServerCtxKey).(*Server)
-	if route, ok := server.NamedRoutes[invoke.Name]; ok {
-		return route.Compile(next).ServeHTTP(w, r)
+	route, ok := server.NamedRoutes[invoke.Name]
+	if !ok {
+		return fmt.Errorf("invoke: route '%s' not found", invoke.Name)
 	}
-	return fmt.Errorf("invoke: route '%s' not found", invoke.Name)
+
+	// a route that keeps invoking itself would overflow the
+	// stack, which can't be recovered from and ends the process
+	count, _ := GetVar(r.Context(), invokeCountVar).(int)
+	if count >= maxInvokes {
+		return Error(http.StatusInternalServerError,
+			fmt.Errorf("invoke: route '%s' not run after %d invocations in one request; check whether it invokes itself", invoke.Name, count))
+	}
+	SetVar(r.Context(), invokeCountVar, count+1)
+
+	// a named route can be invoked more than once per request, so the
+	// groups satisfied by an earlier invocation must not affect this one
+	groups, _ := r.Context().Value(routeGroupCtxKey).(map[string]struct{})
+	outer := maps.Clone(groups)
+	clear(groups)
+
+	return route.Compile(HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		clear(groups)
+		maps.Copy(groups, outer)
+		return next.ServeHTTP(w, r)
+	})).ServeHTTP(w, r)
 }
+
+const (
+	invokeCountVar = "http.handlers.invoke.count" // unlikely to collide with a var set in the config
+	maxInvokes     = 1000
+)
 
 // Interface guards
 var (
