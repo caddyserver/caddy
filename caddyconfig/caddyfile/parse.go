@@ -394,6 +394,8 @@ func (p *parser) directives(braced bool) (bool, error) {
 // other words, call Next() to access the first token that was
 // imported.
 func (p *parser) doImport(nesting int) error {
+	start := p.cursor
+
 	// syntax checks
 	if !p.NextArg() {
 		return p.ArgErr()
@@ -440,9 +442,8 @@ func (p *parser) doImport(nesting int) error {
 		}
 	}
 
-	// splice out the import directive and its arguments
-	// (2 tokens, plus the length of args)
-	tokensBefore := p.tokens[:p.cursor-1-len(args)-len(blockTokens)]
+	// splice out the import directive, its arguments and its block
+	tokensBefore := p.tokens[:start]
 	tokensAfter := p.tokens[p.cursor+1:]
 	var importedTokens []Token
 	var nodes []string
@@ -610,7 +611,7 @@ func (p *parser) doImport(nesting int) error {
 	// splice the imported tokens in the place of the import statement
 	// and rewind cursor so Next() will land on first imported token
 	p.tokens = append(tokensBefore, append(tokensCopy, tokensAfter...)...)
-	p.cursor -= len(args) + len(blockTokens) + 1
+	p.cursor = start
 
 	return nil
 }
