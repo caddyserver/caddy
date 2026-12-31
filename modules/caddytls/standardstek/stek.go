@@ -49,13 +49,6 @@ func (s *standardSTEKProvider) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-func (s *standardSTEKProvider) log() *zap.Logger {
-	if s.logger != nil {
-		return s.logger
-	}
-	return caddy.Log()
-}
-
 // Initialize sets the configuration for s and returns the starting keys.
 func (s *standardSTEKProvider) Initialize(config *caddytls.SessionTicketService) ([][32]byte, error) {
 	// keep a reference to the config; we'll need it when rotating keys
@@ -99,7 +92,7 @@ func (s *standardSTEKProvider) Next(doneChan <-chan struct{}) <-chan [][32]byte 
 func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) {
 	defer func() {
 		if err := recover(); err != nil {
-			s.log().Error("panic in standard STEK rotation", zap.Any("error", err), zap.ByteString("stack", debug.Stack()))
+			s.logger.Error("panic in standard STEK rotation", zap.Any("error", err), zap.ByteString("stack", debug.Stack()))
 		}
 	}()
 	for {
@@ -115,7 +108,7 @@ func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- 
 			keysCopy, err = s.stekConfig.RotateSTEKs(keysCopy)
 			if err != nil {
 				// TODO: improve this handling
-				s.log().Error("generating STEK", zap.Error(err))
+				s.logger.Error("generating STEK", zap.Error(err))
 				continue
 			}
 

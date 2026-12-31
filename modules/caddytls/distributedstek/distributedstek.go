@@ -204,19 +204,12 @@ func (s *Provider) rotateKeys(oldSTEK distributedSTEK) (distributedSTEK, error) 
 	return newSTEK, nil
 }
 
-func (s *Provider) log() *zap.Logger {
-	if s.logger != nil {
-		return s.logger
-	}
-	return caddy.Log()
-}
-
 // rotate rotates keys on a regular basis, sending each updated set of
 // keys down keysChan, until doneChan is closed.
 func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) {
 	defer func() {
 		if err := recover(); err != nil {
-			s.log().Error("panic in distributed STEK rotation", zap.Any("error", err), zap.ByteString("stack", debug.Stack()))
+			s.logger.Error("panic in distributed STEK rotation", zap.Any("error", err), zap.ByteString("stack", debug.Stack()))
 		}
 	}()
 	for {
@@ -225,7 +218,7 @@ func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) 
 			dstek, err := s.getSTEK()
 			if err != nil {
 				// TODO: improve this handling
-				s.log().Error("loading STEK", zap.Error(err))
+				s.logger.Error("loading STEK", zap.Error(err))
 				continue
 			}
 
