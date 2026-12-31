@@ -26,6 +26,10 @@ import (
 	"sync"
 	"testing"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
@@ -688,4 +692,40 @@ func TestConnectionPolicyHandshakeContextConcurrentRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestClientAuthRequireWarning(t *testing.T) {
+	const warning = "accepts any client certificate"
+	for name, tc := range map[string]struct {
+		clientAuth ClientAuthentication
+		want       bool
+	}{
+		"trust pool only": {ClientAuthentication{Mode: "require", CARaw: json.RawMessage(`{"provider": "system"}`)}, true},
+		"verifier": {ClientAuthentication{
+			Mode: "require", CARaw: json.RawMessage(`{"provider": "system"}`),
+			VerifiersRaw: []json.RawMessage{json.RawMessage(`{"verifier": "leaf"}`)},
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, err := caddy.ProvisionContext(new(caddy.Config))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, original, logs := caddy.BufferedLog()
+			defer caddy.UnbufferDefaultLogger(original)
+			policies := ConnectionPolicies{{ClientAuthentication: &tc.clientAuth}}
+			if err := policies.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := false
+			core, observed := observer.New(zapcore.WarnLevel)
+			logs.FlushTo(zap.New(core))
+			for _, entry := range observed.All() {
+				got = got || strings.Contains(entry.Message, warning)
+			}
+			if got != tc.want {
+				t.Errorf("warning logged: %t, want %t", got, tc.want)
+			}
+		})
+	}
 }

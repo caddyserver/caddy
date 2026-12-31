@@ -944,7 +944,7 @@ func (clientauth *ClientAuthentication) ConfigureTLSConfig(cfg *tls.Config) erro
 	// enforce CA verification by adding CA certs to the ClientCAs pool
 	if clientauth.ca != nil {
 		cfg.ClientCAs = clientauth.ca.CertPool()
-		if clientauth.Mode == "require" && len(clientauth.verifiers) == 0 && len(clientauth.TrustedLeafCerts) == 0 {
+		if clientauth.Mode == "require" && len(clientauth.VerifiersRaw) == 0 && len(clientauth.verifiers) == 0 && len(clientauth.TrustedLeafCerts) == 0 {
 			caddy.Log().Named("tls.connection_policy").Warn("client auth mode 'require' accepts any client certificate, even if not signed by a CA in the trust pool; use mode 'require_and_verify' to enforce the trust pool")
 		}
 	}
