@@ -240,4 +240,8 @@ func TestErrorRoutesDoNotServeInvalidHostPath(t *testing.T) {
 			t.Errorf("host %q: got %d %q", host, code, body)
 		}
 	}
+	// a single dot would make the root the directory of all sites
+	if code, body := get(".", "/a.example/index.txt"); code != http.StatusBadRequest || strings.Contains(body, "site a") {
+		t.Errorf("host %q: got %d %q", ".", code, body)
+	}
 }

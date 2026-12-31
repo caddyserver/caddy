@@ -590,8 +590,8 @@ func (s *Server) isHyphenatedVariant(key string) bool {
 
 var defaultProtocols = []string{"h1", "h2", "h3"}
 
-// errInvalidHost is returned for a request whose Host is not safe to use.
-var errInvalidHost = errors.New("invalid host")
+// errRejected marks a request whose method or host the server refused.
+var errRejected = errors.New("request rejected")
 
 var (
 	ServerHeader = "Caddy"
@@ -808,9 +808,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = s.Errors.WithError(r, err)
 
 	var fields []zapcore.Field
-	// a rejected Host must not reach error routes either, since they can
-	// use {host} in a file path or upstream address just like normal routes
-	if s.Errors != nil && len(s.Errors.Routes) > 0 && !errors.Is(err, errInvalidHost) {
+	// error routes may use the host, or rely on the root that normal routes set,
+	// so don't run them for a request that was rejected before routing
+	if s.Errors != nil && len(s.Errors.Routes) > 0 && !errors.Is(err, errRejected) {
 		// execute user-defined error handling route
 		if err2 := s.errorHandlerChain.ServeHTTP(w, r); err2 == nil {
 			// user's error route handled the error response successfully, so now just log the error
@@ -950,13 +950,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 				)
 			}
 		}
-		return HandlerError{StatusCode: http.StatusMethodNotAllowed}
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method too long", errRejected),
+			StatusCode: http.StatusMethodNotAllowed,
+		}
 	}
 
 	// RFC 9112 section 3.2 requires rejecting HTTP/1.1 requests without Host.
 	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
 		return HandlerError{
-			Err:        errors.New("rfc9112 forbids empty Host"),
+			Err:        fmt.Errorf("%w: rfc9112 forbids empty Host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
@@ -969,7 +972,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !httpguts.ValidHostHeader(r.Host) || (host != "" && strings.Trim(host, ".") == "") {
 		return HandlerError{
-			Err:        errInvalidHost,
+			Err:        fmt.Errorf("%w: invalid host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
