@@ -590,6 +590,9 @@ func (s *Server) isHyphenatedVariant(key string) bool {
 
 var defaultProtocols = []string{"h1", "h2", "h3"}
 
+// errRejected marks a request whose method or host the server refused.
+var errRejected = errors.New("request rejected")
+
 var (
 	ServerHeader = "Caddy"
 	serverHeader = []string{ServerHeader}
@@ -669,7 +672,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer idleReader.HandlerDone()
 		r.Body = idleReader
-		w = &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: w}, reader: idleReader}
+		w = &readDeadlineWriter{ResponseWriter: w, reader: idleReader}
 	}
 	if s.WriteIdleTimeout > 0 {
 		idleWriter = &IdleTimeoutWriter{
@@ -805,7 +808,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = s.Errors.WithError(r, err)
 
 	var fields []zapcore.Field
-	if s.Errors != nil && len(s.Errors.Routes) > 0 {
+	// error routes may use the host, or rely on the root that normal routes set,
+	// so don't run them for a request that was rejected before routing
+	if s.Errors != nil && len(s.Errors.Routes) > 0 && !errors.Is(err, errRejected) {
 		// execute user-defined error handling route
 		if err2 := s.errorHandlerChain.ServeHTTP(w, r); err2 == nil {
 			// user's error route handled the error response successfully, so now just log the error
@@ -945,13 +950,25 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 				)
 			}
 		}
-		return HandlerError{StatusCode: http.StatusMethodNotAllowed}
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method too long", errRejected),
+			StatusCode: http.StatusMethodNotAllowed,
+		}
+	}
+
+	// Methods are case-sensitive, so matchers don't treat "post" as POST, but
+	// many apps do. No common method has lowercase letters, so refuse them.
+	if strings.ToUpper(r.Method) != r.Method {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method %q must be uppercase", errRejected, r.Method),
+			StatusCode: http.StatusBadRequest,
+		}
 	}
 
 	// RFC 9112 section 3.2 requires rejecting HTTP/1.1 requests without Host.
 	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
 		return HandlerError{
-			Err:        errors.New("rfc9112 forbids empty Host"),
+			Err:        fmt.Errorf("%w: rfc9112 forbids empty Host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
@@ -964,7 +981,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !httpguts.ValidHostHeader(r.Host) || (host != "" && strings.Trim(host, ".") == "") {
 		return HandlerError{
-			Err:        errors.New("invalid host"),
+			Err:        fmt.Errorf("%w: invalid host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
@@ -1927,6 +1944,7 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
+	ipAddr = ipAddr.Unmap()
 
 	// Check if the client is a trusted proxy
 	if s.trustedProxies == nil {
@@ -1978,7 +1996,7 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 		if err != nil {
 			continue
 		}
-		return ipAddr.String()
+		return ipAddr.Unmap().String()
 	}
 
 	// We didn't find a valid IP
@@ -2013,6 +2031,7 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 			if err != nil {
 				continue
 			}
+			ipAddr = ipAddr.Unmap()
 			if !isTrustedClientIP(ipAddr, trusted) {
 				return ipAddr.String()
 			}

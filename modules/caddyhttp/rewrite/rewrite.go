@@ -21,6 +21,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 
@@ -460,106 +462,103 @@ func buildQueryString(qs string, repl *caddy.Replacer) string {
 }
 
 // trimPathPrefix is like strings.TrimPrefix, but customized for advanced URI
-// path prefix matching. The string prefix will be trimmed from the beginning
-// of escapedPath if escapedPath starts with prefix. Rather than a naive 1:1
-// comparison of each byte to determine if escapedPath starts with prefix,
-// both strings are iterated in lock-step, and if prefix has a '%' encoding
-// at a particular position, escapedPath must also have the same encoding
-// representation for that character. In other words, if the prefix string
-// uses the escaped form for a character, escapedPath must literally use the
-// same escape at that position. Otherwise, all character comparisons are
-// performed in normalized/unescaped space.
+// path prefix matching; see cutPathPrefix for how characters are compared.
 func trimPathPrefix(escapedPath, prefix string) string {
-	var iPath, iPrefix int
-	for iPath < len(escapedPath) && iPrefix < len(prefix) {
-		prefixCh := prefix[iPrefix]
-		ch := string(escapedPath[iPath])
-
-		if ch == "%" && !hasValidPercentEncoding(prefix, iPrefix) && len(escapedPath) >= iPath+3 {
-			var err error
-			ch, err = url.PathUnescape(escapedPath[iPath : iPath+3])
-			if err != nil {
-				// should be impossible unless EscapedPath() is returning invalid values!
-				return escapedPath
-			}
-			iPath += 2
-		}
-
-		// prefix comparisons are case-insensitive to consistency with
-		// path matcher, which is case-insensitive for good reasons
-		if !strings.EqualFold(ch, string(prefixCh)) {
-			return escapedPath
-		}
-
-		iPath++
-		iPrefix++
+	if rest, ok := cutPathPrefix(escapedPath, prefix); ok {
+		return rest
 	}
-
-	// if we iterated through the entire prefix, we found it, so trim it
-	if iPrefix >= len(prefix) {
-		return escapedPath[iPath:]
-	}
-
-	// otherwise we did not find the prefix
 	return escapedPath
 }
 
-// trimPathSuffix is the suffix counterpart of trimPathPrefix: it trims suffix
-// from the end of escapedPath using the same escape-aware, case-insensitive
-// comparison semantics. Both strings are iterated in lock-step from their ends,
-// and if escapedPath has a '%' encoding at a particular position where the
-// suffix pattern uses the decoded character, escapedPath's escape is decoded so
-// the comparison happens in normalized/unescaped space. Conversely, if the
-// suffix pattern itself uses an escape (`%xx`), escapedPath must literally use
-// the same escape at that position (the escapes are then compared byte-for-byte).
-//
-// A naive reverse-then-trimPathPrefix approach cannot be used here: reversing
-// the strings moves the '%' to the end of each escape sequence, which defeats
-// trimPathPrefix's escape detection (it expects '%' to precede the two hex
-// digits) and makes escaped path bytes compare unequal to their decoded form.
+// trimPathSuffix is the suffix counterpart of trimPathPrefix.
 func trimPathSuffix(escapedPath, suffix string) string {
-	iPath, iSuffix := len(escapedPath), len(suffix)
-	for iPath > 0 && iSuffix > 0 {
-		suffixCh := suffix[iSuffix-1]
-		ch := string(escapedPath[iPath-1])
-		step := 1
-
-		// if escapedPath uses a percent-encoding that ends at this position but
-		// the suffix pattern does not encode this position, decode escapedPath's
-		// escape so the comparison happens in normalized/unescaped space.
-		// Walking right-to-left, the suffix is inside one of its own escapes
-		// either when an escape ends here (a '%' two bytes back) or when the
-		// cursor has reached that escape's introducing '%' itself.
-		pathHasEscape := iPath >= 3 && escapedPath[iPath-3] == '%'
-		suffixHasEscape := hasValidPercentEncoding(suffix, iSuffix-3) ||
-			hasValidPercentEncoding(suffix, iSuffix-1)
-		if pathHasEscape && !suffixHasEscape {
-			decoded, err := url.PathUnescape(escapedPath[iPath-3 : iPath])
-			if err != nil {
-				// should be impossible unless EscapedPath() is returning invalid values!
-				return escapedPath
-			}
-			ch = decoded
-			step = 3
-		}
-
-		// suffix comparisons are case-insensitive for consistency with
-		// trimPathPrefix, which is case-insensitive for good reasons
-		if !strings.EqualFold(ch, string(suffixCh)) {
-			return escapedPath
-		}
-
-		iPath -= step
-		iSuffix--
+	// most paths already differ in the last character
+	if p, s := lastPlainASCII(escapedPath), lastPlainASCII(suffix); p != 0 && s != 0 &&
+		unicode.ToLower(rune(p)) != unicode.ToLower(rune(s)) {
+		return escapedPath
 	}
 
-	// if we iterated through the entire suffix, we found it, so trim it
-	if iSuffix <= 0 {
-		return escapedPath[:iPath]
+	// a character in suffix takes up at most 12 bytes in escapedPath (4 escapes)
+	for i := max(0, len(escapedPath)-12*len(suffix)); i < len(escapedPath); i++ {
+		if rest, ok := cutPathPrefix(escapedPath[i:], suffix); ok && rest == "" {
+			return escapedPath[:i]
+		}
+		if hasValidPercentEncoding(escapedPath, i) {
+			i += 2 // don't start in the middle of an escape
+		}
 	}
-
-	// otherwise we did not find the suffix
 	return escapedPath
+}
+
+// cutPathPrefix removes prefix from the start of escapedPath and reports whether
+// it was there. An escape (%xx) in prefix only matches the same escape in
+// escapedPath. Other characters are compared in unescaped form, ignoring case
+// like the path matcher does.
+func cutPathPrefix(escapedPath, prefix string) (string, bool) {
+	for len(prefix) > 0 {
+		// most characters are plain ASCII, which needs no decoding
+		if len(escapedPath) > 0 && isPlainASCII(prefix[0]) && isPlainASCII(escapedPath[0]) {
+			if unicode.ToLower(rune(prefix[0])) != unicode.ToLower(rune(escapedPath[0])) {
+				return "", false
+			}
+			escapedPath, prefix = escapedPath[1:], prefix[1:]
+			continue
+		}
+		if hasValidPercentEncoding(prefix, 0) {
+			if len(escapedPath) < 3 || !strings.EqualFold(escapedPath[:3], prefix[:3]) {
+				return "", false
+			}
+			escapedPath, prefix = escapedPath[3:], prefix[3:]
+			continue
+		}
+		want, wantSize := nextPathRune(prefix, false)
+		got, gotSize := nextPathRune(escapedPath, true)
+		if gotSize == 0 || unicode.ToLower(got) != unicode.ToLower(want) {
+			return "", false
+		}
+		escapedPath, prefix = escapedPath[gotSize:], prefix[wantSize:]
+	}
+	return escapedPath, true
+}
+
+func isPlainASCII(b byte) bool {
+	return b < utf8.RuneSelf && b != '%'
+}
+
+// lastPlainASCII returns the last byte of s if it's a plain ASCII
+// character that isn't part of an escape, or 0 otherwise.
+func lastPlainASCII(s string) byte {
+	if s == "" || !isPlainASCII(s[len(s)-1]) || hasValidPercentEncoding(s, len(s)-3) {
+		return 0
+	}
+	return s[len(s)-1]
+}
+
+// nextPathRune returns the first character of s and the number of bytes it
+// takes up in s, decoding escapes if unescape is true. A byte that is not valid
+// UTF-8 is returned as a negative number, so it only equals the same byte.
+func nextPathRune(s string, unescape bool) (rune, int) {
+	var buf [utf8.UTFMax]byte
+	var n, pos, firstSize int
+	for pos < len(s) && !utf8.FullRune(buf[:n]) {
+		buf[n] = s[pos]
+		size := 1
+		if unescape && hasValidPercentEncoding(s, pos) {
+			b, _ := strconv.ParseUint(s[pos+1:pos+3], 16, 8)
+			buf[n] = byte(b)
+			size = 3
+		}
+		if n == 0 {
+			firstSize = size
+		}
+		n++
+		pos += size
+	}
+	r, size := utf8.DecodeRune(buf[:n])
+	if r == utf8.RuneError && size == 1 {
+		return -rune(buf[0]), firstSize
+	}
+	return r, pos
 }
 
 func hasValidPercentEncoding(s string, i int) bool {

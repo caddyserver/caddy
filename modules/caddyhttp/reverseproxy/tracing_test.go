@@ -94,8 +94,9 @@ func TestUpstreamClientSpans(t *testing.T) {
 		attrs := attribute.NewSet(clientSpans[1].Attributes()...)
 		for key, want := range map[attribute.Key]string{
 			"url.full":                  "http://" + upstream.Listener.Addr().String() + "/",
-			"server.address":            upstreamHost,
-			"server.port":               upstreamPort,
+			"server.address":            "example.com",
+			"network.peer.address":      upstreamHost,
+			"network.peer.port":         upstreamPort,
 			"http.response.status_code": "200",
 		} {
 			if got, _ := attrs.Value(key); got.Emit() != want {

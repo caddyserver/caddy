@@ -206,6 +206,24 @@ func TestHTTPIncludeRecursion(t *testing.T) {
 	})
 }
 
+func TestHTTPIncludeRemoteAddr(t *testing.T) {
+	tplContext := getContextOrFail(t)
+	tplContext.Req.RemoteAddr = "203.0.113.9:1234"
+	var got string
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.RemoteAddr
+	})
+	ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, http.Handler(h))
+	tplContext.Req = tplContext.Req.WithContext(ctx)
+
+	if _, err := tplContext.funcHTTPInclude("/foo/bar"); err != nil {
+		t.Fatalf("got error: %v", err)
+	}
+	if got != tplContext.Req.RemoteAddr {
+		t.Errorf("expected remote address %q but got %q", tplContext.Req.RemoteAddr, got)
+	}
+}
+
 func TestMarkdown(t *testing.T) {
 	tplContext := getContextOrFail(t)
 

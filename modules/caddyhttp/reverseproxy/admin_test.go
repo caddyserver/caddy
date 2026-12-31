@@ -37,7 +37,7 @@ func adminHandlerFixture(t *testing.T, staticAddrs, dynamicAddrs []string) func(
 
 	dynamicHostsMu.Lock()
 	for _, addr := range dynamicAddrs {
-		dynamicHosts[addr] = dynamicHostEntry{host: new(Host), lastSeen: time.Now()}
+		dynamicHosts[addr] = newDynamicHostEntry(new(Host), time.Now())
 	}
 	dynamicHostsMu.Unlock()
 
@@ -229,7 +229,7 @@ func TestAdminUpstreamsReportsFailCounts(t *testing.T) {
 	_ = h.countFail(3)
 
 	dynamicHostsMu.Lock()
-	dynamicHosts[addr] = dynamicHostEntry{host: h, lastSeen: time.Now()}
+	dynamicHosts[addr] = newDynamicHostEntry(h, time.Now())
 	dynamicHostsMu.Unlock()
 	defer func() {
 		dynamicHostsMu.Lock()

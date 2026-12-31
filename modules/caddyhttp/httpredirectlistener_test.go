@@ -16,10 +16,13 @@ package caddyhttp
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"testing"
+
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
 
 func TestHTTPRedirectListenerWrapper(t *testing.T) {
@@ -167,5 +170,66 @@ func TestHTTPRedirectListenerWrapper_NonHTTPPassthrough(t *testing.T) {
 	got := <-serverReceived
 	if string(got) != string(payload) {
 		t.Fatalf("expected server to receive raw bytes %v, got %v", payload, got)
+	}
+}
+
+func TestHTTPRedirectListenerWrapperStatusCode(t *testing.T) {
+	for _, tc := range []struct {
+		input    string
+		expected int // 0 if an error is expected
+	}{
+		{"http_redirect", 308},
+		{"http_redirect {\n status_code 301\n}", 301},
+		{"http_redirect {\n status_code 307\n}", 307},
+		{"http_redirect 307", 0},
+		{"http_redirect {\n status_code\n}", 0},
+		{"http_redirect {\n status_code 307 308\n}", 0},
+		{"http_redirect {\n status_code 200\n}", 0},
+		{"http_redirect {\n status_code temporary\n}", 0},
+		{"http_redirect {\n foo bar\n}", 0},
+	} {
+		h := new(HTTPRedirectListenerWrapper)
+		if err := h.UnmarshalCaddyfile(caddyfile.NewTestDispenser(tc.input)); (err != nil) != (tc.expected == 0) {
+			t.Errorf("%q: unexpected result: %v", tc.input, err)
+		}
+		if tc.expected == 0 {
+			continue
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			if conn, err := h.WrapListener(ln).Accept(); err == nil {
+				defer conn.Close()
+				_, _ = conn.Read(make([]byte, 1)) // sends the redirect
+			}
+		}()
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if _, err := client.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if expected := fmt.Sprintf("%d %s", tc.expected, http.StatusText(tc.expected)); resp.Status != expected {
+			t.Errorf("%q: expected status %q, got %q", tc.input, expected, resp.Status)
+		}
+	}
+}
+
+func TestHTTPRedirectListenerWrapperValidate(t *testing.T) {
+	for code, valid := range map[int]bool{0: true, 301: true, 302: true, 303: true, 307: true, 308: true, 200: false, 304: false, 404: false} {
+		if err := (&HTTPRedirectListenerWrapper{StatusCode: code}).Validate(); (err == nil) != valid {
+			t.Errorf("status code %d: expected valid: %t, got: %v", code, valid, err)
+		}
 	}
 }

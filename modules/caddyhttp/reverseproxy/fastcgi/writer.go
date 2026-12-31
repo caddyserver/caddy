@@ -17,6 +17,10 @@ package fastcgi
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"net/http"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 // streamWriter abstracts out the separation of a stream into discrete records.
@@ -76,6 +80,16 @@ func (w *streamWriter) endStream() error {
 }
 
 func (w *streamWriter) writePairs(pairs map[string]string) error {
+	// A name that cannot fit in a record, even with an empty value, cannot
+	// be sent. Check every name before writing anything, so the backend
+	// never receives a partial set of params.
+	for k := range pairs {
+		if len(k) > maxWrite-8 {
+			return caddyhttp.Error(http.StatusRequestHeaderFieldsTooLarge,
+				fmt.Errorf("param name is too long for FastCGI: %d bytes, max %d", len(k), maxWrite-8))
+		}
+	}
+
 	b := make([]byte, 8)
 	nn := 0
 	// init headers

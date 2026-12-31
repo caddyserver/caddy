@@ -41,6 +41,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/contrib/propagators/autoprop"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -466,9 +467,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 
 	// set up upstreams
-	for _, u := range h.Upstreams {
-		h.provisionUpstream(u, false)
-	}
+	h.provisionUpstreams(h.Upstreams, false)
 
 	if h.HealthChecks != nil {
 		// set defaults on passive health checks, if necessary
@@ -831,9 +830,7 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 			}
 		} else {
 			upstreams = dUpstreams
-			for _, dUp := range dUpstreams {
-				h.provisionUpstream(dUp, true)
-			}
+			h.provisionUpstreams(dUpstreams, true)
 			if c := h.logger.Check(zapcore.DebugLevel, "provisioned dynamic upstreams"); c != nil {
 				c.Write(zap.Int("count", len(dUpstreams)))
 			}
@@ -932,6 +929,12 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 		return true, term.error
 	}
 
+	// a 4xx from the transport means the request itself can't be proxied,
+	// so don't retry it or count it against the upstream
+	if herr, ok := errors.AsType[caddyhttp.HandlerError](proxyErr); ok && herr.StatusCode >= 400 && herr.StatusCode < 500 {
+		return true, proxyErr
+	}
+
 	// remember this failure (if enabled); response-based retries
 	// are not counted as failures since the upstream did respond
 	// successfully - only the response content triggered a retry
@@ -979,6 +982,9 @@ func normalizeWebsocketHeaders(header http.Header) {
 // proxying) regardless of proxy retries. This assumes that no mutations
 // of the cloned request are performed by h during or after proxying.
 func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.Request, error) {
+	// before cloning, so that a later handler also gets the whole body
+	normalizeEmptyHTTP3Body(req)
+
 	origReq := req
 	req = cloneRequest(req)
 
@@ -998,10 +1004,12 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 		// EOF. Keep an independent map, but update it in that same Read before
 		// the transport writes the trailers. Install this before buffering,
 		// which may itself consume the body to EOF before the round trip.
+		filter := h.newRequestTrailerFilter(req, repl)
 		if req.Trailer == nil {
 			req.Trailer = make(http.Header)
 		}
-		req.Body = &requestBodyWithTrailers{ReadCloser: req.Body, original: origReq, trailer: req.Trailer}
+		maps.DeleteFunc(req.Trailer, filter.drop)
+		req.Body = &requestBodyWithTrailers{ReadCloser: req.Body, original: origReq, trailer: req.Trailer, filter: filter}
 	}
 
 	// Fully buffering the request is incompatible with incremental forwarding.
@@ -1530,6 +1538,7 @@ func (h *Handler) finalizeResponse(
 
 	// The "Trailer" header isn't included in the Transport's response,
 	// at least for *http.Transport. Build it up from Trailer.
+	maps.DeleteFunc(res.Trailer, dropTrailer)
 	announcedTrailers := len(res.Trailer)
 	if announcedTrailers > 0 {
 		trailerKeys := make([]string, 0, len(res.Trailer))
@@ -1573,6 +1582,9 @@ func (h *Handler) finalizeResponse(
 		// no extra logging from stdlib
 		panic(http.ErrAbortHandler)
 	}
+
+	// more trailers than announced may have been received
+	maps.DeleteFunc(res.Trailer, dropTrailer)
 
 	if len(res.Trailer) > 0 {
 		// Force chunking if we saw a response trailer.
@@ -1709,7 +1721,24 @@ func (lb LoadBalancing) tryAgain(ctx caddy.Context, start time.Time, retries int
 func newTracedTransport(rt http.RoundTripper) http.RoundTripper {
 	return otelhttp.NewTransport(rt,
 		otelhttp.WithPropagators(autoprop.NewTextMapPropagator()),
+		otelhttp.WithClientTrace(tracePeer),
 	)
+}
+
+// tracePeer records the address of the upstream in the client span of ctx.
+// The span's server.address doesn't show it, since that is the Host header.
+func tracePeer(ctx context.Context) *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			span := oteltrace.SpanFromContext(ctx)
+			addr := info.Conn.RemoteAddr().String()
+			if ip, err := netip.ParseAddrPort(addr); err == nil {
+				addr = ip.Addr().String()
+				span.SetAttributes(semconv.NetworkPeerPort(int(ip.Port())))
+			}
+			span.SetAttributes(semconv.NetworkPeerAddress(addr))
+		},
+	}
 }
 
 // roundTrip sends req to the upstream. If req carries a valid span context,
@@ -1755,17 +1784,26 @@ func (h *Handler) directRequest(req *http.Request, di DialInfo) {
 	req.URL.Host = reqHost
 }
 
-func (h Handler) provisionUpstream(upstream *Upstream, dynamic bool) {
-	// create or get the host representation for this upstream;
+func (h *Handler) provisionUpstreams(upstreams UpstreamPool, dynamic bool) {
+	// create or get the host representation for each upstream;
 	// dynamic upstreams are tracked in a separate map with last-seen
 	// timestamps so their health state persists across requests without
 	// being reference-counted (and thus discarded between requests).
 	if dynamic {
-		upstream.fillDynamicHost()
+		upstreams.fillDynamicHosts()
 	} else {
-		upstream.fillHost()
+		for _, upstream := range upstreams {
+			upstream.fillHost()
+		}
 	}
 
+	for _, upstream := range upstreams {
+		h.configureUpstream(upstream)
+	}
+}
+
+// configureUpstream sets the options of h that the upstream needs.
+func (h *Handler) configureUpstream(upstream *Upstream) {
 	// give it the circuit breaker, if any
 	upstream.cb = h.CB
 
@@ -1829,6 +1867,7 @@ type requestBodyWithTrailers struct {
 	io.ReadCloser
 	original *http.Request
 	trailer  http.Header
+	filter   trailerFilter
 }
 
 func (b *requestBodyWithTrailers) Read(p []byte) (int, error) {
@@ -1836,7 +1875,9 @@ func (b *requestBodyWithTrailers) Read(p []byte) (int, error) {
 	if err == io.EOF && b.original != nil {
 		clear(b.trailer)
 		for k, vv := range b.original.Trailer {
-			b.trailer[k] = slices.Clone(vv)
+			if !b.filter.drop(k, vv) {
+				b.trailer[k] = slices.Clone(vv)
+			}
 		}
 		b.original = nil // repeated EOF reads must not recopy or append values
 	}
@@ -2268,6 +2309,29 @@ func normalizeIncrementalRequest(req *http.Request) {
 		req.ContentLength = 0
 		req.Body = nil
 	}
+}
+
+// normalizeEmptyHTTP3Body sets the length of an empty HTTP/3 request body to 0.
+// HTTP/3 bodies have an unknown length even if there is none, and forwarding
+// that over HTTP/2 sends an empty DATA frame, which some upstreams reject. Only
+// methods that usually lack a body are checked, because it blocks until the
+// client sends data or ends the stream. See issue #7835.
+func normalizeEmptyHTTP3Body(req *http.Request) {
+	if req.ProtoMajor != 3 || req.ContentLength >= 0 || req.Body == nil ||
+		req.Method == http.MethodConnect || requestHasContent(req) || caddyhttp.IsIncremental(req.Header) {
+		return
+	}
+	first := make([]byte, 1)
+	n, err := io.ReadFull(req.Body, first)
+	if err == io.EOF {
+		req.ContentLength = 0
+		return
+	}
+	// put back what was read; a read error is returned again by the next read
+	req.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(first[:n]), req.Body), req.Body}
 }
 
 // incrementalRequestConflicts reports whether honouring an incremental request
