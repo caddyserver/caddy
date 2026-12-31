@@ -16,7 +16,6 @@ package logging
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -309,42 +308,34 @@ func (w *reopenableFile) Write(p []byte) (int, error) {
 	return w.file.Write(p)
 }
 
+// Close only takes the read lock, because a write to a pipe
+// may be stalled until the file is closed.
 func (w *reopenableFile) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 	return w.file.Close()
 }
 
-// PrepareReopen opens the new destination before a reload can retire the old
-// one. The caller completes or discards the switch while it owns a pool reference.
-func (w *reopenableFile) PrepareReopen() (func(bool) error, error) {
-	w.mu.RLock()
+// Reopen switches to the file at the configured path
+// if that is no longer the file that is open.
+// It must not be called concurrently.
+func (w *reopenableFile) Reopen() error {
 	old, err := w.file.Stat()
-	w.mu.RUnlock()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	current, err := os.Stat(w.config.Filename)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	if current, err := os.Stat(w.config.Filename); err == nil && os.SameFile(old, current) {
+		return nil
 	}
-	if os.SameFile(old, current) {
-		return nil, nil
-	}
-	replacement, err := w.config.openFile()
+	file, err := w.config.openFile()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return func(commit bool) error {
-		if !commit {
-			return replacement.Close()
-		}
-		w.mu.Lock()
-		old := w.file
-		w.file = replacement
-		w.mu.Unlock()
-		return old.Close()
-	}, nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.file.Close()
+	w.file = file
+	return nil
 }
 
 // normalizeDirPerm ensures that read bits also have execute bits set.

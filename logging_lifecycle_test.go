@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -252,16 +251,15 @@ func TestLoggingReopenSharedWriters(t *testing.T) {
 	if err := Validate(config()); err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []*lifecycleReopener{first, second} {
-		if len(w.outcomes) != 0 || w.prepared != 0 {
-			t.Fatal("validation reopened a writer")
-		}
-	}
-	// Fail final setup after both replacements have been prepared.
 	broken := config()
 	broken.Admin.Config = &ConfigSettings{LoadRaw: json.RawMessage(`{"module":"nonexistent"}`)}
 	if _, err := run(broken, true); err == nil {
 		t.Fatal("expected missing config loader to fail")
+	}
+	for _, w := range []*lifecycleReopener{first, second} {
+		if w.reopened != 0 {
+			t.Errorf("%s reopened by validation or a failed reload", w.key)
+		}
 	}
 	ctx, err := run(config(), true)
 	if err != nil {
@@ -269,20 +267,20 @@ func TestLoggingReopenSharedWriters(t *testing.T) {
 	}
 	defer ctx.cfg.cancelFunc(nil)
 	for _, w := range []*lifecycleReopener{first, second} {
-		if w.prepared != 2 || !slices.Equal(w.outcomes, []bool{false, true}) {
-			t.Errorf("%s prepared %d times with commits %v", w.key, w.prepared, w.outcomes)
+		if w.reopened != 1 {
+			t.Errorf("%s reopened %d times, want 1", w.key, w.reopened)
 		}
 	}
 }
 
 type lifecycleReopener struct {
 	lifecycleLogWriter
-	prepared int
-	outcomes []bool
+	reopened int
 }
 
 func (w *lifecycleReopener) OpenWriter() (io.WriteCloser, error) { return w, nil }
-func (w *lifecycleReopener) PrepareReopen() (func(bool) error, error) {
-	w.prepared++
-	return func(commit bool) error { w.outcomes = append(w.outcomes, commit); return nil }, nil
+
+func (w *lifecycleReopener) Reopen() error {
+	w.reopened++
+	return nil
 }
