@@ -224,6 +224,10 @@ func (IPMaskFilter) CaddyModule() caddy.ModuleInfo {
 func (m *IPMaskFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // consume filter name
 
+	// these are only the defaults of the Caddyfile, because
+	// in JSON, an unset size can't be distinguished from 0
+	m.IPv4MaskRaw, m.IPv6MaskRaw = 16, 32
+
 	args := d.RemainingArgs()
 	if len(args) > 2 {
 		return d.Errf("too many arguments")
@@ -282,18 +286,9 @@ func (m *IPMaskFilter) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("invalid IPv6 mask: %d (must be between 0 and 128)", m.IPv6MaskRaw)
 	}
 
-	parseRawToMask := func(rawField int, bitLen int) net.IPMask {
-		// we assume the int is a subnet size CIDR
-		// e.g. "16" being equivalent to masking the last
-		// two bytes of an ipv4 address, like "255.255.0.0".
-		// An unset size (0) is a /0, which masks the entire
-		// address: a nil mask would make net.IP.Mask return
-		// nil, which would be logged as "<nil>".
-		return net.CIDRMask(rawField, bitLen)
-	}
-
-	m.v4Mask = parseRawToMask(m.IPv4MaskRaw, 32)
-	m.v6Mask = parseRawToMask(m.IPv6MaskRaw, 128)
+	// an unset size is a /0, which masks the whole address
+	m.v4Mask = net.CIDRMask(m.IPv4MaskRaw, 32)
+	m.v6Mask = net.CIDRMask(m.IPv6MaskRaw, 128)
 
 	return nil
 }

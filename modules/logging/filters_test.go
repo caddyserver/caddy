@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/internal"
 )
 
@@ -74,6 +75,23 @@ func TestIPMaskUnsetFamily(t *testing.T) {
 	out = v6Only.Filter(zapcore.Field{String: "1.2.3.4, 1.2.3.4:80, 2001:db8::1"})
 	if expected := "0.0.0.0, 0.0.0.0:80, 2001:db8::"; out.String != expected {
 		t.Errorf("ipv6-only: expected %q, got %q", expected, out.String)
+	}
+}
+
+func TestIPMaskCaddyfile(t *testing.T) {
+	for input, expected := range map[string]IPMaskFilter{
+		"ip_mask":                {IPv4MaskRaw: 16, IPv6MaskRaw: 32},
+		"ip_mask 24":             {IPv4MaskRaw: 24, IPv6MaskRaw: 32},
+		"ip_mask 0 0":            {},
+		"ip_mask {\n ipv6 48\n}": {IPv4MaskRaw: 16, IPv6MaskRaw: 48},
+	} {
+		var actual IPMaskFilter
+		if err := actual.UnmarshalCaddyfile(caddyfile.NewTestDispenser(input)); err != nil {
+			t.Errorf("%s: %v", input, err)
+		}
+		if !reflect.DeepEqual(actual, expected) {
+			t.Errorf("%s: expected %+v, got %+v", input, expected, actual)
+		}
 	}
 }
 
