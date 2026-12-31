@@ -121,7 +121,9 @@ type (
 	// (potentially leading to collisions).
 	MatchPathRE struct{ MatchRegexp }
 
-	// MatchMethod matches requests by the case-sensitive HTTP method token.
+	// MatchMethod matches requests by the method. Methods may be written in
+	// lowercase, so `post` is the same as `POST`. A custom method matches
+	// as written, too, since methods in requests are case-sensitive.
 	MatchMethod []string
 
 	// MatchQuery matches requests by the URI's query string. It takes a JSON object
@@ -1068,10 +1070,6 @@ func (MatchMethod) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-// Provision is retained for compatibility. HTTP method tokens are
-// case-sensitive and need no preprocessing.
-func (MatchMethod) Provision(_ caddy.Context) error { return nil }
-
 // UnmarshalCaddyfile implements caddyfile.Unmarshaler.
 func (m *MatchMethod) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	// iterate to merge multiple matchers into one
@@ -1092,7 +1090,9 @@ func (m MatchMethod) Match(r *http.Request) bool {
 
 // MatchWithError returns true if r matches m.
 func (m MatchMethod) MatchWithError(r *http.Request) (bool, error) {
-	return slices.Contains(m, r.Method), nil
+	return slices.ContainsFunc(m, func(method string) bool {
+		return r.Method == method || r.Method == strings.ToUpper(method)
+	}), nil
 }
 
 // CELLibrary produces options that expose this matcher for use in CEL
@@ -1999,7 +1999,6 @@ var (
 	_ RequestMatcherWithError = (*MatchPathRE)(nil)
 	_ caddy.Provisioner       = (*MatchPathRE)(nil)
 	_ RequestMatcherWithError = (*MatchMethod)(nil)
-	_ caddy.Provisioner       = (*MatchMethod)(nil)
 	_ RequestMatcherWithError = (*MatchQuery)(nil)
 	_ RequestMatcherWithError = (*MatchHeader)(nil)
 	_ RequestMatcherWithError = (*MatchHeaderRE)(nil)
