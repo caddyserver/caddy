@@ -1955,9 +1955,8 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 // isTrustedClientIP returns true if the given IP address is
 // in the list of trusted IP ranges.
 func isTrustedClientIP(ipAddr netip.Addr, trusted []netip.Prefix) bool {
-	ipAddr = ipAddr.Unmap()
 	return slices.ContainsFunc(trusted, func(prefix netip.Prefix) bool {
-		return unmapPrefix(prefix).Contains(ipAddr)
+		return prefix.Contains(ipAddr)
 	})
 }
 

@@ -22,7 +22,6 @@ import (
 	goproxy "github.com/pires/go-proxyproto"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/caddyserver/caddy/v2/internal"
 )
 
 // ListenerWrapper provides PROXY protocol support to Caddy by implementing
@@ -93,14 +92,14 @@ func (pp *ListenerWrapper) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return err
 		}
-		pp.allow = append(pp.allow, internal.UnmapPrefix(ipnet))
+		pp.allow = append(pp.allow, ipnet)
 	}
 	for _, cidr := range pp.Deny {
 		ipnet, err := netip.ParsePrefix(cidr)
 		if err != nil {
 			return err
 		}
-		pp.deny = append(pp.deny, internal.UnmapPrefix(ipnet))
+		pp.deny = append(pp.deny, ipnet)
 	}
 
 	pp.policy = func(options goproxy.ConnPolicyOptions) (goproxy.Policy, error) {
@@ -118,7 +117,6 @@ func (pp *ListenerWrapper) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return goproxy.REJECT, err
 		}
-		ip = ip.Unmap()
 		for _, ipnet := range pp.deny {
 			if ipnet.Contains(ip) {
 				return goproxy.REJECT, nil

@@ -367,7 +367,6 @@ func (m MatchRemoteIP) Match(hello *tls.ClientHelloInfo) bool {
 		}
 		return false
 	}
-	ipAddr = ipAddr.Unmap()
 	return (len(m.cidrs) == 0 || m.matches(ipAddr, m.cidrs)) &&
 		(len(m.notCidrs) == 0 || !m.matches(ipAddr, m.notCidrs))
 }
@@ -379,13 +378,12 @@ func (MatchRemoteIP) parseIPRange(str string) ([]netip.Prefix, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parsing CIDR expression: %v", err)
 		}
-		cidrs = append(cidrs, internal.UnmapPrefix(ipNet))
+		cidrs = append(cidrs, ipNet)
 	} else {
 		ipAddr, err := netip.ParseAddr(str)
 		if err != nil {
 			return nil, fmt.Errorf("invalid IP address: '%s': %v", str, err)
 		}
-		ipAddr = ipAddr.Unmap()
 		ip := netip.PrefixFrom(ipAddr, ipAddr.BitLen())
 		cidrs = append(cidrs, ip)
 	}
@@ -485,7 +483,6 @@ func (m MatchLocalIP) Match(hello *tls.ClientHelloInfo) bool {
 		}
 		return false
 	}
-	ipAddr = ipAddr.Unmap()
 	return (len(m.cidrs) == 0 || m.matches(ipAddr, m.cidrs))
 }
 
@@ -496,13 +493,12 @@ func (MatchLocalIP) parseIPRange(str string) ([]netip.Prefix, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parsing CIDR expression: %v", err)
 		}
-		cidrs = append(cidrs, internal.UnmapPrefix(ipNet))
+		cidrs = append(cidrs, ipNet)
 	} else {
 		ipAddr, err := netip.ParseAddr(str)
 		if err != nil {
 			return nil, fmt.Errorf("invalid IP address: '%s': %v", str, err)
 		}
-		ipAddr = ipAddr.Unmap()
 		ip := netip.PrefixFrom(ipAddr, ipAddr.BitLen())
 		cidrs = append(cidrs, ip)
 	}

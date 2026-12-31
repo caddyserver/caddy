@@ -80,6 +80,11 @@ func TestIPv4MappedIPv6TrustedProxies(t *testing.T) {
 		p2, err := CIDRExpressionToPrefix("::ffff:10.0.0.0/104")
 		require.NoError(t, err)
 		assert.Equal(t, netip.MustParsePrefix("10.0.0.0/8"), p2)
+
+		// must not become 0.0.0.0/0
+		p3, err := CIDRExpressionToPrefix("::ffff:0:0/96")
+		require.NoError(t, err)
+		assert.False(t, p3.Contains(netip.MustParseAddr("203.0.113.5")))
 	})
 }
 

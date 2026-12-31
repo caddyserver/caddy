@@ -15,11 +15,12 @@ func PrivateRangesCIDR() []string {
 	}
 }
 
-// UnmapPrefix converts an IPv4-mapped IPv6 prefix (such as ::ffff:10.0.0.0/104
-// or ::ffff:10.0.0.1/128) into its equivalent IPv4 prefix so that Prefix.Contains
-// matches unmapped IPv4 addresses consistently.
+// UnmapPrefix converts an IPv4-mapped IPv6 prefix, such as
+// ::ffff:10.0.0.0/104, to its IPv4 equivalent. The whole mapped range,
+// ::ffff:0:0/96, is kept as is: lists of reserved ranges include it, and
+// it must not start matching every IPv4 address.
 func UnmapPrefix(p netip.Prefix) netip.Prefix {
-	if p.Addr().Is4In6() && p.Bits() >= 96 {
+	if p.Addr().Is4In6() && p.Bits() > 96 {
 		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
 	}
 	return p
