@@ -198,9 +198,10 @@ func TestExpectContinueIsNotDuplicated(t *testing.T) {
 	defer backend.Close()
 	h := minimalHandler(0, &Upstream{Host: new(Host), Dial: backend.Listener.Addr().String()})
 
-	for protoMajor, relayed := range map[int]int{1: 0, 2: 0, 3: 1} {
+	for protoMajor, relayed := range map[int]bool{1: false, 2: false, 3: true} {
 		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.ProtoMajor = protoMajor
+			w.Header().Set("Relayed", "1") // not in the one that the server sends itself
 			_ = h.ServeHTTP(w, prepareTestRequest(r), nil)
 		}))
 		defer front.Close()
@@ -218,9 +219,8 @@ func TestExpectContinueIsNotDuplicated(t *testing.T) {
 		}
 		response := string(data)
 
-		// the server in this test always uses HTTP/1.1, so it sends one itself
-		if n := strings.Count(response, " 100 Continue"); n != 1+relayed {
-			t.Errorf("HTTP/%d: expected 100 Continue to be relayed %d times, got response:\n%s", protoMajor, relayed, response)
+		if strings.Contains(response, " 100 Continue\r\nRelayed: 1") != relayed {
+			t.Errorf("HTTP/%d: expected 100 Continue to be relayed: %t, got response:\n%s", protoMajor, relayed, response)
 		}
 		if !strings.Contains(response, " 103 Early Hints") || !strings.Contains(response, " 200 OK") {
 			t.Errorf("HTTP/%d: expected 103 and 200, got response:\n%s", protoMajor, response)
