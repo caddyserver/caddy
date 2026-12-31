@@ -198,8 +198,8 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	}
 
 	// set up the certificate cache; if one already exists, it keeps using the
-	// running TLS app until this one is started, since a config that is still
-	// provisioning (or fails to) must not be consulted by cache maintenance
+	// running TLS app until this one is started, because its maintenance must
+	// not use a config that is still being provisioned, or fails to load
 	cacheOpts := certmagic.CacheOptions{
 		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
 			return t.getConfigForName(cert.Names[0]), nil
@@ -421,9 +421,7 @@ func (t *TLS) Start() error {
 	// now that this config is becoming active, let the cache use it
 	if t.cacheOpts.GetConfigForCert != nil {
 		certCacheMu.RLock()
-		if certCache != nil {
-			certCache.SetOptions(t.cacheOpts)
-		}
+		certCache.SetOptions(t.cacheOpts)
 		certCacheMu.RUnlock()
 	}
 
@@ -572,8 +570,10 @@ func (t *TLS) Cleanup() error {
 			}
 		}
 
-		// remove the certs
+		// remove the certs; and if this config failed to start,
+		// let the cache use the running app again
 		certCacheMu.RLock()
+		certCache.SetOptions(nextTLSApp.cacheOpts)
 		certCache.RemoveManaged(noLongerManaged)
 		certCache.Remove(noLongerLoaded)
 		certCacheMu.RUnlock()
