@@ -976,6 +976,9 @@ func normalizeWebsocketHeaders(header http.Header) {
 // proxying) regardless of proxy retries. This assumes that no mutations
 // of the cloned request are performed by h during or after proxying.
 func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.Request, error) {
+	// before cloning, so that a later handler also gets the whole body
+	normalizeEmptyHTTP3Body(req)
+
 	origReq := req
 	req = cloneRequest(req)
 
@@ -2298,6 +2301,29 @@ func normalizeIncrementalRequest(req *http.Request) {
 		req.ContentLength = 0
 		req.Body = nil
 	}
+}
+
+// normalizeEmptyHTTP3Body sets the length of an empty HTTP/3 request body to 0.
+// HTTP/3 bodies have an unknown length even if there is none, and forwarding
+// that over HTTP/2 sends an empty DATA frame, which some upstreams reject. Only
+// methods that usually lack a body are checked, because it blocks until the
+// client sends data or ends the stream. See issue #7835.
+func normalizeEmptyHTTP3Body(req *http.Request) {
+	if req.ProtoMajor != 3 || req.ContentLength >= 0 || req.Body == nil ||
+		req.Method == http.MethodConnect || requestHasContent(req) || caddyhttp.IsIncremental(req.Header) {
+		return
+	}
+	first := make([]byte, 1)
+	n, err := io.ReadFull(req.Body, first)
+	if err == io.EOF {
+		req.ContentLength = 0
+		return
+	}
+	// put back what was read; a read error is returned again by the next read
+	req.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(first[:n]), req.Body), req.Body}
 }
 
 // incrementalRequestConflicts reports whether honouring an incremental request

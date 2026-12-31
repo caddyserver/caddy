@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -18,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/caddyserver/caddy/v2/caddytest"
 )
@@ -1287,4 +1290,55 @@ func TestReverseProxyWebSocketUpgradeUnixSocket(t *testing.T) {
 func computeWebSocketAccept(wsKey string) string {
 	h := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	return base64.StdEncoding.EncodeToString(h[:])
+}
+
+func TestReverseProxyHTTP3RequestBodyLength(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%s %d %q %v", r.Proto, r.ContentLength, body, err)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	caddytest.NewTester(t).InitServer(wtJSON(`"proxy": `+h3ServerNoWebTransport(":9443", fmt.Sprintf(`{
+		"handler": "reverse_proxy",
+		"transport": {"protocol": "http", "versions": ["2"], "tls": {"insecure_skip_verify": true}},
+		"upstreams": [{"dial": %q}]
+	}`, upstream.Listener.Addr()))), "json")
+
+	tr := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "a.caddy.localhost"}} //nolint:gosec
+	defer tr.Close()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+	for _, tc := range []struct {
+		method, body, expected string
+	}{
+		{http.MethodGet, "", `HTTP/2.0 0 "" <nil>`},
+		{http.MethodOptions, "", `HTTP/2.0 0 "" <nil>`},
+		{http.MethodGet, "hello", `HTTP/2.0 -1 "hello" <nil>`},
+		{http.MethodPost, "hello", `HTTP/2.0 -1 "hello" <nil>`},
+	} {
+		var body io.Reader
+		if tc.body != "" {
+			// hide the length, so that it's sent as a stream
+			body = io.MultiReader(strings.NewReader(tc.body))
+		}
+		req, err := http.NewRequest(tc.method, "https://127.0.0.1:9443/", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %q: %v", tc.method, tc.body, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != tc.expected {
+			t.Errorf("%s %q: upstream saw %s, want %s", tc.method, tc.body, got, tc.expected)
+		}
+	}
 }
