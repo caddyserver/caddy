@@ -111,14 +111,7 @@ func (adminLoad) handleLoad(w http.ResponseWriter, r *http.Request) error {
 	if ctHeader := r.Header.Get("Content-Type"); ctHeader != "" {
 		result, wns, err := adaptByContentType(ctHeader, body)
 		if err != nil {
-			if errors.Is(err, errUnsupportedContentType) {
-				w.Header().Set("Accept", acceptedConfigTypes())
-			}
-			return caddy.APIError{
-				HTTPStatus: http.StatusBadRequest,
-				Err:        err,
-				Warnings:   wns,
-			}
+			return adaptError(w, err, wns)
 		}
 		warnings = wns
 		body = result
@@ -180,13 +173,7 @@ func (adminLoad) handleAdapt(w http.ResponseWriter, r *http.Request) error {
 
 	result, warnings, err := adaptByContentType(r.Header.Get("Content-Type"), buf.Bytes())
 	if err != nil {
-		if errors.Is(err, errUnsupportedContentType) {
-			w.Header().Set("Accept", acceptedConfigTypes())
-		}
-		return caddy.APIError{
-			HTTPStatus: http.StatusBadRequest,
-			Err:        err,
-		}
+		return adaptError(w, err, nil)
 	}
 
 	out := struct {
@@ -241,12 +228,28 @@ func adaptByContentType(contentType string, body []byte) ([]byte, []Warning, err
 	return result, warnings, nil
 }
 
+// adaptError returns the API error for an error from adaptByContentType. If
+// the Content-Type isn't supported, it also tells the client which ones are.
+func adaptError(w http.ResponseWriter, err error, warnings []Warning) error {
+	status := http.StatusBadRequest
+	if errors.Is(err, errUnsupportedContentType) {
+		status = http.StatusUnsupportedMediaType
+		w.Header().Set("Accept", acceptedConfigTypes())
+	}
+	return caddy.APIError{
+		HTTPStatus: status,
+		Err:        err,
+		Warnings:   warnings,
+	}
+}
+
 // acceptedConfigTypes returns the value of the Accept header for
 // the /load and /adapt endpoints: native JSON followed by one
 // text/<name> media type per installed config adapter, sorted
 // by name.
 func acceptedConfigTypes() string {
-	types := []string{"application/json"}
+	types := make([]string, 0, len(configAdapters)+1)
+	types = append(types, "application/json")
 	for _, name := range slices.Sorted(maps.Keys(configAdapters)) {
 		types = append(types, "text/"+name)
 	}

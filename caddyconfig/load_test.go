@@ -76,10 +76,10 @@ func TestLoadAndAdaptAcceptHeader(t *testing.T) {
 		// HEAD /load reports the accepted types and loads nothing
 		{handler: al.handleLoad, method: http.MethodHead, wantAccept: accept},
 		// an unknown adapter name is advertised against
-		{handler: al.handleLoad, method: http.MethodPost, contentType: "text/nope", wantStatus: http.StatusBadRequest, wantAccept: accept},
-		{handler: al.handleAdapt, method: http.MethodPost, contentType: "text/nope", wantStatus: http.StatusBadRequest, wantAccept: accept},
+		{handler: al.handleLoad, method: http.MethodPost, contentType: "text/nope", wantStatus: http.StatusUnsupportedMediaType, wantAccept: accept},
+		{handler: al.handleAdapt, method: http.MethodPost, contentType: "text/nope", wantStatus: http.StatusUnsupportedMediaType, wantAccept: accept},
 		// so is a Content-Type with no subtype
-		{handler: al.handleLoad, method: http.MethodPost, contentType: "nope", wantStatus: http.StatusBadRequest, wantAccept: accept},
+		{handler: al.handleLoad, method: http.MethodPost, contentType: "nope", wantStatus: http.StatusUnsupportedMediaType, wantAccept: accept},
 		// a known adapter that fails on the config is not a Content-Type problem
 		{handler: al.handleLoad, method: http.MethodPost, contentType: "text/failing", wantStatus: http.StatusBadRequest},
 		{handler: al.handleAdapt, method: http.MethodPost, contentType: "text/failing", wantStatus: http.StatusBadRequest},
