@@ -148,14 +148,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 			// evaluate regular expression if configured
 			if m.re != nil {
-				var result []byte
 				matches := m.re.FindStringSubmatchIndex(input)
 				if matches == nil {
 					continue
 				}
-				expanded := expandPlaceholdersForRegexp(repl, outputStr)
-				result = m.re.ExpandString(result, expanded, input, matches)
-				return string(result), true
+				return expandRegexpOutput(repl, m.re, outputStr, input, matches), true
 			}
 
 			// otherwise simple string comparison
@@ -175,50 +172,27 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 	return next.ServeHTTP(w, r)
 }
 
-// expandPlaceholdersForRegexp expands configured placeholders before regexp
-// captures and escapes '$' only in inserted placeholder values so captures
-// containing '{...}' are not re-evaluated and placeholder values containing
-// '$1' are kept literal.
-func expandPlaceholdersForRegexp(repl *caddy.Replacer, s string) string {
-	if !strings.Contains(s, "{") {
-		return s
-	}
+// outputTokens matches escaped braces, placeholders and regexp capture references.
+var outputTokens = regexp.MustCompile(`\\[{}]|\{[^}]*\}|\$(?:\$|[\pL\p{Nd}_]+|\{[\pL\p{Nd}_]+\})`)
 
-	escapeDollars := func(_ string, val any) (any, error) {
-		return strings.ReplaceAll(caddy.ToString(val), "$", "$$"), nil
+// expandRegexpOutput expands the placeholders and capture references in output.
+// Each is expanded separately so that neither can inject syntax into the other.
+func expandRegexpOutput(repl *caddy.Replacer, re *regexp.Regexp, output, input string, matches []int) string {
+	if !strings.Contains(output, "{") {
+		return string(re.ExpandString(nil, output, input, matches))
 	}
-
-	var sb strings.Builder
-	sb.Grow(len(s))
+	var result []byte
 	last := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != '$' || i+1 >= len(s) {
+	for _, loc := range outputTokens.FindAllStringIndex(output, -1) {
+		if output[loc[0]] != '$' {
 			continue
 		}
-		var verbatimEnd int
-		switch s[i+1] {
-		case '$':
-			verbatimEnd = i + 2
-		case '{':
-			end := strings.IndexByte(s[i+2:], '}')
-			if end < 0 {
-				continue
-			}
-			verbatimEnd = i + 2 + end + 1
-		default:
-			continue
-		}
-		out, _ := repl.ReplaceFunc(s[last:i], escapeDollars)
-		sb.WriteString(out)
-		sb.WriteString(s[i:verbatimEnd])
-		i = verbatimEnd - 1
-		last = verbatimEnd
+		result = append(result, repl.ReplaceAll(output[last:loc[0]], "")...)
+		result = re.ExpandString(result, output[loc[0]:loc[1]], input, matches)
+		last = loc[1]
 	}
-	if last < len(s) {
-		out, _ := repl.ReplaceFunc(s[last:], escapeDollars)
-		sb.WriteString(out)
-	}
-	return sb.String()
+	result = append(result, repl.ReplaceAll(output[last:], "")...)
+	return string(result)
 }
 
 // Mapping describes a mapping from input to outputs.
