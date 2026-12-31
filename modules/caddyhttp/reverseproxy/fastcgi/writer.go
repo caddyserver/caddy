@@ -86,7 +86,7 @@ func (w *streamWriter) writePairs(pairs map[string]string) error {
 	for k := range pairs {
 		if len(k) > maxWrite-8 {
 			return caddyhttp.Error(http.StatusRequestHeaderFieldsTooLarge,
-				fmt.Errorf("%w: %d bytes, max %d", errParamNameTooLong, len(k), maxWrite-8))
+				fmt.Errorf("param name is too long for FastCGI: %d bytes, max %d", len(k), maxWrite-8))
 		}
 	}
 
