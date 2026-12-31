@@ -1197,7 +1197,7 @@ func TestCookieHashPolicyMaxAge(t *testing.T) {
 func TestHashIsStable(t *testing.T) {
 	const upstream = "10.0.0.1:8080"
 	for _, key := range []string{"", "192.168.1.100", strings.Repeat("/long/key", 50)} {
-		if got, want := hash(upstream, key), xxhash.Sum64String(upstream+key); got != want {
+		if got, want := hash(xxhash.New(), upstream, key), xxhash.Sum64String(upstream+key); got != want {
 			t.Errorf("hash of %q and %q = %d, want %d", upstream, key, got, want)
 		}
 	}
