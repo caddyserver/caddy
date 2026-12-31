@@ -55,6 +55,8 @@ func TestServerErrorRoutesSkipRejectedRequests(t *testing.T) {
 		status             int
 	}{
 		{name: "long method", method: strings.Repeat("A", 33), host: "example.com", status: http.StatusMethodNotAllowed},
+		{name: "lowercase method", method: "post", host: "example.com", status: http.StatusBadRequest},
+		{name: "mixed case method", method: "Get", host: "example.com", status: http.StatusBadRequest},
 		{name: "missing host", status: http.StatusBadRequest},
 		{name: "dot host", host: ".", status: http.StatusBadRequest},
 		{name: "dots host", host: "..:80", status: http.StatusBadRequest},
@@ -82,5 +84,20 @@ func TestServerErrorRoutesSkipRejectedRequests(t *testing.T) {
 				t.Errorf("expected status %d, got %d", tc.status, rec.Code)
 			}
 		})
+	}
+}
+
+func TestIsMiscasedMethod(t *testing.T) {
+	for method, expected := range map[string]bool{
+		"POST":     false,
+		"post":     true,
+		"Patch":    true,
+		"foo":      false,
+		"propfind": false,
+		"":         false,
+	} {
+		if actual := isMiscasedMethod(method); actual != expected {
+			t.Errorf("%q: expected %t, got %t", method, expected, actual)
+		}
 	}
 }

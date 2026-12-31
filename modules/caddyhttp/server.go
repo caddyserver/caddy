@@ -956,6 +956,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	// Some apps treat a method like "post" as POST, but matchers don't,
+	// so it could get past a rule that blocks POST.
+	if isMiscasedMethod(r.Method) {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method %q must be uppercase", errRejected, r.Method),
+			StatusCode: http.StatusBadRequest,
+		}
+	}
+
 	// RFC 9112 section 3.2 requires rejecting HTTP/1.1 requests without Host.
 	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
 		return HandlerError{
@@ -979,6 +988,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 
 	// execute the primary handler chain
 	return s.primaryHandlerChain.ServeHTTP(w, r)
+}
+
+// isMiscasedMethod returns true if method is a standard one, but not in
+// uppercase. Custom methods may be in any case.
+func isMiscasedMethod(method string) bool {
+	upper := strings.ToUpper(method)
+	if upper == method {
+		return false
+	}
+	switch upper {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return true
+	}
+	return false
 }
 
 // wrapPrimaryRoute wraps stack (a compiled middleware handler chain)

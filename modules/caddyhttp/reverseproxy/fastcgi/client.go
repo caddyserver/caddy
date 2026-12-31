@@ -393,7 +393,8 @@ func (c *client) Post(p map[string]string, method string, bodyType string, body 
 		p = make(map[string]string)
 	}
 
-	p["REQUEST_METHOD"] = strings.ToUpper(method)
+	// methods are case-sensitive; the matchers got the original one, too
+	p["REQUEST_METHOD"] = method
 
 	if len(p["REQUEST_METHOD"]) == 0 || p["REQUEST_METHOD"] == "GET" {
 		p["REQUEST_METHOD"] = "POST"
