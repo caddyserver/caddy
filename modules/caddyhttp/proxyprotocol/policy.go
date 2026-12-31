@@ -17,14 +17,8 @@ const (
 	// USE address from PROXY header
 	PolicyUSE
 	// REJECT connection when PROXY header is sent
-	// Note: even though the first read on the connection returns an error if
-	// a PROXY header is present, subsequent reads do not. It is the task of
-	// the code using the connection to handle that case properly.
 	PolicyREJECT
 	// REQUIRE connection to send PROXY header, reject if not present
-	// Note: even though the first read on the connection returns an error if
-	// a PROXY header is not present, subsequent reads do not. It is the task
-	// of the code using the connection to handle that case properly.
 	PolicyREQUIRE
 	// SKIP accepts a connection without requiring the PROXY header
 	// Note: an example usage can be found in the SkipProxyHeaderForCIDR
