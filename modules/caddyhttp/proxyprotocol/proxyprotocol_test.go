@@ -243,7 +243,7 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		},
 		{
 			name:  "invalid timeout duration",
-			input: `proxy_protocol { timeout invalid }`,
+			input: "proxy_protocol {\n timeout invalid\n}",
 		},
 		{
 			name:  "missing fallback_policy argument",
@@ -251,11 +251,11 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		},
 		{
 			name:  "invalid fallback_policy name",
-			input: `proxy_protocol { fallback_policy nonexistent }`,
+			input: "proxy_protocol {\n fallback_policy nonexistent\n}",
 		},
 		{
 			name:  "unknown directive",
-			input: `proxy_protocol { unknown_block foo }`,
+			input: "proxy_protocol {\n unknown_block foo\n}",
 		},
 	} {
 		t.Run("error_"+tc.name, func(t *testing.T) {
