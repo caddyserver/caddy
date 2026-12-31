@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/caddyserver/certmagic"
@@ -401,7 +402,7 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			line = strings.TrimPrefix(line, "\ufeff")
 		}
 		// Trailing spaces may belong to a multiline quoted value.
-		line = strings.TrimLeft(line, " \t")
+		line = strings.TrimLeftFunc(line, unicode.IsSpace)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -418,7 +419,7 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			for {
 				rest, closed := appendEnvLine(&value, val, quote)
 				if closed {
-					rest = strings.TrimLeft(rest, " \t")
+					rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
 					if rest != "" && !strings.HasPrefix(rest, "#") {
 						return nil, fmt.Errorf("unexpected text after closing quote on line %d", lineNumber)
 					}
@@ -437,7 +438,7 @@ func parseEnvFile(envInput io.Reader) (map[string]string, error) {
 			val = value.String()
 		} else {
 			val, _, _ = strings.Cut(val, "#")
-			val = strings.TrimRight(val, " \t")
+			val = strings.TrimRightFunc(val, unicode.IsSpace)
 		}
 		envMap[key] = val
 	}
