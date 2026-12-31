@@ -128,3 +128,25 @@ handle {
 		}
 	}
 }
+
+// The invocation counter must not get in the way of vars set in the config.
+func TestInvokeKeepsVars(t *testing.T) {
+	server, handler := adaptedRouteHandler(t, `&(named) {
+	header X-Named yes
+}
+:9080 {
+	route {
+		vars invoke_count mine
+		invoke named
+		respond {vars.invoke_count}
+	}
+}`)
+	req := caddyhttp.PrepareRequest(httptest.NewRequest(http.MethodGet, "/", nil), caddy.NewReplacer(), nil, server)
+	rec := httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, req); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Body.String() != "mine" {
+		t.Errorf("expected the var to be unchanged, got %q", rec.Body)
+	}
+}

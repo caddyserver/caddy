@@ -73,7 +73,7 @@ func (invoke *Invoke) ServeHTTP(w http.ResponseWriter, r *http.Request, next Han
 }
 
 const (
-	invokeCountVar = "invoke_count"
+	invokeCountVar = "http.handlers.invoke.count" // unlikely to collide with a var set in the config
 	maxInvokes     = 1000
 )
 
