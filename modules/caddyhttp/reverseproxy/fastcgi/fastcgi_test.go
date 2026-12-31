@@ -1,7 +1,10 @@
 package fastcgi
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -503,6 +506,53 @@ func TestBuildEnvDropsProxyHeader(t *testing.T) {
 
 		assert.Equal(t, "http://trusted.example:3128", env["HTTP_PROXY"])
 	})
+}
+
+func TestRoundTripLongHeaders(t *testing.T) {
+	addr := fcgiBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for name, values := range r.Header {
+			if strings.HasPrefix(name, "Long") {
+				w.Header().Set("Got", fmt.Sprintf("%d %d", len(name), len(values[0])))
+			}
+		}
+	}))
+	const maxName = maxWrite - 8 - len("HTTP_")
+
+	for _, tc := range []struct {
+		name, value int // lengths
+		expected    string
+	}{
+		{name: 10, value: maxWrite, expected: fmt.Sprintf("10 %d", maxName-10)}, // truncated
+		{name: maxName, value: 1, expected: fmt.Sprintf("%d 0", maxName)},
+		{name: maxName + 1, value: 1},
+		{name: maxWrite + 1, value: 1},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
+		req.Header.Set("Long"+strings.Repeat("a", tc.name-4), strings.Repeat("v", tc.value))
+		res, err := fcgiRoundTrip(t, addr, req)
+		if tc.expected == "" {
+			if herr, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || herr.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+				t.Errorf("%d-byte name: expected status 431, got error %v", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%d-byte name: %v", tc.name, err)
+		}
+		if actual := res.Header.Get("Got"); actual != tc.expected {
+			t.Errorf("%d-byte name: expected lengths %s, got %s", tc.name, tc.expected, actual)
+		}
+	}
+
+	// nothing may be written if one of the names is too long
+	pairs := map[string]string{strings.Repeat("a", maxWrite): ""}
+	for i := range 20 {
+		pairs[fmt.Sprint(i)] = ""
+	}
+	w := &streamWriter{buf: new(bytes.Buffer)}
+	if err := w.writePairs(pairs); err == nil || w.buf.Len() != 0 {
+		t.Errorf("expected an error and an empty buffer, got error %v and %d bytes", err, w.buf.Len())
+	}
 }
 
 // Over HTTP/2, net/http keeps a "host" field sent next to :authority in

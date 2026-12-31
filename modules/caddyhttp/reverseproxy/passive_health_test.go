@@ -16,13 +16,19 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/caddyserver/caddy/v2"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 type recordCB struct {
@@ -455,5 +461,46 @@ func TestCountFailureLogsWithPassiveLoggerWhenActiveIsNil(t *testing.T) {
 	entries := logs.FilterMessage("could not count failure").All()
 	if len(entries) != 1 {
 		t.Fatalf("expected 1 'could not count failure' log entry, got %d", len(entries))
+	}
+}
+
+type errTransport struct {
+	err      error
+	attempts int
+}
+
+func (e *errTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	e.attempts++
+	return nil, e.err
+}
+
+// TestRequestErrorNotRetriedOrCounted checks that a 4xx from the transport
+// ends the proxy loop without marking the upstream as failing.
+func TestRequestErrorNotRetriedOrCounted(t *testing.T) {
+	for _, tc := range []struct {
+		status, attempts, fails int
+	}{
+		{status: http.StatusBadRequest, attempts: 1, fails: 0},
+		{status: http.StatusBadGateway, attempts: 2, fails: 2},
+	} {
+		h, cancel := newPassiveHandler(t, 5, time.Minute)
+		upstream, cleanup := provisionedStaticUpstream(t, h, "127.0.0.1:1")
+		tr := &errTransport{err: fmt.Errorf("wrapped: %w", caddyhttp.Error(tc.status, errors.New("no")))}
+		h.logger = zap.NewNop()
+		h.Transport = tr
+		h.Upstreams = UpstreamPool{upstream}
+		h.LoadBalancing = &LoadBalancing{Retries: 1, SelectionPolicy: &RoundRobinSelection{}}
+
+		req := prepareTestRequest(httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil }))
+		if err == nil {
+			t.Errorf("status %d: expected an error", tc.status)
+		}
+		if tr.attempts != tc.attempts || upstream.Host.Fails() != tc.fails {
+			t.Errorf("status %d: %d attempts and %d fails, want %d and %d",
+				tc.status, tr.attempts, upstream.Host.Fails(), tc.attempts, tc.fails)
+		}
+		cleanup()
+		cancel()
 	}
 }
