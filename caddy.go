@@ -34,9 +34,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
 	"github.com/caddyserver/certmagic"
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2/internal/filesystems"
@@ -922,20 +922,17 @@ func InstanceID() (uuid.UUID, error) {
 	uuidFilePath := filepath.Join(appDataDir, "instance.uuid")
 	uuidFileBytes, err := os.ReadFile(uuidFilePath)
 	if errors.Is(err, fs.ErrNotExist) {
-		uuid, err := uuid.NewRandom()
-		if err != nil {
-			return uuid, err
-		}
 		err = os.MkdirAll(appDataDir, 0o700)
 		if err != nil {
-			return uuid, err
+			return uuid.Nil(), err
 		}
-		err = os.WriteFile(uuidFilePath, []byte(uuid.String()), 0o600)
-		return uuid, err
+		id := uuid.New()
+		err = os.WriteFile(uuidFilePath, []byte(id.String()), 0o600)
+		return id, err
 	} else if err != nil {
-		return [16]byte{}, err
+		return uuid.Nil(), err
 	}
-	return uuid.ParseBytes(uuidFileBytes)
+	return uuid.Parse(string(uuidFileBytes))
 }
 
 // CustomVersion is an optional string that overrides Caddy's
@@ -1131,14 +1128,10 @@ type Event struct {
 //
 // EXPERIMENTAL: Subject to change.
 func NewEvent(ctx Context, name string, data map[string]any) (Event, error) {
-	id, err := uuid.NewRandom()
-	if err != nil {
-		return Event{}, fmt.Errorf("generating new event ID: %v", err)
-	}
 	name = strings.ToLower(name)
 	return Event{
 		Data:   data,
-		id:     id,
+		id:     uuid.New(),
 		ts:     time.Now(),
 		name:   name,
 		origin: ctx.Module(),

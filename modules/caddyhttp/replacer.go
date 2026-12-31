@@ -38,8 +38,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
@@ -667,9 +667,7 @@ type requestID struct {
 // Lazy generates UUID string or return cached value if present
 func (rid *requestID) String() string {
 	if rid.value == "" {
-		if id, err := uuid.NewRandom(); err == nil {
-			rid.value = id.String()
-		}
+		rid.value = uuid.New().String()
 	}
 	return rid.value
 }
