@@ -17,6 +17,7 @@ package caddyevents
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 
 	"go.uber.org/zap"
@@ -37,10 +38,8 @@ func discardLogger() *zap.Logger {
 
 func testApp(tb testing.TB) (*App, caddy.Context, context.CancelFunc) {
 	tb.Helper()
-	app := &App{
-		logger:        discardLogger(),
-		subscriptions: make(map[string]map[caddy.ModuleID][]Handler),
-	}
+	app := &App{logger: discardLogger()}
+	app.subscriptions.Store(new(subscriptionMap))
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	return app, ctx, cancel
 }
@@ -72,6 +71,32 @@ func TestEmitDispatchesToNamedSubscriber(t *testing.T) {
 	app.Emit(ctx, "cert_failed", nil)
 	if h.count != 1 {
 		t.Errorf("handler invoked %d times after unrelated event, want 1", h.count)
+	}
+}
+
+// Only useful with the race detector.
+func TestEmitWhileSubscribing(t *testing.T) {
+	app, ctx, cancel := testApp(t)
+	defer cancel()
+
+	h := new(countingHandler)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			app.Emit(ctx, "healthy", nil)
+		}
+	})
+	for range 100 {
+		if err := app.On("healthy", h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+
+	h.count = 0
+	app.Emit(ctx, "healthy", nil)
+	if h.count != 100 {
+		t.Errorf("handler invoked %d times, want 100", h.count)
 	}
 }
 
