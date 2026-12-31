@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
@@ -495,45 +494,23 @@ func (app *App) Start() error {
 			Handler:           srv,
 			ErrorLog:          serverLogger,
 			Protocols:         new(http.Protocols),
-			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-				if nc, ok := c.(interface{ tlsNetConn() net.Conn }); ok {
-					getTlsConStateFunc := sync.OnceValue(func() *tls.ConnectionState {
-						tlsConnState := nc.tlsNetConn().(connectionStater).ConnectionState()
-						return &tlsConnState
-					})
-					ctx = context.WithValue(ctx, tlsConnectionStateFuncCtxKey, getTlsConStateFunc)
-				}
-				return ctx
-			},
 		}
 
-		// disable HTTP/2, which we enabled by default during provisioning
+		// remove advertised ALPN protocols that are not actually enabled by the server
 		if !srv.protocol("h2") {
-			srv.server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
 			removeTLSALPN(srv, "h2")
+		} else {
+			srv.server.Protocols.SetHTTP2(true)
 		}
 		if !srv.protocol("h1") {
 			removeTLSALPN(srv, "http/1.1")
-		}
-
-		// configure the http versions the server will serve
-		if srv.protocol("h1") {
+		} else {
 			srv.server.Protocols.SetHTTP1(true)
 		}
 
-		if srv.protocol("h2") || srv.protocol("h2c") {
-			// skip setting h2 because if NextProtos is present, it's list of alpn versions will take precedence.
-			// it will always be present because http2.ConfigureServer will populate that field
-			// enabling h2c because some listener wrapper will wrap the connection that is no longer *tls.Conn
-			// However, we need to handle the case that if the connection is h2c but h2c is not enabled. We identify
-			// this type of connection by checking if it's behind a TLS listener wrapper or if it implements tls.ConnectionState.
+		// enable h2c if specified, h1 and h2 are handled above
+		if srv.protocol("h2c") {
 			srv.server.Protocols.SetUnencryptedHTTP2(true)
-			// when h2c is enabled but h2 disabled, we already removed h2 from NextProtos
-			// the handshake will never succeed with h2
-			// http2.ConfigureServer will enable the server to handle both h2 and h2c
-			// TODO: Migrate to http.Server.Protocols once listener-wrapper behaviour is covered.
-			//nolint:errcheck,staticcheck
-			http2.ConfigureServer(srv.server, new(http2.Server))
 		}
 
 		// this TLS config is used by the std lib to choose the actual TLS config for connections
@@ -605,15 +582,6 @@ func (app *App) Start() error {
 					// finish wrapping listener where we left off before TLS
 					for i := lnWrapperIdx; i < len(srv.listenerWrappers); i++ {
 						ln = srv.listenerWrappers[i].WrapListener(ln)
-					}
-
-					// check if the connection is h2c
-					ln = &http2Listener{
-						useTLS:   useTLS,
-						useH1:    h1ok,
-						useH2:    h2ok || h2cok,
-						Listener: ln,
-						logger:   app.logger,
 					}
 
 					// if binding to port 0, the OS chooses a port for us;
