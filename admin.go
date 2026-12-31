@@ -366,21 +366,6 @@ func (admin AdminConfig) allowedOrigins(addr NetworkAddress) []*url.URL {
 	return allowed
 }
 
-// LocalAdminAddress returns the configured local admin API listen address
-// and whether the endpoint is enabled.
-func (ctx Context) LocalAdminAddress() (NetworkAddress, bool, error) {
-	if ctx.cfg != nil && ctx.cfg.Admin != nil && ctx.cfg.Admin.Disabled {
-		return NetworkAddress{}, false, nil
-	}
-
-	listen := DefaultAdminListen
-	if ctx.cfg != nil && ctx.cfg.Admin != nil {
-		listen = ctx.cfg.Admin.Listen
-	}
-	addr, err := parseAdminListenAddr(listen, DefaultAdminListen)
-	return addr, true, err
-}
-
 // replaceLocalAdminServer replaces the running local admin server
 // according to the relevant configuration in cfg. If no configuration
 // for the admin endpoint exists in cfg, a default one is used, so
@@ -472,6 +457,23 @@ func replaceLocalAdminServer(cfg *Config, ctx Context) error {
 	}
 
 	return nil
+}
+
+// warnIfAdminAddress logs a warning if an app is about to listen on the
+// address of the local admin endpoint, because both can bind to it.
+func (ctx Context) warnIfAdminAddress(addr NetworkAddress) {
+	if ctx.cfg == nil || ctx.cfg.Admin == nil || ctx.cfg.Admin.Disabled {
+		return
+	}
+	adminAddr, err := parseAdminListenAddr(ctx.cfg.Admin.Listen, DefaultAdminListen)
+	if err != nil || addr.Network != adminAddr.Network || addr.StartPort != adminAddr.StartPort {
+		return
+	}
+	if addr.Host == adminAddr.Host || addr.isWildcardInterface() || adminAddr.isWildcardInterface() {
+		ctx.Logger().Warn("listener uses the address of the admin endpoint; requests may go to either of them",
+			zap.String("address", addr.String()),
+			zap.String("admin_address", adminAddr.String()))
+	}
 }
 
 // manageIdentity sets up automated identity management for this server.

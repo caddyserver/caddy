@@ -225,29 +225,6 @@ func BenchmarkLoad(b *testing.B) {
 	}
 }
 
-func TestContextLocalAdminAddress(t *testing.T) {
-	ctx := Context{cfg: &Config{Admin: &AdminConfig{Listen: "localhost:2999"}}}
-	addr, enabled, err := ctx.LocalAdminAddress()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !enabled {
-		t.Fatal("admin endpoint reported disabled")
-	}
-	if got := addr.String(); got != "localhost:2999" {
-		t.Fatalf("admin address = %q, want %q", got, "localhost:2999")
-	}
-
-	ctx.cfg.Admin.Disabled = true
-	_, enabled, err = ctx.LocalAdminAddress()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if enabled {
-		t.Fatal("admin endpoint reported enabled")
-	}
-}
-
 func TestAdminHandlerErrorHandling(t *testing.T) {
 	initAdminMetrics()
 
@@ -1447,5 +1424,42 @@ func TestUnsyncedConfigAccessCanonicalArrayIndices(t *testing.T) {
 				t.Errorf("test %d (%s): input path %q: expected output %q, got %q", i, tc.name, tc.path, tc.wantOutput, gotOutput.String())
 			}
 		})
+	}
+}
+
+func TestWarnIfAdminAddress(t *testing.T) {
+	for i, tc := range []struct {
+		admin    AdminConfig
+		listener string
+		expected int
+	}{
+		{AdminConfig{Listen: "localhost:2019"}, "localhost:2019", 1},
+		{AdminConfig{Listen: "localhost:2019"}, ":2019", 1},
+		{AdminConfig{}, "0.0.0.0:2019", 1}, // default address
+		{AdminConfig{Listen: ":2019"}, "127.0.0.1:2019", 1},
+		{AdminConfig{Listen: "localhost:2019"}, ":2020", 0},
+		{AdminConfig{Listen: "localhost:2019"}, "udp/:2019", 0},
+		{AdminConfig{Listen: "127.0.0.1:2019"}, "127.0.0.2:2019", 0},
+		{AdminConfig{Listen: "unix//run/admin.sock"}, ":2019", 0},
+		{AdminConfig{Disabled: true}, ":2019", 0},
+	} {
+		core, logs := observer.New(zap.WarnLevel)
+		defaultLoggerMu.Lock()
+		oldLogger := defaultLogger
+		defaultLogger = &defaultCustomLog{logger: zap.New(core)}
+		defaultLoggerMu.Unlock()
+
+		addr, err := ParseNetworkAddress(tc.listener)
+		if err != nil {
+			t.Fatal(err)
+		}
+		Context{cfg: &Config{Admin: &tc.admin}}.warnIfAdminAddress(addr)
+		if logs.Len() != tc.expected {
+			t.Errorf("Test %d: expected %d warnings, got %d", i, tc.expected, logs.Len())
+		}
+
+		defaultLoggerMu.Lock()
+		defaultLogger = oldLogger
+		defaultLoggerMu.Unlock()
 	}
 }

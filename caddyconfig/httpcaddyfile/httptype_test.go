@@ -578,3 +578,35 @@ func TestClientAuthConsolidation(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnIfAdminAddress(t *testing.T) {
+	for i, tc := range []struct {
+		input    string
+		expected int
+	}{
+		{"http://localhost:2019", 1},
+		{"{\n admin localhost:2020\n}\n:2020", 1},
+		{"{\n admin :2020\n}\n:2020 {\n bind 127.0.0.1\n}", 1},
+		{"{\n persist_config off\n}\n:2019", 1},
+		{"http://localhost:2020", 0},
+		{"{\n admin off\n}\n:2019", 0},
+		{"{\n admin 127.0.0.1:2020\n}\n:2020 {\n bind 127.0.0.2\n}", 0},
+		{"{\n admin unix//run/admin.sock\n}\n:2019", 0},
+		{"{\n admin {env.ADMIN}\n}\n:2019", 0},
+	} {
+		adapter := caddyfile.Adapter{ServerType: ServerType{}}
+		_, warnings, err := adapter.Adapt([]byte(tc.input), nil)
+		if err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+		actual := 0
+		for _, w := range warnings {
+			if strings.Contains(w.Message, "admin endpoint") {
+				actual++
+			}
+		}
+		if actual != tc.expected {
+			t.Errorf("Test %d: expected %d warnings, got %d: %v", i, tc.expected, actual, warnings)
+		}
+	}
+}

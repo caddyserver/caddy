@@ -133,6 +133,10 @@ func (na NetworkAddress) ListenAll(ctx context.Context, config net.ListenConfig)
 // Listen synchronizes binds to unix domain sockets to avoid race conditions
 // while an existing socket is unlinked.
 func (na NetworkAddress) Listen(ctx context.Context, portOffset uint, config net.ListenConfig) (any, error) {
+	if cctx, ok := ctx.(Context); ok {
+		cctx.warnIfAdminAddress(na.At(portOffset))
+	}
+
 	if na.IsUnixNetwork() {
 		unixSocketsMu.Lock()
 		defer unixSocketsMu.Unlock()
