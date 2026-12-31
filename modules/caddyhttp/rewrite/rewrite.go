@@ -472,6 +472,12 @@ func trimPathPrefix(escapedPath, prefix string) string {
 
 // trimPathSuffix is the suffix counterpart of trimPathPrefix.
 func trimPathSuffix(escapedPath, suffix string) string {
+	// most paths already differ in the last character
+	if p, s := lastPlainASCII(escapedPath), lastPlainASCII(suffix); p != 0 && s != 0 &&
+		unicode.ToLower(rune(p)) != unicode.ToLower(rune(s)) {
+		return escapedPath
+	}
+
 	// a character in suffix takes up at most 12 bytes in escapedPath (4 escapes)
 	for i := max(0, len(escapedPath)-12*len(suffix)); i < len(escapedPath); i++ {
 		if rest, ok := cutPathPrefix(escapedPath[i:], suffix); ok && rest == "" {
@@ -517,6 +523,15 @@ func cutPathPrefix(escapedPath, prefix string) (string, bool) {
 
 func isPlainASCII(b byte) bool {
 	return b < utf8.RuneSelf && b != '%'
+}
+
+// lastPlainASCII returns the last byte of s if it's a plain ASCII
+// character that isn't part of an escape, or 0 otherwise.
+func lastPlainASCII(s string) byte {
+	if s == "" || !isPlainASCII(s[len(s)-1]) || hasValidPercentEncoding(s, len(s)-3) {
+		return 0
+	}
+	return s[len(s)-1]
 }
 
 // nextPathRune returns the first character of s and the number of bytes it
