@@ -48,14 +48,19 @@ unprivileged user (such as via systemd).
 
 By default, this command installs the root certificate for Caddy's
 default CA (i.e. 'local'). You may specify the ID of another CA
-with the --ca flag. Alternatively, use --cert to install a certificate
-directly from a file without connecting to the admin API.
+with the --ca flag.
 
 This command will attempt to connect to Caddy's admin API running at
-'` + caddy.DefaultAdminListen + `' to fetch the root certificate, unless
---cert is used. You may explicitly specify the --address, or use the
---config flag to load the admin address from your config, if not using
-the default.`,
+'` + caddy.DefaultAdminListen + `' to fetch the root certificate. You may
+explicitly specify the --address, or use the --config flag to load
+the admin address from your config, if not using the default.
+
+If Caddy isn't running or can't be reached, you can use --cert to
+install the certificate from a file instead. Make sure that the file
+belongs to the CA that Caddy uses. By default, Caddy keeps it in the
+home folder of the user it runs as, so when it runs as a service, it
+uses a different CA than when you run it yourself. If the file contains
+more than one certificate, only the first one is installed.`,
 		CobraFunc: func(cmd *cobra.Command) {
 			cmd.Flags().StringP("cert", "p", "", "The path to the CA certificate to trust")
 			cmd.Flags().StringP("ca", "", "", "The ID of the CA to trust (defaults to 'local')")
@@ -113,18 +118,21 @@ func cmdTrust(fl caddycmd.Flags) (int, error) {
 		return caddy.ExitCodeFailedStartup, fmt.Errorf("conflicting command line arguments, cannot use --cert with other flags")
 	}
 
+	// If a file was specified, install that cert without using the admin API
 	if certFile != "" {
-		cert, err := truststore.ReadCertificate(certFile)
+		rootCert, err := truststore.ReadCertificate(certFile)
 		if err != nil {
 			return caddy.ExitCodeFailedStartup, fmt.Errorf("reading certificate file: %v", err)
 		}
 
-		err = truststore.Install(cert,
-			truststore.WithDebug(),
-			truststore.WithFirefox(),
-			truststore.WithJava())
+		ca := CA{
+			log:          caddy.Log(),
+			root:         rootCert,
+			rootCertPath: certFile,
+		}
+		err = ca.installRoot()
 		if err != nil {
-			return caddy.ExitCodeFailedStartup, fmt.Errorf("failed to install certificate file: %v", err)
+			return caddy.ExitCodeFailedStartup, err
 		}
 
 		return caddy.ExitCodeSuccess, nil
