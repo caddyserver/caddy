@@ -18,7 +18,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -1186,6 +1189,16 @@ func TestCookieHashPolicyMaxAge(t *testing.T) {
 		policy.Select(testPool(), httptest.NewRequest(http.MethodGet, "/", nil), w)
 		if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge != tc.expect {
 			t.Errorf("Test %d: expected one cookie with Max-Age=%d, got %v", i, tc.expect, cookies)
+		}
+	}
+}
+
+// Clients would be sent to different upstreams if this changes.
+func TestHashIsStable(t *testing.T) {
+	const upstream = "10.0.0.1:8080"
+	for _, key := range []string{"", "192.168.1.100", strings.Repeat("/long/key", 50)} {
+		if got, want := hash(xxhash.New(), upstream, key), xxhash.Sum64String(upstream+key); got != want {
+			t.Errorf("hash of %q and %q = %d, want %d", upstream, key, got, want)
 		}
 	}
 }

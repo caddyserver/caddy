@@ -44,9 +44,15 @@ func BenchmarkHostByHashing(b *testing.B) {
 	for i := range 8 {
 		pool = append(pool, &Upstream{Host: new(Host), Dial: "10.0.0." + strconv.Itoa(i) + ":8080"})
 	}
-	const key = "192.168.1.100"
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = hostByHashing(pool, key)
+	for _, bc := range []struct{ name, key string }{
+		{"ip", "192.168.1.100"},
+		{"uri", "/products/category/shoes/item-12345?color=blue&size=42&ref=homepage"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = hostByHashing(pool, bc.key)
+			}
+		})
 	}
 }
