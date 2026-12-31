@@ -808,6 +808,8 @@ func (app *App) stop(exiting bool) error {
 			app.logger.Error("server shutdown",
 				zap.Error(err),
 				zap.Strings("addresses", server.Listen))
+			// unlike http3.Server, Shutdown leaves connections open when ctx expires
+			_ = server.server.Close()
 		}
 	}
 	stopH3Server := func(server *Server) {
