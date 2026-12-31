@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1313,4 +1314,53 @@ func TestImportSnippetStartingWithEmptyPlaceholder(t *testing.T) {
 
 func testParser(input string) parser {
 	return parser{Dispenser: NewTestDispenser(input)}
+}
+
+func TestRepeatedImports(t *testing.T) {
+	const snippets = `
+		(header) {
+			header X-A 1
+		}
+		(nested) {
+			import header
+		}
+		(twice) {
+			{block}
+			{block}
+		}
+		`
+	const twice = "handle {\nheader X-A 1\nheader X-A 1\n}"
+	for i, tc := range []struct {
+		site     string
+		expected string
+	}{
+		{"import twice {\n header X-A 1\n}", "header X-A 1\nheader X-A 1"},
+		{"handle {\n import twice {\n header X-A 1\n }\n}", twice},
+		{"handle {\n import twice {\n import header\n }\n}", twice},
+		{"handle {\n import nested\n import nested\n}", twice},
+		{"import twice {\n import twice {\n import twice {\n respond\n }\n }\n}", strings.Repeat("\nrespond", 8)[1:]},
+	} {
+		p := testParser(snippets + ":80 {\n" + tc.site + "\n}")
+		blocks, err := p.parseAll()
+		if err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+		tokens := slices.Concat(blocks[0].Segments...)
+		actual := tokens[0].Text
+		for j, token := range tokens[1:] {
+			if isNextOnNewLine(tokens[j], token) {
+				actual += "\n" + token.Text
+			} else {
+				actual += " " + token.Text
+			}
+		}
+		if actual != tc.expected {
+			t.Errorf("Test %d: expected %q, got %q", i, tc.expected, actual)
+		}
+	}
+
+	p := testParser("(same_line) {\n{block} {block}\n}\n:80 {\nimport same_line {\nrespond\n}\n}")
+	if _, err := p.parseAll(); err == nil || !strings.Contains(err.Error(), "{block} is used more than once on the same line") {
+		t.Errorf("expected an error for two blocks on the same line, got: %v", err)
+	}
 }
