@@ -2,10 +2,13 @@ package reverseproxy
 
 import (
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"strings"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -183,6 +186,45 @@ func TestInformationalResponseKeepsHandlerHeaders(t *testing.T) {
 	}
 	if got := resp.Header.Get("Link"); got != "" {
 		t.Errorf("Link from the 103 leaked into the final response: %q", got)
+	}
+}
+
+// Some clients hang if they get 100 Continue twice (see #5280).
+func TestExpectContinueIsNotDuplicated(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // sends 100 Continue
+		w.WriteHeader(http.StatusEarlyHints)
+	}))
+	defer backend.Close()
+	h := minimalHandler(0, &Upstream{Host: new(Host), Dial: backend.Listener.Addr().String()})
+
+	for protoMajor, relayed := range map[int]int{1: 0, 2: 0, 3: 1} {
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.ProtoMajor = protoMajor
+			_ = h.ServeHTTP(w, prepareTestRequest(r), nil)
+		}))
+		defer front.Close()
+
+		// http.Client would hide the first 100 Continue
+		conn, err := net.Dial("tcp", front.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nbody")
+		data, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := string(data)
+
+		// the server in this test always uses HTTP/1.1, so it sends one itself
+		if n := strings.Count(response, " 100 Continue"); n != 1+relayed {
+			t.Errorf("HTTP/%d: expected 100 Continue to be relayed %d times, got response:\n%s", protoMajor, relayed, response)
+		}
+		if !strings.Contains(response, " 103 Early Hints") || !strings.Contains(response, " 200 OK") {
+			t.Errorf("HTTP/%d: expected 103 and 200, got response:\n%s", protoMajor, response)
+		}
 	}
 }
 

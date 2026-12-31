@@ -1287,6 +1287,13 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	)
 	trace := &httptrace.ClientTrace{
 		Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+			// Except for HTTP/3, our own server sends 100 Continue once we read
+			// the request body, so relaying the upstream's would duplicate it.
+			// That makes some clients hang, such as Mono's HttpClient.
+			if code == http.StatusContinue && origReq.ProtoMajor != 3 {
+				return nil
+			}
+
 			roundTripMutex.Lock()
 			defer roundTripMutex.Unlock()
 			if roundTripDone {
