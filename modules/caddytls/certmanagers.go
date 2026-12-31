@@ -111,13 +111,10 @@ type HTTPCertGetter struct {
 	ctx context.Context
 }
 
-// httpCertGetterClient is the client used to look up certificates from
-// the configured HTTP endpoint. Its timeout bounds a single lookup so a
-// stalled endpoint cannot block TLS handshakes indefinitely; the timeout
-// covers the whole exchange, including reading the response body.
-var httpCertGetterClient = &http.Client{
-	Timeout: 10 * time.Second,
-}
+// httpCertGetterClient has a timeout because other handshakes for the
+// same name wait until a request is finished. It's long because the
+// server may only obtain the certificate when it gets the request.
+var httpCertGetterClient = &http.Client{Timeout: time.Minute}
 
 // CaddyModule returns the Caddy module information.
 func (hcg HTTPCertGetter) CaddyModule() caddy.ModuleInfo {
@@ -159,17 +156,7 @@ func (hcg HTTPCertGetter) GetCertificate(ctx context.Context, hello *tls.ClientH
 	}
 	parsed.RawQuery = qs.Encode()
 
-	// The lookup is bounded by the client timeout. It is bound to the
-	// handshake context so it stops when the handshake does, and it is
-	// also canceled when the config that owns this manager is unloaded.
-	reqCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if hcg.ctx != nil {
-		stop := context.AfterFunc(hcg.ctx, cancel)
-		defer stop()
-	}
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, parsed.String(), nil)
+	req, err := http.NewRequestWithContext(hcg.ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, err
 	}
