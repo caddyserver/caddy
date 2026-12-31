@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -981,12 +980,7 @@ func (st *ServerType) serversFromPairings(
 					}
 				} else {
 					// otherwise, map each host to the logger name
-					for _, h := range sblockLogHosts {
-						// strip the port from the host, if any
-						host, _, err := net.SplitHostPort(h)
-						if err != nil {
-							host = h
-						}
+					for _, host := range sblockLogHosts {
 						if srv.Logs.LoggerNames == nil {
 							srv.Logs.LoggerNames = make(map[string]caddyhttp.StringArray)
 						}

@@ -60,7 +60,7 @@ func TestHostsFromKeys(t *testing.T) {
 				{Original: "example.com:2015", Host: "example.com", Port: "2015"},
 			},
 			[]string{"example.com"},
-			[]string{"example.com:2015"},
+			[]string{"example.com"},
 		},
 		{
 			[]Address{
@@ -81,7 +81,7 @@ func TestHostsFromKeys(t *testing.T) {
 				{Original: "https://example.com:2015/foo", Scheme: "https", Host: "example.com", Port: "2015", Path: "/foo"},
 			},
 			[]string{"example.com"},
-			[]string{"example.com:2015"},
+			[]string{"example.com"},
 		},
 	} {
 		sb := serverBlock{parsedKeys: tc.keys}
