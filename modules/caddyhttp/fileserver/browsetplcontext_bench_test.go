@@ -88,8 +88,9 @@ func readBenchDirEntries(tb testing.TB, dir string) (fs.FS, []fs.DirEntry) {
 
 func benchFileServer() *FileServer {
 	return &FileServer{
-		Browse: &Browse{},
-		logger: zap.NewNop(),
+		Browse:  &Browse{},
+		appDirs: newAppDirs(caddy.AppDataDir(), caddy.AppConfigDir()),
+		logger:  zap.NewNop(),
 	}
 }
 

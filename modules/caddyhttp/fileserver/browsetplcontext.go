@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -70,22 +71,11 @@ func (fsrv *FileServer) directoryListing(ctx context.Context, fileSystem fs.FS, 
 			continue
 		}
 
-		// besides directories, links and Windows junctions can lead to one
-		if !info.Mode().IsRegular() && fsrv.appDirs.has(fileSystem, filePath, info) {
-			continue
-		}
-
-		// keep track of the most recently modified item in the listing
-		modTime := info.ModTime()
-		if tplCtx.lastModified.IsZero() || modTime.After(tplCtx.lastModified) {
-			tplCtx.lastModified = modTime
-		}
-
 		fileIsSymlink := isSymlink(info)
 		size := info.Size()
 
-		// for a symlink, a single stat of its target tells us both whether
-		// the target is a directory and what its size is
+		// for a symlink, a single stat of its target tells us whether the
+		// target is a directory, which one that is, and what its size is
 		var targetInfo fs.FileInfo
 		var targetPath string
 		if fileIsSymlink {
@@ -95,6 +85,28 @@ func (fsrv *FileServer) directoryListing(ctx context.Context, fileSystem fs.FS, 
 			// In this case, targetInfo stays nil and we fall back to
 			// treating it as a non-directory, using the symlink's own size.
 			targetInfo, _ = fs.Stat(fileSystem, targetPath)
+		}
+
+		// leave out Caddy's own directories
+		var own bool
+		switch {
+		case fileIsSymlink:
+			own = fsrv.appDirs.is(filePath, targetInfo)
+		case info.IsDir() && runtime.GOOS != "windows":
+			own = fsrv.appDirs.is(filePath, info)
+		case !info.Mode().IsRegular():
+			// on Windows, a junction leads to another directory, and the info from
+			// a listing does not identify a directory on every file system
+			own = fsrv.appDirs.has(fileSystem, filePath, info)
+		}
+		if own {
+			continue
+		}
+
+		// keep track of the most recently modified item in the listing
+		modTime := info.ModTime()
+		if tplCtx.lastModified.IsZero() || modTime.After(tplCtx.lastModified) {
+			tplCtx.lastModified = modTime
 		}
 
 		isDir := entry.IsDir() || (targetInfo != nil && targetInfo.IsDir())
