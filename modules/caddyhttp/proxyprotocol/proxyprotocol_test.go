@@ -131,7 +131,7 @@ func TestProvision(t *testing.T) {
 func TestPolicyFunc(t *testing.T) {
 	pp := &ListenerWrapper{
 		Allow:          []string{"192.168.1.0/24"},
-		Deny:           []string{"10.0.0.0/8"},
+		Deny:           []string{"10.0.0.0/8", "192.168.1.66/32"},
 		FallbackPolicy: PolicySKIP,
 	}
 	if err := pp.Provision(caddy.Context{}); err != nil {
@@ -150,6 +150,11 @@ func TestPolicyFunc(t *testing.T) {
 			wantPolicy: goproxy.USE,
 		},
 		{
+			name:       "fd network",
+			addr:       customAddr{network: "fd", address: "3"},
+			wantPolicy: goproxy.USE,
+		},
+		{
 			name:       "denied IP",
 			addr:       &net.TCPAddr{IP: net.ParseIP("10.2.3.4"), Port: 12345},
 			wantPolicy: goproxy.REJECT,
@@ -158,6 +163,11 @@ func TestPolicyFunc(t *testing.T) {
 			name:       "allowed IP",
 			addr:       &net.TCPAddr{IP: net.ParseIP("192.168.1.100"), Port: 54321},
 			wantPolicy: goproxy.USE,
+		},
+		{
+			name:       "deny wins over allow",
+			addr:       &net.TCPAddr{IP: net.ParseIP("192.168.1.66"), Port: 54321},
+			wantPolicy: goproxy.REJECT,
 		},
 		{
 			name:       "fallback IP",
@@ -229,7 +239,7 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		},
 		{
 			name:  "missing timeout argument",
-			input: `proxy_protocol { timeout }`,
+			input: "proxy_protocol {\n timeout\n}",
 		},
 		{
 			name:  "invalid timeout duration",
@@ -237,7 +247,7 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		},
 		{
 			name:  "missing fallback_policy argument",
-			input: `proxy_protocol { fallback_policy }`,
+			input: "proxy_protocol {\n fallback_policy\n}",
 		},
 		{
 			name:  "invalid fallback_policy name",
