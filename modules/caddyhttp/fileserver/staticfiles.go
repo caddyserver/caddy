@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -113,6 +114,11 @@ type FileServer struct {
 	// sanitize the request URI to prevent directory traversal, files (including
 	// links) within the site root may be directly accessed based on the request
 	// path. Files and folders within the root should be secure and trustworthy.
+	//
+	// Caddy's own data and config directories are not served, even if they are
+	// inside the root or are the root itself. To publish something from inside
+	// of them, such as the root certificate of the local CA, use the directory
+	// that contains it as the root.
 	Root string `json:"root,omitempty"`
 
 	// A list of files or folders to hide; the file server will pretend as if
@@ -188,6 +194,10 @@ type FileServer struct {
 	// true if no Hide entry needs the replacer, so Hide can be used as is
 	hideStatic bool
 
+	// Caddy's own directories are not served, which is logged as a warning once
+	appDirs     appDirs
+	appDirsWarn *sync.Once
+
 	logger *zap.Logger
 }
 
@@ -217,9 +227,13 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 		fsrv.IndexNames = defaultIndexNames
 	}
 
+	ownDirs := []string{caddy.AppDataDir(), caddy.AppConfigDir()}
+	fsrv.appDirs = newAppDirs(ownDirs...)
+	fsrv.appDirsWarn = new(sync.Once)
+
 	// a relative data or config directory sits under the working directory and
 	// holds private keys or the last saved configuration, so hide it
-	for _, dir := range []string{caddy.AppDataDir(), caddy.AppConfigDir()} {
+	for _, dir := range ownDirs {
 		if filepath.IsAbs(dir) {
 			continue
 		}
@@ -394,6 +408,22 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			}
 			break
 		}
+	}
+
+	// the root may contain Caddy's own directories, but they are not part of the
+	// site; check this before the response depends on anything inside of them
+	if fsrv.appDirs.contain(fileSystem, root, filename, info) {
+		// nobody configured this, so log it at a level that is enabled by default,
+		// but only once, because clients can repeat the request at will
+		level := zapcore.DebugLevel
+		fsrv.appDirsWarn.Do(func() { level = zapcore.WarnLevel })
+		if c := fsrv.logger.Check(level, "not serving Caddy's own data or config directory; to publish a part of it, use that part as the site root"); c != nil {
+			c.Write(
+				zap.String("filename", filename),
+				zap.String("site_root", root),
+			)
+		}
+		return fsrv.notFound(w, r, next)
 	}
 
 	// if still referencing a directory, delegate

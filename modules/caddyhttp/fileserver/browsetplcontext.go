@@ -56,8 +56,9 @@ func (fsrv *FileServer) directoryListing(ctx context.Context, fileSystem fs.FS, 
 		}
 
 		name := entry.Name()
+		filePath := caddyhttp.SanitizedPathJoin(dirPath, name)
 
-		if fileHidden(caddyhttp.SanitizedPathJoin(dirPath, name), filesToHide) {
+		if fileHidden(filePath, filesToHide) {
 			continue
 		}
 
@@ -66,6 +67,11 @@ func (fsrv *FileServer) directoryListing(ctx context.Context, fileSystem fs.FS, 
 			if c := fsrv.logger.Check(zapcore.ErrorLevel, "could not get info about directory entry"); c != nil {
 				c.Write(zap.String("name", entry.Name()), zap.String("dir_path", dirPath))
 			}
+			continue
+		}
+
+		// besides directories, links and Windows junctions can lead to one
+		if !info.Mode().IsRegular() && fsrv.appDirs.has(fileSystem, filePath, info) {
 			continue
 		}
 
