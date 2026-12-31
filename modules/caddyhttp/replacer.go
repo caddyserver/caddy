@@ -507,6 +507,12 @@ func getTLSReplacement(state *tls.ConnectionState, key string) (any, bool) {
 	if strings.HasPrefix(field, "client.") {
 		cert := getTLSPeerCert(state)
 		if cert == nil {
+			// these are computed, so an empty certificate would give them a value
+			switch field {
+			case "client.fingerprint", "client.serial", "client.certificate_pem":
+				return "", true
+			}
+
 			// Instead of returning (nil, false) here, we set it to a dummy
 			// value to fix #7530. This way, even if there is no client cert,
 			// evaluating placeholders with ReplaceKnown() will still remove
