@@ -513,7 +513,7 @@ func (p *parser) doImport(nesting int) error {
 	// run the argument replacer on the tokens
 	// golang for range slice return a copy of value
 	// similarly, append also copy value
-	for _, token := range importedTokens {
+	for i, token := range importedTokens {
 		if p.importObserver != nil && p.definedSnippets[importPattern] != nil {
 			// A snippet executes in its caller's ancestry, not the ancestry
 			// of the file expansion where it was originally declared.
@@ -576,6 +576,10 @@ func (p *parser) doImport(nesting int) error {
 			if maybeSnippet {
 				tokensCopy = append(tokensCopy, token)
 			} else {
+				if i > 0 && importedTokens[i-1].Text == token.Text && !isNextOnNewLine(importedTokens[i-1], importedTokens[i]) {
+					return fmt.Errorf("%s is used more than once on the same line, at %s:%d", token.Text, token.File, token.Line)
+				}
+
 				// Every copy of a block has the same line numbers, so tell them
 				// apart by import chain, or a repeated {block} would be parsed
 				// as a continuation of the previous one.

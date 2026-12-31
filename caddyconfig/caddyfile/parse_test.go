@@ -1358,4 +1358,9 @@ func TestRepeatedImports(t *testing.T) {
 			t.Errorf("Test %d: expected %q, got %q", i, tc.expected, actual)
 		}
 	}
+
+	p := testParser("(same_line) {\n{block} {block}\n}\n:80 {\nimport same_line {\nrespond\n}\n}")
+	if _, err := p.parseAll(); err == nil || !strings.Contains(err.Error(), "{block} is used more than once on the same line") {
+		t.Errorf("expected an error for two blocks on the same line, got: %v", err)
+	}
 }
