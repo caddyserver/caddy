@@ -37,20 +37,19 @@ import (
 type ListenerWrapper struct {
 	// Timeout specifies an optional maximum time for
 	// the PROXY header to be received.
-	// If zero, timeout is disabled. Default is 5s.
+	// If negative, timeout is disabled. Default is 10s.
 	Timeout caddy.Duration `json:"timeout,omitempty"`
 
 	// Allow is an optional list of CIDR ranges to
-	// allow PROXY headers from.
-	// Note that while the PROXY protocol is allowed,
-	// it is not required to be used by clients in this range.
+	// allow PROXY headers from. The header is optional for
+	// these clients, even if FallbackPolicy is REQUIRE.
 	Allow []string `json:"allow,omitempty"`
 	allow []netip.Prefix
 
 	// Deny is an optional list of CIDR ranges to
-	// deny PROXY headers from.
-	// Connections without PROXY headers from clients
-	// in this range are still allowed.
+	// deny PROXY headers from. Connections from these clients
+	// are still accepted if they don't send the header, even if
+	// FallbackPolicy is REQUIRE. Deny takes precedence over Allow.
 	Deny []string `json:"deny,omitempty"`
 	deny []netip.Prefix
 
@@ -67,15 +66,9 @@ type ListenerWrapper struct {
 	//
 	// - USE: address from PROXY header
 	//
-	// - REJECT: connection when PROXY header is sent.
-	//   Note: even though the first read on the connection returns an error if
-	//   a PROXY header is present, subsequent reads do not. It is the task of
-	//   the code using the connection to handle that case properly.
+	// - REJECT: connection when PROXY header is sent
 	//
 	// - REQUIRE: connection to send PROXY header, reject if not present
-	//   Note: even though the first read on the connection returns an error if
-	//   a PROXY header is not present, subsequent reads do not. It is the task
-	//   of the code using the connection to handle that case properly.
 	//
 	// - SKIP: accepts a connection without requiring the PROXY header.
 	//   Note: an example usage can be found in the SkipProxyHeaderForCIDR
@@ -83,7 +76,7 @@ type ListenerWrapper struct {
 	//
 	// Default: IGNORE
 	//
-	// Policy definitions are here: https://pkg.go.dev/github.com/pires/go-proxyproto@v0.7.0#Policy
+	// Policy definitions are here: https://pkg.go.dev/github.com/pires/go-proxyproto#Policy
 	FallbackPolicy Policy `json:"fallback_policy,omitempty"`
 
 	policy goproxy.ConnPolicyFunc
