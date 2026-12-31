@@ -470,6 +470,7 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 	}
 
 	var file fs.File
+	var sidecarEncoding string
 	respHeader := w.Header()
 
 	// etag is usually unset, but if the user knows what they're doing, let them override it
@@ -514,15 +515,9 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			continue
 		}
 		defer file.Close()
-		respHeader.Set("Content-Encoding", ae)
 
-		// stdlib won't set Content-Length for non-range requests if Content-Encoding is set.
-		// see: https://github.com/caddyserver/caddy/issues/7040
-		// Setting the Range header manually will result in 206 Partial Content.
-		// see: https://github.com/caddyserver/caddy/issues/7250
-		if r.Header.Get("Range") == "" {
-			respHeader.Set("Content-Length", strconv.FormatInt(compressedInfo.Size(), 10))
-		}
+		// don't set the header yet, since an error may still be returned
+		sidecarEncoding = ae
 
 		// try to get the etag from pre computed files if an etag suffix list was provided
 		if etag == "" && fsrv.EtagFileExtensions != nil {
@@ -626,6 +621,16 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 	// we wrap the response writer to intercept the WriteHeader call
 	if statusCodeOverride > 0 {
 		w = statusOverrideResponseWriter{ResponseWriter: w, code: statusCodeOverride}
+	}
+
+	// this must wrap the status override, so that it sees
+	// the status code chosen by http.ServeContent
+	if sidecarEncoding != "" {
+		respHeader.Del("Content-Encoding") // may be set by an earlier handler
+		w = &sidecarResponseWriter{
+			ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
+			encoding:              sidecarEncoding,
+		}
 	}
 
 	// let the standard library do what it does best; note, however,
@@ -928,6 +933,23 @@ func (wr statusOverrideResponseWriter) WriteHeader(int) {
 // http.ResponseController to work correctly.
 func (wr statusOverrideResponseWriter) Unwrap() http.ResponseWriter {
 	return wr.ResponseWriter
+}
+
+// sidecarResponseWriter sets Content-Encoding only if http.ServeContent
+// serves the precompressed file, and not e.g. a 412. It can't be set before
+// then, because ServeContent omits Content-Length if there is an encoding.
+// See https://github.com/caddyserver/caddy/issues/7040.
+type sidecarResponseWriter struct {
+	*caddyhttp.ResponseWriterWrapper
+	encoding string
+}
+
+// WriteHeader is always called by http.ServeContent before writing the body.
+func (sw *sidecarResponseWriter) WriteHeader(code int) {
+	if code == http.StatusOK || code == http.StatusPartialContent {
+		sw.Header().Set("Content-Encoding", sw.encoding)
+	}
+	sw.ResponseWriterWrapper.WriteHeader(code)
 }
 
 var defaultIndexNames = []string{"index.html", "index.txt"}

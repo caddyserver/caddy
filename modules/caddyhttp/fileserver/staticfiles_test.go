@@ -16,6 +16,7 @@ package fileserver
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -457,6 +459,94 @@ func TestPrecompressedRangeResponse(t *testing.T) {
 			t.Fatalf("body = %x, want %x", got, want)
 		}
 	})
+}
+
+// Only responses with the precompressed file may have its headers.
+func TestPrecompressedHeaders(t *testing.T) {
+	root := t.TempDir()
+	body := []byte("original response body")
+	sidecar := gzipBytes(t, body)
+	for name, content := range map[string][]byte{"f.txt": body, "f.txt.gz": sidecar, "g.txt": body, "g.txt.gz": sidecar} {
+		if err := os.WriteFile(filepath.Join(root, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a directory can't be read as an etag file
+	if err := os.Mkdir(filepath.Join(root, "g.txt.gz.etag"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		method        string // default: GET
+		target        string // default: /f.txt
+		header, value string
+		statusCode    caddyhttp.WeakString
+		encoding      string // set by an earlier handler
+		expectedCode  int
+		expectSidecar bool
+	}{
+		{name: "GET", expectedCode: 200, expectSidecar: true},
+		{name: "HEAD", method: http.MethodHead, expectedCode: 200, expectSidecar: true},
+		{name: "status override", statusCode: "404", expectedCode: 404, expectSidecar: true},
+		{name: "earlier encoding", encoding: "br", expectedCode: 200, expectSidecar: true},
+		{name: "method not allowed", method: http.MethodPost, expectedCode: 405},
+		{name: "invalid status override", target: "/f.txt?code=abc", statusCode: "{http.request.uri.query.code}", expectedCode: 500},
+		{name: "unreadable etag file", target: "/g.txt", expectedCode: 500},
+		{name: "failed precondition", header: "If-Match", value: `"other"`, expectedCode: 412},
+		{name: "failed precondition with status override", header: "If-Match", value: `"other"`, statusCode: "200", expectedCode: 200},
+		{name: "not modified", header: "If-None-Match", value: "*", expectedCode: 304},
+		{name: "unsatisfiable range", header: "Range", value: "bytes=1000-2000", expectedCode: 416},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+			fsrv := FileServer{
+				Root:               root,
+				CanonicalURIs:      new(bool),
+				PrecompressedOrder: []string{"gzip"},
+				EtagFileExtensions: []string{".etag"},
+				StatusCode:         tc.statusCode,
+			}
+			if err := fsrv.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+			fsrv.precompressors = map[string]encode.Precompressed{
+				"gzip": testPrecompressed{encoding: "gzip", suffix: ".gz"},
+			}
+
+			r := newPrecompressedRequest(t, cmp.Or(tc.target, "/f.txt"))
+			r.Method = cmp.Or(tc.method, http.MethodGet)
+			r.Header.Set("Accept-Encoding", "gzip")
+			if tc.header != "" {
+				r.Header.Set(tc.header, tc.value)
+			}
+			w := httptest.NewRecorder()
+			if tc.encoding != "" {
+				w.Header().Set("Content-Encoding", tc.encoding)
+			}
+			code := http.StatusInternalServerError // for errors without a status
+			if err := fsrv.ServeHTTP(w, r, nil); err == nil {
+				code = w.Code
+			} else if herr, ok := errors.AsType[caddyhttp.HandlerError](err); ok {
+				code = herr.StatusCode
+			}
+			if code != tc.expectedCode {
+				t.Errorf("expected status %d, got %d", tc.expectedCode, code)
+			}
+
+			var encoding, length string
+			if tc.expectSidecar {
+				encoding, length = "gzip", strconv.Itoa(len(sidecar))
+			}
+			if actual := w.Header().Get("Content-Encoding"); actual != encoding {
+				t.Errorf("expected Content-Encoding %q, got %q", encoding, actual)
+			}
+			if actual := w.Header().Get("Content-Length"); actual != length {
+				t.Errorf("expected Content-Length %q, got %q", length, actual)
+			}
+		})
+	}
 }
 
 func gzipBytes(t *testing.T, data []byte) []byte {
