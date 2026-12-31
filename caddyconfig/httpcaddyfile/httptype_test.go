@@ -532,6 +532,23 @@ func TestClientAuthOffValidation(t *testing.T) {
 			}`,
 			wantErr: "client_auth is both configured and turned off",
 		},
+		{
+			name: "off and configured in the same directive",
+			input: `(off) {
+				client_auth {
+					mode off
+				}
+			}
+			example.com {
+				tls {
+					client_auth {
+						mode require
+					}
+					import off
+				}
+			}`,
+			wantErr: "client_auth is configured more than once with different options",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := caddyfile.Adapter{ServerType: ServerType{}}

@@ -243,6 +243,7 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 
 		case "client_auth":
 			segment := h.NewFromNextSegment()
+			previous := cp.ClientAuthentication
 			cp.ClientAuthentication = new(caddytls.ClientAuthentication)
 			if err := cp.ClientAuthentication.UnmarshalCaddyfile(segment); err != nil {
 				return nil, err
@@ -255,6 +256,9 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 				}
 			} else if !cp.ClientAuthentication.Active() {
 				return nil, segment.Err("client_auth has no options; to turn off client authentication, use: mode off")
+			}
+			if previous != nil && !reflect.DeepEqual(previous, cp.ClientAuthentication) {
+				return nil, segment.Err("client_auth is configured more than once with different options")
 			}
 		case "alpn":
 			args := h.RemainingArgs()
