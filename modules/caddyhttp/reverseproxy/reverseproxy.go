@@ -607,6 +607,7 @@ type bodyNopCloserIfNotRead struct {
 	consumed  bool // data, a read error, or an interrupted read was observed
 	empty     bool // EOF was reached without consuming any data
 	closed    bool
+	readErr   error // first error reading from the client, other than EOF
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -628,6 +629,9 @@ func (b *bodyNopCloserIfNotRead) Read(p []byte) (int, error) {
 
 	b.mu.Lock()
 	b.reading--
+	if err != nil && err != io.EOF && !b.closed && b.readErr == nil {
+		b.readErr = err
+	}
 	if n > 0 || (err != nil && err != io.EOF) {
 		b.consumed = true
 	} else if err == io.EOF && !b.consumed {
@@ -660,6 +664,14 @@ func (b *bodyNopCloserIfNotRead) didRead() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.consumed
+}
+
+// clientError returns the error that interrupted reading the body from the
+// client, if any. Reads interrupted by closing the body don't count.
+func (b *bodyNopCloserIfNotRead) clientError() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.readErr
 }
 
 // isEmpty reports whether the stream ended without yielding any data.
@@ -927,6 +939,14 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	// upstream's health status
 	if term, ok := proxyErr.(terminalError); ok {
 		return true, term.error
+	}
+
+	// if the client's request body couldn't be read, that's not the upstream's
+	// fault either; not all transports return the error, so get it from the body
+	if body, ok := r.Body.(*bodyNopCloserIfNotRead); ok {
+		if err := body.clientError(); err != nil {
+			return true, clientBodyError(err)
+		}
 	}
 
 	// a 4xx from the transport means the request itself can't be proxied,
@@ -2061,6 +2081,15 @@ func statusError(err error) error {
 	return caddyhttp.Error(statusCode, err)
 }
 
+// clientBodyError maps an error reading the client's request body to a 4xx
+// status, unless it already has one (such as 413 from request_body).
+func clientBodyError(err error) error {
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return caddyhttp.Error(http.StatusRequestTimeout, err)
+	}
+	return caddyhttp.Error(http.StatusBadRequest, err)
+}
+
 // LoadBalancing has parameters related to load balancing.
 type LoadBalancing struct {
 	// A selection policy is how to choose an available backend.
@@ -2161,6 +2190,9 @@ var hopHeaders = []string{
 // DialError is an error that specifically occurs
 // in a call to Dial or DialContext.
 type DialError struct{ error }
+
+// Unwrap returns the underlying dial error.
+func (e DialError) Unwrap() error { return e.error }
 
 // NewDialError wraps err as a DialError for transports outside this package.
 func NewDialError(err error) DialError {

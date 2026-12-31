@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -502,5 +504,59 @@ func TestRequestErrorNotRetriedOrCounted(t *testing.T) {
 		}
 		cleanup()
 		cancel()
+	}
+}
+
+// TestClientBodyErrorNotCounted checks that an upstream isn't marked as
+// failing if the request failed because of the client.
+func TestClientBodyErrorNotCounted(t *testing.T) {
+	// some transports, such as HTTP/3, don't return the error of the body
+	readBody := func(r *http.Request) error {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return errors.New("stream reset")
+	}
+	for _, tc := range []struct {
+		name          string
+		bodyErr       error
+		roundTrip     func(*http.Request) error
+		status, fails int
+	}{
+		{"upload stalled", os.ErrDeadlineExceeded, readBody, http.StatusRequestTimeout, 0},
+		{"upload interrupted", io.ErrUnexpectedEOF, readBody, http.StatusBadRequest, 0},
+		{"upload too large", caddyhttp.Error(http.StatusRequestEntityTooLarge, errors.New("no")), readBody, http.StatusRequestEntityTooLarge, 0},
+		{"client left while dialing", nil, func(*http.Request) error { return NewDialError(context.Canceled) }, 499, 0},
+		{"upstream failed", nil, readBody, http.StatusBadGateway, 1},
+		{"upstream failed during upload", nil, func(r *http.Request) error {
+			_, _ = r.Body.Read(make([]byte, 1))
+			r.Body.Close()
+			return readBody(r)
+		}, http.StatusBadGateway, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cancel := newPassiveHandler(t, 5, time.Minute)
+			defer cancel()
+			upstream, cleanup := provisionedStaticUpstream(t, h, "127.0.0.1:1")
+			defer cleanup()
+			h.logger = zap.NewNop()
+			h.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, tc.roundTrip(r) })
+			h.Upstreams = UpstreamPool{upstream}
+			h.LoadBalancing = &LoadBalancing{SelectionPolicy: &RoundRobinSelection{}}
+
+			body, client := io.Pipe()
+			go func() {
+				_, _ = client.Write([]byte("body"))
+				client.CloseWithError(tc.bodyErr)
+			}()
+			defer body.Close()
+			rec := httptest.NewRecorder()
+			err := h.ServeHTTP(rec, prepareTestRequest(httptest.NewRequest(http.MethodPost, "http://example.com/", body)), nil)
+			status := rec.Code
+			if herr, ok := errors.AsType[caddyhttp.HandlerError](err); ok {
+				status = herr.StatusCode
+			}
+			if status != tc.status || upstream.Host.Fails() != tc.fails {
+				t.Errorf("status %d and %d fails, want %d and %d (error: %v)", status, upstream.Host.Fails(), tc.status, tc.fails, err)
+			}
+		})
 	}
 }
