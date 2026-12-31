@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/caddyserver/certmagic"
@@ -181,5 +182,74 @@ func TestImportStorageArchiveFromTar(t *testing.T) {
 	keys, err := stor.List(context.Background(), "", true)
 	if err != nil || len(keys) != 3 {
 		t.Fatalf("stored keys %v, error %v", keys, err)
+	}
+}
+
+// TestExportStorageArchiveIsOwnerOnly covers the mode of the archive written by
+// `caddy storage export`, which carries every value in storage, the CA and ACME
+// account private keys included. The "existing" case is independent of the
+// runner's umask, since a mode already on disk is not masked.
+func TestExportStorageArchiveIsOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Go maps only the read-only attribute to a file mode on Windows")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		create os.FileMode // 0 to let the export create the file
+	}{
+		{name: "new"},
+		{name: "existing", create: 0o644},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stor := &certmagic.FileStorage{Path: filepath.Join(dir, "storage")}
+			oldStorage := caddy.DefaultStorage
+			caddy.DefaultStorage = stor
+			t.Cleanup(func() { caddy.DefaultStorage = oldStorage })
+
+			if err := stor.Store(context.Background(), "pki/authorities/local/root.key", []byte("key")); err != nil {
+				t.Fatal(err)
+			}
+
+			config := filepath.Join(dir, "config.json")
+			writeTestFile(t, config, "{}")
+			output := filepath.Join(dir, "storage.tar")
+			if tc.create != 0 {
+				writeTestFile(t, output, "")
+				if err := os.Chmod(output, tc.create); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			flags := pflag.NewFlagSet("export", pflag.ContinueOnError)
+			flags.String("config", config, "")
+			flags.String("output", output, "")
+			if code, err := cmdExportStorage(Flags{flags}); err != nil || code != caddy.ExitCodeSuccess {
+				t.Fatalf("export failed: code %d, error %v", code, err)
+			}
+
+			info, err := os.Stat(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("archive mode %04o, want 0600", perm)
+			}
+
+			// the archive must still be a readable, complete export
+			f, err := os.Open(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			hdr, err := tar.NewReader(f).Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hdr.Name != "pki/authorities/local/root.key" {
+				t.Errorf("exported archive key %q", hdr.Name)
+			}
+		})
 	}
 }

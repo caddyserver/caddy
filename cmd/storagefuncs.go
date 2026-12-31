@@ -189,16 +189,22 @@ func cmdExportStorage(fl Flags) (int, error) {
 		return caddy.ExitCodeFailedStartup, err
 	}
 
-	// setup output
+	// setup output; the archive contains private keys, so only the owner may read it
 	var f *os.File
 	if exportStorageCmdOutputFlag == "-" {
 		f = os.Stdout
 	} else {
-		f, err = os.Create(exportStorageCmdOutputFlag)
+		f, err = os.OpenFile(exportStorageCmdOutputFlag, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return caddy.ExitCodeFailedStartup, fmt.Errorf("opening output file: %v", err)
 		}
 		defer f.Close()
+		// the file may already exist with a wider mode; leave devices and pipes alone
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+			if err := f.Chmod(0o600); err != nil {
+				return caddy.ExitCodeFailedStartup, fmt.Errorf("restricting output file: %v", err)
+			}
+		}
 	}
 
 	// `IsTerminal: true` keys hold the values we
