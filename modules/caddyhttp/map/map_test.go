@@ -228,3 +228,45 @@ func TestHandler(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlerRegexpOutput(t *testing.T) {
+	for i, tc := range []struct {
+		reqURI string
+		output string
+		expect string
+	}{
+		{"/foo/bar", "{http.request.method}", "GET"},
+		{"/foo/bar", "{http.request.method}-$1-${1}-${part}", "GET-bar-bar-bar"},
+		{"/foo/bar", "{unknown}-$1", "-bar"},
+		{"/foo/bar", "$$1-$1", "$1-bar"},
+		{"/foo/bar", `\{"a":"$1"\}`, `{"a":"bar"}`},
+		// the value of the placeholder isn't part of the capture's name
+		{"/foo/bar", "$1{http.request.method}", "barGET"},
+		{"/foo/bar?$a=x", "{http.request.uri.query.$a}-$1", "x-bar"},
+		// input from the client is never expanded
+		{"/foo/{http.request.method}", "$1", "{http.request.method}"},
+		{"/foo/bar?v=$1-${1}-$$", "{http.request.uri.query.v}", "$1-${1}-$$"},
+	} {
+		h := Handler{
+			Source:       "{http.request.uri.path}",
+			Destinations: []string{"{output}"},
+			Mappings:     []Mapping{{InputRegexp: "^/foo/(?P<part>.*)$", Outputs: []any{tc.output}}},
+		}
+		if err := h.Provision(caddy.Context{}); err != nil {
+			t.Fatalf("Test %d: Provisioning handler: %v", i, err)
+		}
+		req, err := http.NewRequest(http.MethodGet, tc.reqURI, nil)
+		if err != nil {
+			t.Fatalf("Test %d: Creating request: %v", i, err)
+		}
+		repl := caddyhttp.NewTestReplacer(req)
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		noop := caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil })
+		if err := h.ServeHTTP(httptest.NewRecorder(), req, noop); err != nil {
+			t.Fatalf("Test %d: Handler returned error: %v", i, err)
+		}
+		if actual, _ := repl.Get("output"); actual != tc.expect {
+			t.Errorf("Test %d: Expected %q but got %q", i, tc.expect, actual)
+		}
+	}
+}
