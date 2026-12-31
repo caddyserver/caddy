@@ -93,6 +93,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 	if h.Request != nil {
 		h.Request.ApplyToRequest(r)
+
+		// trailers arrive with the end of the body, so the reverse
+		// proxy has to know which fields must not come back in them
+		if len(h.Request.Delete) > 0 {
+			deleted, _ := caddyhttp.GetVar(r.Context(), DeletedFieldsVarKey).([]string)
+			caddyhttp.SetVar(r.Context(), DeletedFieldsVarKey, append(deleted, h.Request.Delete...))
+		}
 	}
 
 	if h.Response != nil {
@@ -110,6 +117,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 	return next.ServeHTTP(w, r)
 }
+
+// DeletedFieldsVarKey is the variable name used to store the
+// names (or patterns) of the deleted request header fields.
+const DeletedFieldsVarKey = "headers.deleted_request_fields"
 
 // HeaderOps defines manipulations for HTTP headers.
 type HeaderOps struct {
