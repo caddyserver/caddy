@@ -21,7 +21,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -182,74 +182,11 @@ func (fw FileWriter) String() string {
 	return fw.Filename
 }
 
-// WriterKey returns a unique key representing this fw.
+// WriterKey returns a unique key representing this fw. It must only depend on
+// the file: two writers for one file would lose entries, because one can roll
+// the file while the other still writes to it.
 func (fw FileWriter) WriterKey() string {
-	roll := fw.Roll == nil || *fw.Roll
-	if !roll {
-		return fmt.Sprintf("file:%s:mode=%04o:roll=false", strconv.Quote(fw.Filename), os.FileMode(fw.Mode))
-	}
-
-	rollSizeMB := fw.RollSizeMB
-	if rollSizeMB == 0 {
-		rollSizeMB = 100
-	}
-	rollKeep := fw.RollKeep
-	if rollKeep == 0 {
-		rollKeep = 10
-	}
-	rollKeepDays := fw.RollKeepDays
-	if rollKeepDays == 0 {
-		rollKeepDays = 90
-	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "file:%s:mode=%04o:roll=true:size=%d:interval=%d:compress=%s:localtime=%t:keep=%d:keep_days=%d:backup_fmt=%s",
-		strconv.Quote(fw.Filename),
-		os.FileMode(fw.Mode),
-		rollSizeMB,
-		time.Duration(fw.RollInterval),
-		strconv.Quote(fw.resolvedCompression()),
-		fw.RollLocalTime,
-		rollKeep,
-		rollKeepDays,
-		strconv.Quote(fw.BackupTimeFormat),
-	)
-
-	if len(fw.RollAtMinutes) > 0 {
-		mins := slices.Clone(fw.RollAtMinutes)
-		slices.Sort(mins)
-		b.WriteString(":roll_minutes=")
-		for i, m := range mins {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Itoa(m))
-		}
-	}
-
-	if len(fw.RollAt) > 0 {
-		times := slices.Clone(fw.RollAt)
-		slices.Sort(times)
-		b.WriteString(":roll_at=")
-		for i, t := range times {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Quote(t))
-		}
-	}
-
-	return b.String()
-}
-
-func (fw FileWriter) resolvedCompression() string {
-	if fw.RollCompression != "" {
-		return strings.ToLower(strings.TrimSpace(fw.RollCompression))
-	}
-	if fw.RollCompress == nil || *fw.RollCompress {
-		return "gzip"
-	}
-	return "none"
+	return "file:" + fw.Filename
 }
 
 func (fw FileWriter) openFile() (*os.File, error) {
@@ -304,12 +241,21 @@ func (fw FileWriter) openFile() (*os.File, error) {
 
 // OpenWriter opens a new file writer.
 func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
+	out, err := fw.open()
+	if err != nil {
+		return nil, err
+	}
+	return &reopenableFile{config: fw, out: out}, nil
+}
+
+// open returns an *os.File, or a *timberjack.Logger if rolling is enabled.
+func (fw FileWriter) open() (io.WriteCloser, error) {
 	file, err := fw.openFile()
 	if err != nil {
 		return nil, err
 	}
 	if fw.Roll != nil && !*fw.Roll {
-		return &reopenableFile{config: fw, file: file}, nil
+		return file, nil
 	}
 	_ = file.Close() // timberjack will reopen it on its own
 
@@ -332,9 +278,18 @@ func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
 	// 1) explicit RollCompression (none|gzip|zstd)
 	// 2) if RollCompress is unset or true -> gzip
 	// 3) if RollCompress is false -> none
-	compression := fw.resolvedCompression()
-	if compression != "none" && compression != "gzip" && compression != "zstd" {
-		return nil, fmt.Errorf("invalid roll_compression: %s", fw.RollCompression)
+	var compression string
+	if fw.RollCompression != "" {
+		compression = strings.ToLower(strings.TrimSpace(fw.RollCompression))
+		if compression != "none" && compression != "gzip" && compression != "zstd" {
+			return nil, fmt.Errorf("invalid roll_compression: %s", fw.RollCompression)
+		}
+	} else {
+		if fw.RollCompress == nil || *fw.RollCompress {
+			compression = "gzip"
+		} else {
+			compression = "none"
+		}
 	}
 
 	return &timberjack.Logger{
@@ -352,17 +307,18 @@ func (fw FileWriter) OpenWriter() (io.WriteCloser, error) {
 	}, nil
 }
 
-// reopenableFile is shared by loggers in overlapping configurations.
+// reopenableFile is shared by all loggers that write to the
+// same file, including those of overlapping configurations.
 type reopenableFile struct {
 	config FileWriter
 	mu     sync.RWMutex
-	file   *os.File
+	out    io.WriteCloser // see FileWriter.open
 }
 
 func (w *reopenableFile) Write(p []byte) (int, error) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return w.file.Write(p)
+	return w.out.Write(p)
 }
 
 // Close only takes the read lock, because a write to a pipe
@@ -370,29 +326,56 @@ func (w *reopenableFile) Write(p []byte) (int, error) {
 func (w *reopenableFile) Close() error {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return w.file.Close()
+	return w.out.Close()
 }
 
-// Reopen switches to the file at the configured path
-// if that is no longer the file that is open.
+// Reopen applies the options of opener if they changed, and
+// switches to the file at the configured path if it was moved.
 // It must not be called concurrently.
-func (w *reopenableFile) Reopen() error {
-	old, err := w.file.Stat()
-	if err != nil {
-		return err
+func (w *reopenableFile) Reopen(opener caddy.WriterOpener) error {
+	fw, ok := opener.(*FileWriter)
+	if !ok {
+		return fmt.Errorf("unexpected writer type %T", opener)
 	}
-	if current, err := os.Stat(w.config.Filename); err == nil && os.SameFile(old, current) {
+	if reflect.DeepEqual(w.config, *fw) && !w.moved() {
 		return nil
 	}
-	file, err := w.config.openFile()
+	out, err := fw.open()
 	if err != nil {
 		return err
 	}
+
+	// Only one roller may work on the file at a time, so wait for the old one
+	// to finish compressing. It still accepts entries once it's closed. It may
+	// have rolled the file until then, so the file must be opened again.
+	if roller, ok := w.out.(*timberjack.Logger); ok {
+		_ = out.Close()
+		_ = roller.Close()
+		if out, err = fw.open(); err != nil {
+			return err
+		}
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_ = w.file.Close()
-	w.file = file
+	_ = w.out.Close()
+	w.out, w.config = out, *fw
 	return nil
+}
+
+// moved returns true if the open file isn't at its path anymore.
+// Files that Caddy rolls itself are never considered moved.
+func (w *reopenableFile) moved() bool {
+	file, ok := w.out.(*os.File)
+	if !ok {
+		return false
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		return true
+	}
+	current, err := os.Stat(w.config.Filename)
+	return err != nil || !os.SameFile(opened, current)
 }
 
 // normalizeDirPerm ensures that read bits also have execute bits set.

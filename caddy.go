@@ -675,7 +675,8 @@ func finishSettingUp(ctx Context, cfg *Config) error {
 	}
 
 	// the config can't be refused anymore, so let the log writers that it
-	// shares with the previous one switch to new files, if any were moved
+	// shares with the previous one use its options, and new files if the
+	// current ones were moved
 	cfg.Logging.reopenWriters()
 
 	return nil

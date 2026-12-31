@@ -240,11 +240,16 @@ func TestLoggingReopenSharedWriters(t *testing.T) {
 	prepareLoggingLifecycle(t)
 	first := &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: t.Name() + "/first"}}
 	second := &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: t.Name() + "/second"}}
+	sharing := func(w *lifecycleReopener) WriterOpener {
+		return &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: w.key}}
+	}
 	config := func() *Config {
 		return &Config{Admin: &AdminConfig{Disabled: true}, Logging: &Logging{Logs: map[string]*CustomLog{
 			DefaultLoggerName: {BaseLog: BaseLog{writerOpener: first}},
-			"shared":          {BaseLog: BaseLog{writerOpener: first}},
-			"second":          {BaseLog: BaseLog{writerOpener: second}},
+			"log1":            {BaseLog: BaseLog{writerOpener: sharing(first)}},
+			"log2":            {BaseLog: BaseLog{writerOpener: second}},
+			"log3":            {BaseLog: BaseLog{writerOpener: sharing(second)}},
+			"log4":            {BaseLog: BaseLog{writerOpener: sharing(second)}},
 		}}}
 	}
 	provisionLifecycleLogging(t, config().Logging)
@@ -257,7 +262,7 @@ func TestLoggingReopenSharedWriters(t *testing.T) {
 		t.Fatal("expected missing config loader to fail")
 	}
 	for _, w := range []*lifecycleReopener{first, second} {
-		if w.reopened != 0 {
+		if len(w.reopened) != 0 {
 			t.Errorf("%s reopened by validation or a failed reload", w.key)
 		}
 	}
@@ -267,20 +272,21 @@ func TestLoggingReopenSharedWriters(t *testing.T) {
 	}
 	defer ctx.cfg.cancelFunc(nil)
 	for _, w := range []*lifecycleReopener{first, second} {
-		if w.reopened != 1 {
-			t.Errorf("%s reopened %d times, want 1", w.key, w.reopened)
+		// only with the options of the first log that uses it
+		if len(w.reopened) != 1 || w.reopened[0] != w {
+			t.Errorf("%s reopened with %v, want only itself", w.key, w.reopened)
 		}
 	}
 }
 
 type lifecycleReopener struct {
 	lifecycleLogWriter
-	reopened int
+	reopened []WriterOpener
 }
 
 func (w *lifecycleReopener) OpenWriter() (io.WriteCloser, error) { return w, nil }
 
-func (w *lifecycleReopener) Reopen() error {
-	w.reopened++
+func (w *lifecycleReopener) Reopen(opener WriterOpener) error {
+	w.reopened = append(w.reopened, opener)
 	return nil
 }

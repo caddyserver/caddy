@@ -19,15 +19,17 @@ package logging
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/DeRuina/timberjack"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -744,17 +746,19 @@ func TestCaddyfile_RollInterval(t *testing.T) {
 
 func TestReopenFile(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "access.log")
-	noRoll := false
-	opened, err := FileWriter{Filename: filename, Roll: &noRoll}.OpenWriter()
+	off := false
+	plain := FileWriter{Filename: filename, Roll: &off}
+	opened, err := plain.OpenWriter()
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := opened.(*reopenableFile)
 	defer w.Close()
 
-	file := w.file
-	if err := w.Reopen(); err != nil || w.file != file {
-		t.Errorf("the same file must not be reopened (error: %v)", err)
+	out := w.out
+	same := FileWriter{Filename: filename, Roll: new(bool)}
+	if err := w.Reopen(&same); err != nil || w.out != out {
+		t.Errorf("nothing changed, so the file must not be reopened (error: %v)", err)
 	}
 
 	// if it can't be opened, keep the old one
@@ -764,33 +768,59 @@ func TestReopenFile(t *testing.T) {
 	if err := os.Mkdir(filename, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Reopen(); err == nil || w.file != file {
+	if err := w.Reopen(&plain); err == nil || w.out != out {
 		t.Errorf("expected an error and the old file to be kept (error: %v)", err)
 	}
 	if err := os.Remove(filename); err != nil {
 		t.Fatal(err)
 	}
 
-	// no entry may be lost or written twice
-	var wg sync.WaitGroup
-	for range 100 {
-		wg.Go(func() {
-			if _, err := w.Write([]byte("entry\n")); err != nil {
-				t.Error(err)
-			}
-		})
+	// no entry may be lost or written twice, whatever changes
+	entry := append(bytes.Repeat([]byte("x"), 20_000), '\n')
+	expected := 0
+	for _, next := range []FileWriter{
+		plain, // the file was moved
+		{Filename: filename, Mode: 0o640, Roll: &off},
+		{Filename: filename, RollSizeMB: 1, RollCompression: "none"},
+		{Filename: filename, RollSizeMB: 2, RollCompression: "none"},
+		plain,
+	} {
+		var wg sync.WaitGroup
+		for range 100 {
+			wg.Go(func() {
+				if _, err := w.Write(entry); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		if err := w.Reopen(&next); err != nil {
+			t.Error(err)
+		}
+		wg.Wait()
+		expected += 100
+		if roller, ok := w.out.(*timberjack.Logger); ok && roller.MaxSize != next.RollSizeMB {
+			t.Errorf("roll size wasn't changed to %d: %d", next.RollSizeMB, roller.MaxSize)
+		}
+		if info, err := os.Stat(filename); err != nil {
+			t.Error(err)
+		} else if next.Mode != 0 && info.Mode().Perm() != os.FileMode(next.Mode) {
+			t.Errorf("mode wasn't changed to %o: %o", next.Mode, info.Mode())
+		}
 	}
-	if err := w.Reopen(); err != nil {
-		t.Error(err)
-	}
-	wg.Wait()
-	before, _ := os.ReadFile(filename + ".1")
-	after, err := os.ReadFile(filename)
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(filename), "*"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := bytes.Count(before, []byte("entry\n")) + bytes.Count(after, []byte("entry\n")); n != 100 {
-		t.Errorf("expected 100 entries, got %d", n)
+	logged := 0
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logged += bytes.Count(data, entry)
+	}
+	if logged != expected {
+		t.Errorf("expected %d entries, got %d in %v", expected, logged, files)
 	}
 }
 
@@ -801,7 +831,7 @@ func TestCloseFileDuringStalledWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	w := &reopenableFile{file: pipe}
+	w := &reopenableFile{out: pipe}
 	go func() { _, _ = w.Write(make([]byte, 1<<20)) }() // more than a pipe holds
 	if _, err := r.Read(make([]byte, 1)); err != nil {  // the write has started
 		t.Fatal(err)
@@ -818,260 +848,34 @@ func TestCloseFileDuringStalledWrite(t *testing.T) {
 	}
 }
 
-func TestFileWriterKey(t *testing.T) {
-	on := true
-	off := false
-
-	t.Run("identical and equivalent defaults share key", func(t *testing.T) {
-		base := FileWriter{Filename: "/var/log/caddy/access.log"}
-		baseKey := base.WriterKey()
-
-		equivalents := []struct {
-			name string
-			fw   FileWriter
-		}{
-			{
-				name: "identical",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log"},
-			},
-			{
-				name: "explicit defaults",
-				fw: FileWriter{
-					Filename:      "/var/log/caddy/access.log",
-					Roll:          &on,
-					RollSizeMB:    100,
-					RollCompress:  &on,
-					RollKeep:      10,
-					RollKeepDays:  90,
-					RollAtMinutes: []int{},
-					RollAt:        []string{},
-				},
-			},
-			{
-				name: "explicit gzip roll_compression",
-				fw: FileWriter{
-					Filename:        "/var/log/caddy/access.log",
-					RollCompression: "gzip",
-				},
-			},
-		}
-
-		for _, tc := range equivalents {
-			t.Run(tc.name, func(t *testing.T) {
-				if got := tc.fw.WriterKey(); got != baseKey {
-					t.Errorf("got key %q, want %q", got, baseKey)
-				}
-			})
-		}
-	})
-
-	t.Run("compression equivalence", func(t *testing.T) {
-		uncompressed := FileWriter{
-			Filename:     "/var/log/caddy/access.log",
-			RollCompress: &off,
-		}
-		noneCompression := FileWriter{
-			Filename:        "/var/log/caddy/access.log",
-			RollCompression: "none",
-		}
-		if uncompressed.WriterKey() != noneCompression.WriterKey() {
-			t.Errorf("expected roll_uncompressed and roll_compression=none to share key: %q != %q",
-				uncompressed.WriterKey(), noneCompression.WriterKey())
-		}
-	})
-
-	t.Run("slice order independence without mutation", func(t *testing.T) {
-		a := FileWriter{
-			Filename:      "/var/log/caddy/access.log",
-			RollAtMinutes: []int{30, 0},
-			RollAt:        []string{"12:00", "00:00"},
-		}
-		b := FileWriter{
-			Filename:      "/var/log/caddy/access.log",
-			RollAtMinutes: []int{0, 30},
-			RollAt:        []string{"00:00", "12:00"},
-		}
-		if a.WriterKey() != b.WriterKey() {
-			t.Errorf("expected reordered slices to share key: %q != %q", a.WriterKey(), b.WriterKey())
-		}
-		if !slices.Equal(a.RollAtMinutes, []int{30, 0}) {
-			t.Errorf("WriterKey mutated RollAtMinutes: %v", a.RollAtMinutes)
-		}
-		if !slices.Equal(a.RollAt, []string{"12:00", "00:00"}) {
-			t.Errorf("WriterKey mutated RollAt: %v", a.RollAt)
-		}
-	})
-
-	t.Run("changed options produce distinct keys", func(t *testing.T) {
-		base := FileWriter{Filename: "/var/log/caddy/access.log"}
-		baseKey := base.WriterKey()
-
-		variants := []struct {
-			name string
-			fw   FileWriter
-		}{
-			{
-				name: "filename",
-				fw:   FileWriter{Filename: "/var/log/caddy/other.log"},
-			},
-			{
-				name: "mode",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", Mode: 0o644},
-			},
-			{
-				name: "roll_disabled",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", Roll: &off},
-			},
-			{
-				name: "roll_size_mb",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollSizeMB: 50},
-			},
-			{
-				name: "roll_interval",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollInterval: caddy.Duration(time.Hour)},
-			},
-			{
-				name: "roll_minutes",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollAtMinutes: []int{0, 30}},
-			},
-			{
-				name: "roll_at",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollAt: []string{"00:00"}},
-			},
-			{
-				name: "roll_uncompressed",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollCompress: &off},
-			},
-			{
-				name: "roll_compression_zstd",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollCompression: "zstd"},
-			},
-			{
-				name: "roll_local_time",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollLocalTime: true},
-			},
-			{
-				name: "roll_keep",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollKeep: 5},
-			},
-			{
-				name: "roll_keep_days",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", RollKeepDays: 30},
-			},
-			{
-				name: "backup_time_format",
-				fw:   FileWriter{Filename: "/var/log/caddy/access.log", BackupTimeFormat: "2006-01-02"},
-			},
-		}
-
-		seen := map[string]string{baseKey: "base"}
-		for _, tc := range variants {
-			t.Run(tc.name, func(t *testing.T) {
-				got := tc.fw.WriterKey()
-				if prev, dup := seen[got]; dup {
-					t.Errorf("key %q collided with %s", got, prev)
-				}
-				seen[got] = tc.name
-			})
-		}
-	})
-
-	t.Run("roll_disabled ignores roll options", func(t *testing.T) {
-		a := FileWriter{
-			Filename:   "/var/log/caddy/access.log",
-			Roll:       &off,
-			RollSizeMB: 10,
-			RollKeep:   2,
-		}
-		b := FileWriter{
-			Filename:   "/var/log/caddy/access.log",
-			Roll:       &off,
-			RollSizeMB: 50,
-			RollKeep:   5,
-		}
-		if a.WriterKey() != b.WriterKey() {
-			t.Errorf("expected roll_disabled writers to share key: %q != %q", a.WriterKey(), b.WriterKey())
-		}
-
-		diffMode := FileWriter{
-			Filename: "/var/log/caddy/access.log",
-			Roll:     &off,
-			Mode:     0o644,
-		}
-		if a.WriterKey() == diffMode.WriterKey() {
-			t.Errorf("expected different mode with roll_disabled to have distinct key")
-		}
-	})
-}
-
 func TestFileWriterReloadUpdatesRollOptions(t *testing.T) {
-	dir := t.TempDir()
-	fpath := filepath.Join(dir, "access.log")
-
-	type fileWriterJSON struct {
-		Output string `json:"output"`
-		FileWriter
-	}
-
-	makeConfig := func(fw FileWriter) *caddy.Config {
-		raw, err := json.Marshal(fileWriterJSON{
-			Output:     "file",
-			FileWriter: fw,
-		})
-		if err != nil {
-			t.Fatalf("failed to marshal writer config: %v", err)
+	filename := filepath.Join(t.TempDir(), "access.log")
+	run := func(options string) {
+		t.Helper()
+		var cfg caddy.Config
+		if err := json.Unmarshal(fmt.Appendf(nil, `{
+			"admin": {"disabled": true},
+			"logging": {"logs": {"default": {"writer": {"output": "file", "filename": %q, %s}}}}
+		}`, filename, options), &cfg); err != nil {
+			t.Fatal(err)
 		}
-		return &caddy.Config{
-			Admin: &caddy.AdminConfig{Disabled: true},
-			Logging: &caddy.Logging{
-				Logs: map[string]*caddy.CustomLog{
-					caddy.DefaultLoggerName: {
-						BaseLog: caddy.BaseLog{
-							WriterRaw: raw,
-						},
-					},
-				},
-			},
+		if err := caddy.Run(&cfg); err != nil {
+			t.Fatal(err)
 		}
 	}
+	t.Cleanup(func() { _ = caddy.Stop() })
 
-	t.Cleanup(func() {
-		_ = caddy.Stop()
-	})
-
-	off := false
-	if err := caddy.Run(makeConfig(FileWriter{
-		Filename: fpath,
-		Roll:     &off,
-	})); err != nil {
-		t.Fatalf("initial caddy.Run failed: %v", err)
-	}
-
-	on := true
-	reloadedCfg := makeConfig(FileWriter{
-		Filename:        fpath,
-		Roll:            &on,
-		RollSizeMB:      1,
-		RollCompression: "none",
-	})
-	if err := caddy.Run(reloadedCfg); err != nil {
-		t.Fatalf("reload caddy.Run failed: %v", err)
-	}
-
-	logger := caddy.Log()
-	if logger == nil {
-		t.Fatal("expected non-nil logger after reload")
-	}
+	run(`"roll": false`)
+	run(`"roll_size_mb": 1, "roll_compression": "none"`)
 
 	payload := strings.Repeat("x", 600*1024)
-	logger.Info(payload)
-	logger.Info(payload)
-
-	entries, err := os.ReadDir(dir)
+	caddy.Log().Info(payload)
+	caddy.Log().Info(payload)
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(filename), "*"))
 	if err != nil {
-		t.Fatalf("failed to read log dir: %v", err)
+		t.Fatal(err)
 	}
-	if len(entries) < 2 {
-		t.Fatalf("expected rotated log file after reload with roll_size_mb=1, got %d entries: %v", len(entries), entries)
+	if len(files) != 2 {
+		t.Errorf("expected the file to be rolled once, got %v", files)
 	}
 }
