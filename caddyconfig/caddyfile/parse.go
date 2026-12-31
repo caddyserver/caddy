@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.uber.org/zap"
@@ -519,9 +520,9 @@ func (p *parser) doImport(nesting int) error {
 		}
 		// update the token's imports to refer to import directive filename, line number and snippet name if there is one
 		if token.snippetName != "" {
-			token.imports = append(token.imports, fmt.Sprintf("%s:%d (import %s)", p.File(), p.Line(), token.snippetName))
+			token.imports = append(slices.Concat(p.Token().imports, token.imports), fmt.Sprintf("%s:%d (import %s)", p.File(), p.Line(), token.snippetName))
 		} else {
-			token.imports = append(token.imports, fmt.Sprintf("%s:%d (import)", p.File(), p.Line()))
+			token.imports = append(slices.Concat(p.Token().imports, token.imports), fmt.Sprintf("%s:%d (import)", p.File(), p.Line()))
 		}
 
 		// naive way of determine snippets, as snippets definition can only follow name + block
@@ -574,27 +575,16 @@ func (p *parser) doImport(nesting int) error {
 			if maybeSnippet {
 				tokensCopy = append(tokensCopy, token)
 			} else {
-				start := len(tokensCopy)
+				// Every copy of a block has the same line numbers, so tell them
+				// apart by import chain, or a repeated {block} would be parsed
+				// as a continuation of the previous one.
+				placeholder := fmt.Sprintf("%s:%d (import %s)", token.File, token.Line, token.Text)
 				for _, blockToken := range tokensToAdd {
-					// The substituted tokens keep the line numbers of the
-					// importer's block, so if the same block is substituted
-					// more than once (e.g. a snippet that uses {block}
-					// twice), the dispenser cannot tell where one copy ends
-					// and the next begins: identical line numbers and import
-					// chains make the second copy look like a continuation
-					// of the first. Give each substitution its own import
-					// chain entry, recording the placeholder's position, so
-					// the copies are parsed as separate lines.
-					imports := make([]string, len(blockToken.imports)+1)
-					copy(imports, blockToken.imports)
-					imports[len(blockToken.imports)] = fmt.Sprintf("%s:%d (import %s)", token.File, token.Line, token.Text)
-					blockToken.imports = imports
-					tokensCopy = append(tokensCopy, blockToken)
-				}
-				if p.importObserver != nil {
-					for i := range tokensToAdd {
-						tokensCopy[start+i].importAncestry = token.importAncestry
+					blockToken.imports = append(slices.Clip(blockToken.imports), placeholder)
+					if p.importObserver != nil {
+						blockToken.importAncestry = token.importAncestry
 					}
+					tokensCopy = append(tokensCopy, blockToken)
 				}
 			}
 			continue

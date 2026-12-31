@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1315,36 +1316,46 @@ func testParser(input string) parser {
 	return parser{Dispenser: NewTestDispenser(input)}
 }
 
-func TestSnippetBlockPlaceholderTwice(t *testing.T) {
-	p := testParser(`
+func TestRepeatedImports(t *testing.T) {
+	const snippets = `
+		(header) {
+			header X-A 1
+		}
+		(nested) {
+			import header
+		}
 		(twice) {
 			{block}
 			{block}
 		}
-		http://example.com {
-			import twice {
-				header X-A 1
+		`
+	const twice = "handle {\nheader X-A 1\nheader X-A 1\n}"
+	for i, tc := range []struct {
+		site     string
+		expected string
+	}{
+		{"import twice {\n header X-A 1\n}", "header X-A 1\nheader X-A 1"},
+		{"handle {\n import twice {\n header X-A 1\n }\n}", twice},
+		{"handle {\n import twice {\n import header\n }\n}", twice},
+		{"handle {\n import nested\n import nested\n}", twice},
+		{"import twice {\n import twice {\n import twice {\n respond\n }\n }\n}", strings.Repeat("\nrespond", 8)[1:]},
+	} {
+		p := testParser(snippets + ":80 {\n" + tc.site + "\n}")
+		blocks, err := p.parseAll()
+		if err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+		tokens := slices.Concat(blocks[0].Segments...)
+		actual := tokens[0].Text
+		for j, token := range tokens[1:] {
+			if isNextOnNewLine(tokens[j], token) {
+				actual += "\n" + token.Text
+			} else {
+				actual += " " + token.Text
 			}
 		}
-	`)
-	blocks, err := p.parseAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(blocks) != 1 {
-		t.Fatalf("Expect exactly one server block. Got %d.", len(blocks))
-	}
-	// each {block} substitution must be parsed as its own directive;
-	// the second copy must not be read as arguments of the first
-	if len(blocks[0].Segments) != 2 {
-		t.Fatalf("Server block should have 2 segments from the two {block} substitutions, got: %+v", blocks[0].Segments)
-	}
-	for i, segment := range blocks[0].Segments {
-		if len(segment) != 3 {
-			t.Fatalf("Segment %d should have 3 tokens, got: %+v", i, segment)
-		}
-		if actual, expected := segment[0].Text, "header"; expected != actual {
-			t.Errorf("Expected segment %d to start with %q but was %q", i, expected, actual)
+		if actual != tc.expected {
+			t.Errorf("Test %d: expected %q, got %q", i, tc.expected, actual)
 		}
 	}
 }
