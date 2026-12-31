@@ -55,6 +55,8 @@ func TestServerErrorRoutesSkipRejectedRequests(t *testing.T) {
 		status             int
 	}{
 		{name: "long method", method: strings.Repeat("A", 33), host: "example.com", status: http.StatusMethodNotAllowed},
+		{name: "lowercase method", method: "post", host: "example.com", status: http.StatusBadRequest},
+		{name: "mixed case method", method: "Get", host: "example.com", status: http.StatusBadRequest},
 		{name: "missing host", status: http.StatusBadRequest},
 		{name: "dot host", host: ".", status: http.StatusBadRequest},
 		{name: "dots host", host: "..:80", status: http.StatusBadRequest},
