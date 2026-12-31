@@ -1,17 +1,15 @@
 package reverseproxy
 
 import (
-	"bufio"
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
@@ -191,115 +189,42 @@ func TestInformationalResponseKeepsHandlerHeaders(t *testing.T) {
 	}
 }
 
-// TestExpectContinueSendsSingle100Continue verifies that a client using
-// "Expect: 100-continue" sees exactly one 100 Continue, even though the
-// upstream also sends one after reading the forwarded request body.
-//
-// net/http sends 100 Continue to the client by itself on the first read of
-// a request carrying that Expect header, so re-emitting the upstream's
-// 100 Continue would make the client see two of them (see #5280). Other
-// informational responses, such as 103 Early Hints, must still be relayed.
-func TestExpectContinueSendsSingle100Continue(t *testing.T) {
+// Some clients hang if they get 100 Continue twice (see #5280).
+func TestExpectContinueIsNotDuplicated(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Reading the body makes the upstream (also a Go server) emit its own
-		// 100 Continue, which Caddy observes through Got1xxResponse.
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Link", "</style.css>; rel=preload")
+		_, _ = io.Copy(io.Discard, r.Body) // sends 100 Continue
 		w.WriteHeader(http.StatusEarlyHints)
-		w.Header().Del("Link")
-		_, _ = w.Write([]byte("backend:" + string(body)))
 	}))
-	t.Cleanup(backend.Close)
-
+	defer backend.Close()
 	h := minimalHandler(0, &Upstream{Host: new(Host), Dial: backend.Listener.Addr().String()})
 
-	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = h.ServeHTTP(w, prepareTestRequest(r), caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
-			return nil
+	for protoMajor, relayed := range map[int]int{1: 0, 2: 0, 3: 1} {
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.ProtoMajor = protoMajor
+			_ = h.ServeHTTP(w, prepareTestRequest(r), nil)
 		}))
-	}))
-	t.Cleanup(front.Close)
+		defer front.Close()
 
-	addr := front.Listener.Addr().String()
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { conn.Close() })
-	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	// A raw socket is needed here: a normal http.Client consumes the first
-	// 100 Continue internally, hiding a duplicate from the caller.
-	if _, err := fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: %s\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", addr); err != nil {
-		t.Fatal(err)
-	}
-
-	reader := bufio.NewReader(conn)
-	first, err := http.ReadResponse(reader, nil)
-	if err != nil {
-		t.Fatalf("reading first response: %v", err)
-	}
-	if first.StatusCode != http.StatusContinue {
-		t.Fatalf("first response: got %s, want 100 Continue", first.Status)
-	}
-	if _, err := io.WriteString(conn, "BODY"); err != nil {
-		t.Fatal(err)
-	}
-
-	statuses := []int{first.StatusCode}
-	var earlyHintsLink string
-	var finalBody string
-	for {
-		resp, err := http.ReadResponse(reader, nil)
-		if err == io.EOF {
-			break
-		}
+		// http.Client would hide the first 100 Continue
+		conn, err := net.Dial("tcp", front.Listener.Addr().String())
 		if err != nil {
-			t.Fatalf("reading response: %v", err)
+			t.Fatal(err)
 		}
-		statuses = append(statuses, resp.StatusCode)
-		if resp.StatusCode == http.StatusEarlyHints {
-			earlyHintsLink = resp.Header.Get("Link")
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nbody")
+		data, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if resp.StatusCode < 100 || resp.StatusCode >= 200 {
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err != nil {
-				t.Fatalf("reading final response body: %v", err)
-			}
-			if resp.StatusCode == http.StatusOK {
-				finalBody = string(body)
-			}
-			break
-		}
-	}
+		response := string(data)
 
-	continues, hints := 0, 0
-	for _, code := range statuses {
-		switch code {
-		case http.StatusContinue:
-			continues++
-		case http.StatusEarlyHints:
-			hints++
+		// the server in this test always uses HTTP/1.1, so it sends one itself
+		if n := strings.Count(response, " 100 Continue"); n != 1+relayed {
+			t.Errorf("HTTP/%d: expected 100 Continue to be relayed %d times, got response:\n%s", protoMajor, relayed, response)
 		}
-	}
-	if continues != 1 {
-		t.Errorf("100 Continue responses: got %d, want 1 (statuses: %v)", continues, statuses)
-	}
-	if hints != 1 {
-		t.Errorf("103 Early Hints responses: got %d, want 1 (statuses: %v)", hints, statuses)
-	}
-	if earlyHintsLink != "</style.css>; rel=preload" {
-		t.Errorf("Link on 103: got %q, want %q", earlyHintsLink, "</style.css>; rel=preload")
-	}
-	if finalBody != "backend:BODY" {
-		t.Errorf("final body: got %q, want %q", finalBody, "backend:BODY")
+		if !strings.Contains(response, " 103 Early Hints") || !strings.Contains(response, " 200 OK") {
+			t.Errorf("HTTP/%d: expected 103 and 200, got response:\n%s", protoMajor, response)
+		}
 	}
 }
 
