@@ -243,18 +243,17 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 
 		case "client_auth":
 			segment := h.NewFromNextSegment()
-			clientAuth := new(caddytls.ClientAuthentication)
-			if err := clientAuth.UnmarshalCaddyfile(segment); err != nil {
+			cp.ClientAuthentication = new(caddytls.ClientAuthentication)
+			if err := cp.ClientAuthentication.UnmarshalCaddyfile(segment); err != nil {
 				return nil, err
 			}
-			if clientAuth.Mode == "off" {
-				clientAuth.Mode = ""
-				if clientAuth.Active() {
+			if cp.ClientAuthentication.Mode == "off" {
+				// leave it empty but non-nil, to tell "off" from unspecified
+				cp.ClientAuthentication.Mode = ""
+				if cp.ClientAuthentication.Active() {
 					return nil, segment.Err("client_auth mode off cannot be combined with other client authentication options")
 				}
-				break
 			}
-			cp.ClientAuthentication = clientAuth
 		case "alpn":
 			args := h.RemainingArgs()
 			if len(args) == 0 {

@@ -420,6 +420,13 @@ func TestWildcardClientAuthenticationInheritance(t *testing.T) {
 			wantPolicyCount: 2,
 		},
 		{
+			name:            "TLS without connection settings inherits wildcard client authentication",
+			exactTLS:        "tls internal",
+			wantFirstSNI:    "*.example.com",
+			wantClientAuth:  true,
+			wantPolicyCount: 2,
+		},
+		{
 			name:            "mode off clears wildcard client authentication",
 			exactTLS:        "tls {\n\t\t\t\t\t\tclient_auth {\n\t\t\t\t\t\t\tmode off\n\t\t\t\t\t\t}\n\t\t\t\t\t}",
 			wantFirstSNI:    "test.example.com",

@@ -734,7 +734,7 @@ func (st *ServerType) serversFromPairings(
 		})
 
 		var hasCatchAllTLSConnPolicy, addressQualifiesForTLS bool
-		var emptyConnPolicies caddytls.ConnectionPolicies
+		var clientAuthOffPolicies caddytls.ConnectionPolicies
 		autoHTTPSWillAddConnPolicy := srv.AutoHTTPS == nil || !srv.AutoHTTPS.Disabled
 
 		// if needed, the ServerLogConfig is initialized beforehand so
@@ -835,6 +835,11 @@ func (st *ServerType) serversFromPairings(
 						cp.FallbackSNI = fallbackSNI
 					}
 
+					clientAuthOff := cp.ClientAuthentication != nil && !cp.ClientAuthentication.Active()
+					if clientAuthOff {
+						cp.ClientAuthentication = nil
+					}
+
 					// only append this policy if it actually changes something,
 					// or if the configuration explicitly automates certs for
 					// these names (this is necessary to hoist a connection policy
@@ -845,8 +850,8 @@ func (st *ServerType) serversFromPairings(
 					if !cp.SettingsEmpty() || mapContains(forceAutomatedNames, hosts) {
 						srv.TLSConnPolicies = append(srv.TLSConnPolicies, cp)
 						hasCatchAllTLSConnPolicy = len(hosts) == 0
-					} else if len(hosts) > 0 {
-						emptyConnPolicies = append(emptyConnPolicies, cp)
+					} else if clientAuthOff && len(hosts) > 0 {
+						clientAuthOffPolicies = append(clientAuthOffPolicies, cp)
 					}
 				}
 			}
@@ -1012,9 +1017,9 @@ func (st *ServerType) serversFromPairings(
 			return nil, err
 		}
 
-		// hostnames whose site blocks explicitly configure TLS but produce an
-		// empty policy need shielding if a wildcard policy would otherwise
-		// impose CLIENT AUTHENTICATION on them. Because connection
+		// hostnames whose site blocks turn client auth off, but have no other
+		// connection settings, need shielding if a wildcard policy would
+		// otherwise impose CLIENT AUTHENTICATION on them. Because connection
 		// policies are first-match, the shield hoisted above the wildcard
 		// policy must be a COPY of that policy with only client_authentication
 		// removed: an empty policy would not just lift the client-auth
@@ -1044,7 +1049,7 @@ func (st *ServerType) serversFromPairings(
 		// policy must not match the hostnames belonging to another, or it
 		// would lift their client-auth requirement too
 		shieldedHosts := make([][]string, len(srv.TLSConnPolicies))
-		for _, ecp := range emptyConnPolicies {
+		for _, ecp := range clientAuthOffPolicies {
 			hosts, ok := sniNames(ecp, "", warnings)
 			if !ok {
 				continue // no SNI matcher to reason about
