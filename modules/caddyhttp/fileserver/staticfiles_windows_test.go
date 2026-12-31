@@ -127,3 +127,37 @@ func TestFileServerCanonicalRedirectBackslash(t *testing.T) {
 		}
 	}
 }
+
+// A placeholder can make the name of an index file a part of the request, so it
+// must not have what is rejected in the request path.
+func TestFileServerIndexNameFromRequest(t *testing.T) {
+	root := t.TempDir()
+	// Not every volume creates short names, but a file can also really have a
+	// name like that.
+	for _, name := range []string{"page.txt", "secret~1.txt", `privat~1\page.txt`, `sub\page.txt`, "fallback.txt"} {
+		writeTestFiles(t, root, name)
+	}
+	fsrv := provisionTestServer(t, &FileServer{
+		Root:       root,
+		IndexNames: []string{"{http.request.uri.query.page}", "fallback.txt"},
+	})
+
+	for _, tc := range []struct {
+		page string
+		want string
+	}{
+		{page: "page.txt", want: "page.txt"},
+		{page: "sub/page.txt", want: `sub\page.txt`},
+		{page: "secret~1.txt", want: "fallback.txt"},
+		{page: "SECRET~1.TXT", want: "fallback.txt"},
+		{page: "privat~1/page.txt", want: "fallback.txt"},
+		{page: `privat~1\page.txt`, want: "fallback.txt"},
+		{page: "page.txt::$DATA", want: "fallback.txt"},
+		{page: "page.txt:stream", want: "fallback.txt"},
+	} {
+		w := serveTestRequest(t, fsrv, newTestRequest(http.MethodGet, "/?page="+url.QueryEscape(tc.page)))
+		if got := w.Body.String(); w.Code != http.StatusOK || got != tc.want {
+			t.Errorf("%s: status = %d, content is that of %q, want %q", tc.page, w.Code, got, tc.want)
+		}
+	}
+}
