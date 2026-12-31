@@ -266,7 +266,7 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		Storage:        ctx.Storage(),
 		Logger:         t.logger,
 		OnEvent:        t.onEvent,
-		ShouldEmitFunc: t.events.ShouldEmit,
+		ShouldEmitFunc: t.shouldEmit,
 		OCSP: certmagic.OCSPConfig{
 			DisableStapling: t.DisableOCSPStapling,
 		},
@@ -1102,10 +1102,30 @@ func (t *TLS) caddyContext(ctx context.Context) caddy.Context {
 	return caddyCtx
 }
 
+// eventsApp returns the events app to emit to and the context to emit with.
+// Certificate operations can outlive the config that started them, so once
+// t is unloaded, its events go to the active config instead.
+func (t *TLS) eventsApp() (*caddyevents.App, caddy.Context) {
+	if t.ctx.Err() == nil {
+		return t.events, t.ctx
+	}
+	activeCtx := caddy.ActiveContext()
+	app, err := activeCtx.AppIfConfigured("events")
+	if err != nil {
+		return t.events, t.ctx
+	}
+	return app.(*caddyevents.App), t.caddyContext(activeCtx.Context)
+}
+
+func (t *TLS) shouldEmit(eventName string) bool {
+	app, _ := t.eventsApp()
+	return app.ShouldEmit(eventName)
+}
+
 // onEvent translates CertMagic events into Caddy events then dispatches them.
-func (t *TLS) onEvent(ctx context.Context, eventName string, data map[string]any) error {
-	evt := t.events.Emit(t.ctx, eventName, data)
-	return evt.Aborted
+func (t *TLS) onEvent(_ context.Context, eventName string, data map[string]any) error {
+	app, ctx := t.eventsApp()
+	return app.Emit(ctx, eventName, data).Aborted
 }
 
 // CertificateLoader is a type that can load certificates.
