@@ -86,18 +86,3 @@ func TestServerErrorRoutesSkipRejectedRequests(t *testing.T) {
 		})
 	}
 }
-
-func TestIsMiscasedMethod(t *testing.T) {
-	for method, expected := range map[string]bool{
-		"POST":     false,
-		"post":     true,
-		"Patch":    true,
-		"foo":      false,
-		"propfind": false,
-		"":         false,
-	} {
-		if actual := isMiscasedMethod(method); actual != expected {
-			t.Errorf("%q: expected %t, got %t", method, expected, actual)
-		}
-	}
-}

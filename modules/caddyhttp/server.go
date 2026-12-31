@@ -956,9 +956,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
-	// Some apps treat a method like "post" as POST, but matchers don't,
-	// so it could get past a rule that blocks POST.
-	if isMiscasedMethod(r.Method) {
+	// Methods are case-sensitive, so matchers don't treat "post" as POST, but
+	// many apps do. No common method has lowercase letters, so refuse them.
+	if strings.ToUpper(r.Method) != r.Method {
 		return HandlerError{
 			Err:        fmt.Errorf("%w: method %q must be uppercase", errRejected, r.Method),
 			StatusCode: http.StatusBadRequest,
@@ -988,21 +988,6 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 
 	// execute the primary handler chain
 	return s.primaryHandlerChain.ServeHTTP(w, r)
-}
-
-// isMiscasedMethod returns true if method is a standard one, but not in
-// uppercase. Custom methods may be in any case.
-func isMiscasedMethod(method string) bool {
-	upper := strings.ToUpper(method)
-	if upper == method {
-		return false
-	}
-	switch upper {
-	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
-		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
-		return true
-	}
-	return false
 }
 
 // wrapPrimaryRoute wraps stack (a compiled middleware handler chain)

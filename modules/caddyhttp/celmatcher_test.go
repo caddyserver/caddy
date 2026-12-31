@@ -214,15 +214,6 @@ eqp31wM9il1n+guTNyxJd+FzVAH+hCZE5K+tCgVDdVFUlDEHHbS/wqb2PSIoouLV
 			wantResult: true,
 		},
 		{
-			name: "method in lowercase matches (MatchMethod)",
-			expression: &MatchExpression{
-				Expr: `method('put')`,
-			},
-			urlTarget:  "https://foo.example.com",
-			httpMethod: http.MethodPut,
-			wantResult: true,
-		},
-		{
 			name: "method error not enough arguments (MatchMethod)",
 			expression: &MatchExpression{
 				Expr: `method()`,

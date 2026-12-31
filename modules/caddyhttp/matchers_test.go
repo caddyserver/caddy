@@ -1508,13 +1508,13 @@ func TestMethodMatcher(t *testing.T) {
 			expect:   true,
 		},
 		{
-			scenario: "match lowercase get",
+			scenario: "match lowercase get after Provision uppercases it",
 			match:    MatchMethod{"get"},
 			input:    http.MethodGet,
 			expect:   true,
 		},
 		{
-			scenario: "match mixed case Post",
+			scenario: "match mixed case Post after Provision uppercases it",
 			match:    MatchMethod{"Post"},
 			input:    http.MethodPost,
 			expect:   true,
@@ -1531,26 +1531,11 @@ func TestMethodMatcher(t *testing.T) {
 			input:    http.MethodPost,
 			expect:   true,
 		},
-		{
-			scenario: "match custom lowercase method",
-			match:    MatchMethod{"foo"},
-			input:    "foo",
-			expect:   true,
-		},
-		{
-			scenario: "match custom uppercase method configured in lowercase",
-			match:    MatchMethod{"propfind"},
-			input:    "PROPFIND",
-			expect:   true,
-		},
-		{
-			scenario: "don't match lowercase method in request",
-			match:    MatchMethod{"GET"},
-			input:    "get",
-			expect:   false,
-		},
 	} {
 		req := &http.Request{Method: tc.input}
+		if err := tc.match.Provision(caddy.Context{}); err != nil {
+			t.Errorf("Test %d %v: provisioning failed: %v", i, tc.scenario, err)
+		}
 		actual, err := tc.match.MatchWithError(req)
 		if err != nil {
 			t.Errorf("Test %d %v: matching failed: %v", i, tc.scenario, err)

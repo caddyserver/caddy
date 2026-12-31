@@ -149,20 +149,3 @@ func TestDefaultBufferSizes(t *testing.T) {
 		t.Errorf("response buffers = %d, want 0", respBuffers)
 	}
 }
-
-// The backend must get the same method that the matchers got.
-func TestMethodKeepsCase(t *testing.T) {
-	addr := fcgiBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, r.Method)
-	}))
-	for _, method := range []string{http.MethodPost, "propfind"} {
-		req := httptest.NewRequest(method, "http://example.com/index.php", strings.NewReader("hello"))
-		res, err := fcgiRoundTrip(t, addr, req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got, err := io.ReadAll(res.Body); err != nil || string(got) != method {
-			t.Errorf("expected method %s, got %s (error: %v)", method, got, err)
-		}
-	}
-}
