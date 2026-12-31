@@ -1055,101 +1055,61 @@ func TestSnippetAcrossMultipleFiles(t *testing.T) {
 	}
 }
 
-func TestSnippetRedeclaredWithIdenticalContent(t *testing.T) {
-	// Declaring the same snippet twice is not a conflict as long as the bodies
-	// are identical: the second definition is simply redundant.
-	p := testParser(`
-		(common) {
-			gzip foo
-			errors stderr
-		}
-		(common) {
-			gzip foo
-			errors stderr
-		}
-		http://example.com {
-			import common
-		}
-	`)
-	blocks, err := p.parseAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(blocks) != 1 {
-		t.Fatalf("Expect exactly one server block. Got %d.", len(blocks))
-	}
-	if len(blocks[0].Segments) != 2 {
-		t.Fatalf("Expect the snippet's two tokens exactly once, got: %+v", blocks[0].Segments)
-	}
-	if actual, expected := blocks[0].Segments[0][0].Text, "gzip"; expected != actual {
-		t.Errorf("Expected argument to be '%s' but was '%s'", expected, actual)
-	}
-}
-
-func TestSnippetRedeclaredWithDifferentContent(t *testing.T) {
-	for i, tc := range []struct {
-		name   string
-		second string
+func TestSnippetRedeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second string
+		otherDir      bool // the second file is in another directory
+		wantErr       bool
 	}{
-		{name: "different argument", second: "gzip bar"},
-		{name: "extra token", second: "gzip foo bar"},
-		{name: "quoted argument", second: `gzip "foo"`},
+		{name: "identical", first: "gzip foo\nerrors stderr", second: "gzip foo\nerrors stderr"},
+		{name: "identical in another directory", first: "gzip foo", second: "gzip foo", otherDir: true},
+		{name: "different spacing and comments", first: "gzip foo\nerrors", second: "\n\tgzip   foo # comment\n\n\terrors"},
+		{name: "same relative import", first: "import ./local.conf", second: "import ./local.conf"},
+		{name: "relative import in another directory", first: "import ./local.conf", second: "import ./local.conf", otherDir: true, wantErr: true},
+		{name: "different argument", first: "gzip foo", second: "gzip bar", wantErr: true},
+		{name: "extra argument", first: "gzip foo", second: "gzip foo bar", wantErr: true},
+		{name: "quoted argument", first: "gzip foo", second: `gzip "foo"`, wantErr: true},
+		{name: "different line breaks", first: "gzip foo", second: "gzip\nfoo", wantErr: true},
 	} {
-		p := testParser(`
-			(common) {
-				gzip foo
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first, second := filepath.Join(dir, "first.conf"), filepath.Join(dir, "second.conf")
+			if tc.otherDir {
+				second = filepath.Join(t.TempDir(), "second.conf")
 			}
-			(common) {
-				` + tc.second + `
+			for path, body := range map[string]string{first: tc.first, second: tc.second} {
+				if err := os.WriteFile(path, []byte("(common) {\n"+body+"\n}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			http://example.com {
-				import common
+
+			p := testParser("import " + first + "\nimport " + second + "\n")
+			_, err := p.parseAll()
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
 			}
-		`)
-		_, err := p.parseAll()
-		if err == nil {
-			t.Errorf("Test %d (%s): expected a redeclaration error, got nil", i, tc.name)
-			continue
-		}
-		expected := "redeclaration of previously declared snippet common"
-		if !strings.HasPrefix(err.Error(), expected) {
-			t.Errorf("Test %d (%s): expected error starting with '%s' but got '%v'", i, tc.name, expected, err)
-		}
+			if err == nil || !strings.HasPrefix(err.Error(), "redeclaration of previously declared snippet common") {
+				t.Fatalf("expected a redeclaration error, got: %v", err)
+			}
+			if !strings.Contains(err.Error(), second+":1") {
+				t.Errorf("error doesn't point to the second declaration: %v", err)
+			}
+		})
 	}
 }
 
-func TestSnippetRedeclaredAcrossImportedFiles(t *testing.T) {
-	// Two imported files may each define the same snippet; the second
-	// definition must not be reported as a conflict when the bodies match.
-	first := writeStringToTempFileOrDie(t, `
-		(common) {
-			gzip foo
-		}
-	`)
-	second := writeStringToTempFileOrDie(t, `
-		(common) {
-			gzip foo
-		}
-	`)
-	p := testParser(`
-		import ` + first + `
-		import ` + second + `
-		http://example.com {
-			import common
-		}
-	`)
+func TestSnippetRedeclarationIsUsedOnce(t *testing.T) {
+	p := testParser("(common) {\ngzip foo\n}\n(common) {\ngzip foo\n}\nexample.com {\nimport common\n}")
 	blocks, err := p.parseAll()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(blocks) != 1 {
-		t.Fatalf("Expect exactly one server block. Got %d.", len(blocks))
-	}
-	if len(blocks[0].Segments) != 1 {
-		t.Fatalf("Expect the snippet's token exactly once, got: %+v", blocks[0].Segments)
-	}
-	if actual, expected := blocks[0].Segments[0][0].Text, "gzip"; expected != actual {
-		t.Errorf("Expected argument to be '%s' but was '%s'", expected, actual)
+	if len(blocks) != 1 || len(blocks[0].Segments) != 1 {
+		t.Errorf("expected one block with one segment, got %+v", blocks)
 	}
 }
 

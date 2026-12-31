@@ -201,20 +201,18 @@ func (p *parser) begin() error {
 		if p.definedSnippets == nil {
 			p.definedSnippets = map[string][]Token{}
 		}
+		// create the error before consuming the body, so it points to the declaration
+		errRedeclared := p.Errf("redeclaration of previously declared snippet %s", name)
 		// consume all tokens til matched close brace
 		tokens, err := p.blockTokens(false)
 		if err != nil {
 			return err
 		}
-		// The body has to be read before the redeclaration can be judged: only a
-		// genuinely different body is a conflict. Two copies of the same snippet
-		// are legitimate, for example when the same file is imported twice or
-		// when two imported files each define the same snippet.
-		if existingTokens, found := p.definedSnippets[name]; found {
-			if !snippetsHaveSameContent(existingTokens, tokens) {
-				return p.Errf("redeclaration of previously declared snippet %s", name)
+		if existing, found := p.definedSnippets[name]; found {
+			// identical copies are fine, e.g. when a file is imported twice
+			if !sameSnippet(existing, tokens) {
+				return errRedeclared
 			}
-			// Keep the first definition; the second one is identical.
 			p.block.Keys = nil
 			return nil
 		}
@@ -823,15 +821,21 @@ func (p *parser) isSnippet() (bool, string) {
 	return false, ""
 }
 
-// snippetsHaveSameContent reports whether two snippet bodies are equivalent.
-// Only the token values are compared: the file name, line number and import
-// chain legitimately differ between two copies of the same snippet.
-func snippetsHaveSameContent(a, b []Token) bool {
+// sameSnippet reports whether two snippet bodies have the same meaning:
+// the same tokens, split into lines the same way, with any relative
+// imports resolving from the same directory.
+func sameSnippet(a, b []Token) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
 		if a[i].Text != b[i].Text || a[i].wasQuoted != b[i].wasQuoted {
+			return false
+		}
+		if i > 0 && isNextOnNewLine(a[i-1], a[i]) != isNextOnNewLine(b[i-1], b[i]) {
+			return false
+		}
+		if a[i].Text == "import" && filepath.Dir(a[i].File) != filepath.Dir(b[i].File) {
 			return false
 		}
 	}
