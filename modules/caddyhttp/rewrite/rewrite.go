@@ -490,6 +490,14 @@ func trimPathSuffix(escapedPath, suffix string) string {
 // like the path matcher does.
 func cutPathPrefix(escapedPath, prefix string) (string, bool) {
 	for len(prefix) > 0 {
+		// most characters are plain ASCII, which needs no decoding
+		if len(escapedPath) > 0 && isPlainASCII(prefix[0]) && isPlainASCII(escapedPath[0]) {
+			if unicode.ToLower(rune(prefix[0])) != unicode.ToLower(rune(escapedPath[0])) {
+				return "", false
+			}
+			escapedPath, prefix = escapedPath[1:], prefix[1:]
+			continue
+		}
 		if hasValidPercentEncoding(prefix, 0) {
 			if len(escapedPath) < 3 || !strings.EqualFold(escapedPath[:3], prefix[:3]) {
 				return "", false
@@ -505,6 +513,10 @@ func cutPathPrefix(escapedPath, prefix string) (string, bool) {
 		escapedPath, prefix = escapedPath[gotSize:], prefix[wantSize:]
 	}
 	return escapedPath, true
+}
+
+func isPlainASCII(b byte) bool {
+	return b < utf8.RuneSelf && b != '%'
 }
 
 // nextPathRune returns the first character of s and the number of bytes it
