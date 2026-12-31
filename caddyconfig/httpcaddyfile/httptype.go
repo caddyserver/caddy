@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"sort"
@@ -328,6 +329,7 @@ func (st ServerType) Setup(
 		}
 		cfg.Admin.Config.Persist = new(bool)
 	}
+	warnIfAdminAddress(cfg.Admin, servers, &warnings)
 
 	if len(customLogs) > 0 {
 		if cfg.Logging == nil {
@@ -1853,6 +1855,41 @@ func listenersUseAnyPortOtherThan(addresses []string, otherPort string) bool {
 		}
 	}
 	return false
+}
+
+// warnIfAdminAddress adds a warning for each server listener that uses
+// the address of the admin endpoint, because both can bind to it.
+func warnIfAdminAddress(admin *caddy.AdminConfig, servers map[string]*caddyhttp.Server, warnings *[]caddyconfig.Warning) {
+	adminListen := caddy.DefaultAdminListen
+	if admin != nil {
+		if admin.Disabled {
+			return
+		}
+		adminListen = cmp.Or(admin.Listen, adminListen)
+	}
+	adminAddr, err := caddy.ParseNetworkAddress(adminListen)
+	if err != nil {
+		return // may contain a runtime placeholder
+	}
+	isWildcard := func(host string) bool {
+		ip, err := netip.ParseAddr(host)
+		return host == "" || (err == nil && ip.IsUnspecified())
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(servers)) {
+		for _, listen := range servers[name].Listen {
+			addr, err := caddy.ParseNetworkAddress(listen)
+			if err != nil || addr.Network != adminAddr.Network ||
+				adminAddr.StartPort < addr.StartPort || adminAddr.StartPort > addr.EndPort {
+				continue
+			}
+			if addr.Host == adminAddr.Host || isWildcard(addr.Host) || isWildcard(adminAddr.Host) {
+				*warnings = append(*warnings, caddyconfig.Warning{
+					Message: fmt.Sprintf("a site listens on %s, which is also used by the admin endpoint (%s); requests may go to either of them", listen, adminAddr),
+				})
+			}
+		}
+	}
 }
 
 func mapContains[K comparable, V any](m map[K]V, keys []K) bool {
