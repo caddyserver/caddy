@@ -18,6 +18,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"net/http"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 // streamWriter abstracts out the separation of a stream into discrete records.
@@ -82,7 +85,8 @@ func (w *streamWriter) writePairs(pairs map[string]string) error {
 	// never receives a partial set of params.
 	for k := range pairs {
 		if len(k) > maxWrite-8 {
-			return fmt.Errorf("%w: %d bytes, max %d", errParamNameTooLong, len(k), maxWrite-8)
+			return caddyhttp.Error(http.StatusRequestHeaderFieldsTooLarge,
+				fmt.Errorf("%w: %d bytes, max %d", errParamNameTooLong, len(k), maxWrite-8))
 		}
 	}
 

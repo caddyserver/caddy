@@ -17,6 +17,7 @@ package fastcgi
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"reflect"
@@ -65,10 +66,17 @@ func TestWritePairsOversized(t *testing.T) {
 }
 
 func TestWritePairsNameTooLong(t *testing.T) {
+	conn, _ := net.Pipe()
+	conn.Close() // any write fails with a different error
+
 	for _, n := range []int{maxWrite - 7, maxWrite + 1} {
-		pairs := map[string]string{"SCRIPT_NAME": "/index.php", strings.Repeat("N", n): "x"}
-		if _, err := writePairsToPipe(pairs); err == nil {
-			t.Errorf("%d-byte name: expected an error, got none", n)
+		w := &streamWriter{c: &client{rwc: conn, reqID: 1}, buf: new(bytes.Buffer), recType: Params}
+		err := w.writePairs(map[string]string{"SCRIPT_NAME": "/index.php", strings.Repeat("N", n): "x"})
+		if !errors.Is(err, errParamNameTooLong) {
+			t.Errorf("%d-byte name: error = %v, want %v", n, err, errParamNameTooLong)
+		}
+		if w.buf.Len() != 0 {
+			t.Errorf("%d-byte name: %d bytes left in the buffer, want 0", n, w.buf.Len())
 		}
 	}
 }

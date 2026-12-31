@@ -20,6 +20,7 @@ func TestRoundTripRejectsOversizedHeaderName(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { ln.Close() })
+	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
 
 	type received struct {
 		data []byte
