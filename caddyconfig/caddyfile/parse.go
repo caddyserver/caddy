@@ -201,13 +201,20 @@ func (p *parser) begin() error {
 		if p.definedSnippets == nil {
 			p.definedSnippets = map[string][]Token{}
 		}
-		if _, found := p.definedSnippets[name]; found {
-			return p.Errf("redeclaration of previously declared snippet %s", name)
-		}
+		// create the error before consuming the body, so it points to the declaration
+		errRedeclared := p.Errf("redeclaration of previously declared snippet %s", name)
 		// consume all tokens til matched close brace
 		tokens, err := p.blockTokens(false)
 		if err != nil {
 			return err
+		}
+		if existing, found := p.definedSnippets[name]; found {
+			// identical copies are fine, e.g. when a file is imported twice
+			if !sameSnippet(existing, tokens) {
+				return errRedeclared
+			}
+			p.block.Keys = nil
+			return nil
 		}
 		// Just as we need to track which file the token comes from, we need to
 		// keep track of which snippet the token comes from. This is helpful
@@ -812,6 +819,27 @@ func (p *parser) isSnippet() (bool, string) {
 		return true, strings.TrimSuffix(keys[0].Text[1:], ")")
 	}
 	return false, ""
+}
+
+// sameSnippet reports whether two snippet bodies have the same meaning:
+// the same tokens, split into lines the same way, with any relative
+// imports resolving from the same directory.
+func sameSnippet(a, b []Token) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Text != b[i].Text || a[i].wasQuoted != b[i].wasQuoted {
+			return false
+		}
+		if i > 0 && isNextOnNewLine(a[i-1], a[i]) != isNextOnNewLine(b[i-1], b[i]) {
+			return false
+		}
+		if a[i].Text == "import" && filepath.Dir(a[i].File) != filepath.Dir(b[i].File) {
+			return false
+		}
+	}
+	return true
 }
 
 // read and store everything in a block for later replay.
