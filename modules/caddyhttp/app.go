@@ -508,8 +508,10 @@ func (app *App) Start() error {
 			srv.server.Protocols.SetHTTP1(true)
 		}
 
-		// enable h2c if specified, h1 and h2 are handled above
-		if srv.protocol("h2c") {
+		// also needed for h2, because net/http doesn't recognize the connection as
+		// TLS if a listener wrapper hides that; http2Listener only accepts
+		// unencrypted connections as HTTP/2 if h2c is enabled for the listener
+		if srv.protocol("h2") || srv.protocol("h2c") {
 			srv.server.Protocols.SetUnencryptedHTTP2(true)
 		}
 
@@ -582,6 +584,14 @@ func (app *App) Start() error {
 					// finish wrapping listener where we left off before TLS
 					for i := lnWrapperIdx; i < len(srv.listenerWrappers); i++ {
 						ln = srv.listenerWrappers[i].WrapListener(ln)
+					}
+
+					ln = &http2Listener{
+						useTLS:   useTLS,
+						useH1:    h1ok,
+						useH2:    h2ok && useTLS || h2cok,
+						Listener: ln,
+						logger:   app.logger,
 					}
 
 					// if binding to port 0, the OS chooses a port for us;
