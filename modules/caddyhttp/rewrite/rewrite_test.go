@@ -1074,3 +1074,38 @@ func TestReplacementEscapesPathPlaceholders(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementUsesSameValues(t *testing.T) {
+	const invalidEscape = "/100%/{http.request.uri.path.file}/"
+	for _, tc := range []struct {
+		name  string
+		rewr  Rewrite
+		input string
+		path  string
+		query string
+	}{
+		{"substring with invalid static escape", Rewrite{URISubstring: []substrReplacer{{Find: "/go/", Replace: invalidEscape}}}, "/go/a%20b", "/100%/a b/a b", ""},
+		{"regexp with invalid static escape", Rewrite{PathRegexp: []*regexReplacer{{Find: "/go/", Replace: invalidEscape, re: regexp.MustCompile("/go/")}}}, "/go/a%20b", "/100%/a b/a b", ""},
+		{"path and query", Rewrite{URISubstring: []substrReplacer{{Find: "x", Replace: "{counter}"}}}, "/x?a=x", "/1", "a=1"},
+		{"same placeholder twice", Rewrite{URISubstring: []substrReplacer{{Find: "x", Replace: "{counter}-{counter}"}}}, "/x?a=x", "/1-2", "a=1-2"},
+		{"evaluated once per replacement", Rewrite{URISubstring: []substrReplacer{{Find: "x", Replace: "{counter}"}, {Find: "y", Replace: "{counter}"}}}, "/x/y?a=x&b=y", "/1/2", "a=1&b=2"},
+		{"regexp with invalid escape and changing values", Rewrite{PathRegexp: []*regexReplacer{{Find: "x", Replace: "100%/{counter}-{counter}", re: regexp.MustCompile("x")}}}, "/x", "/100%/1-2", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newRequest(t, http.MethodGet, tc.input)
+			repl := caddyhttp.NewTestReplacer(req)
+			count := 0
+			repl.Map(func(key string) (any, bool) {
+				if key != "counter" {
+					return nil, false
+				}
+				count++
+				return count, true
+			})
+			tc.rewr.Rewrite(req, repl)
+			if req.URL.Path != tc.path || req.URL.RawQuery != tc.query {
+				t.Errorf("got path %q and query %q, want %q and %q", req.URL.Path, req.URL.RawQuery, tc.path, tc.query)
+			}
+		})
+	}
+}
