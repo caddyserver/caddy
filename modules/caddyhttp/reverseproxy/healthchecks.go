@@ -368,7 +368,15 @@ func (h *Handler) doActiveHealthCheckForAllHosts() {
 			}
 			dialInfo, _ := dialInfoUpstream.fillDialInfo(repl)
 
-			_ = h.doActiveHealthCheck(dialInfo, hostAddr, networkAddr, upstream)
+			err = h.doActiveHealthCheck(dialInfo, hostAddr, networkAddr, upstream)
+			if err != nil {
+				if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "active health check failed"); c != nil {
+					c.Write(
+						zap.String("address", hostAddr),
+						zap.Error(err),
+					)
+				}
+			}
 		}(upstream)
 	}
 }
@@ -440,28 +448,9 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	ctx := h.ctx.Context
 	ctx = context.WithValue(ctx, caddy.ReplacerCtxKey, caddy.NewReplacer())
 	ctx = context.WithValue(ctx, dialInfoCtxKey, dialInfo)
-
-	requestLogger := func(method, host string) *zap.Logger {
-		return h.HealthChecks.Active.logger.With(zap.Dict("request",
-			zap.String("method", method),
-			zap.String("url", u.String()),
-			zap.String("scheme", u.Scheme),
-			zap.String("hostname", u.Hostname()),
-			zap.String("port", u.Port()),
-			zap.String("uri", u.RequestURI()),
-			zap.String("host", host),
-		))
-	}
 	req, err := http.NewRequestWithContext(ctx, h.HealthChecks.Active.Method, u.String(), requestBody)
 	if err != nil {
-		err = fmt.Errorf("making request: %v", err)
-		if c := requestLogger(h.HealthChecks.Active.Method, u.Host).Check(zapcore.ErrorLevel, "active health check failed"); c != nil {
-			c.Write(
-				zap.String("address", hostAddr),
-				zap.Error(err),
-			)
-		}
-		return err
+		return fmt.Errorf("making request: %v", err)
 	}
 	ctx = context.WithValue(ctx, caddyhttp.OriginalRequestCtxKey, *req)
 	req = req.WithContext(ctx)
@@ -479,17 +468,15 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		}
 	}
 
-	logger := requestLogger(req.Method, req.Host)
-	defer func() {
-		if err := recover(); err != nil {
-			if c := logger.Check(zapcore.ErrorLevel, "active health checker panicked"); c != nil {
-				c.Write(
-					zap.Any("error", err),
-					zap.ByteString("stack", debug.Stack()),
-				)
-			}
-		}
-	}()
+	// lazy, because usually nothing is logged as long as the upstream is healthy
+	logger := h.HealthChecks.Active.logger.WithLazy(
+		zap.String("upstream", networkAddr),
+		zap.Dict("request",
+			zap.String("method", req.Method),
+			zap.String("url", u.String()),
+			zap.String("host", req.Host),
+		),
+	)
 
 	markUnhealthy := func() {
 		// increment failures and then check if it has reached the threshold to mark unhealthy
@@ -537,12 +524,6 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 
 	// do the request, being careful to tame the response body
 	resp, err := h.HealthChecks.Active.httpClient.Do(req) //nolint:gosec // no SSRF
-	if resp != nil {
-		logger = logger.With(zap.Dict("response",
-			zap.Int("status_code", resp.StatusCode),
-			zap.Object("headers", caddyhttp.LoggableHTTPHeader{Header: resp.Header}),
-		))
-	}
 	if err != nil {
 		if c := logger.Check(zapcore.InfoLevel, "HTTP request failed"); c != nil {
 			c.Write(
@@ -603,6 +584,8 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 			if c := logger.Check(zapcore.InfoLevel, "response body failed expectations"); c != nil {
 				c.Write(
 					zap.String("host", hostAddr),
+					zap.Int("body_length", len(bodyBytes)),
+					zap.ByteString("body", bodyBytes[:min(len(bodyBytes), 256)]), // it could be a long error page
 				)
 			}
 			markUnhealthy()
