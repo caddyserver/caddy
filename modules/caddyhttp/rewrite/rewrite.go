@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -463,216 +462,76 @@ func buildQueryString(qs string, repl *caddy.Replacer) string {
 }
 
 // trimPathPrefix is like strings.TrimPrefix, but customized for advanced URI
-// path prefix matching. The string prefix will be trimmed from the beginning
-// of escapedPath if escapedPath starts with prefix. Rather than a naive 1:1
-// comparison of each byte to determine if escapedPath starts with prefix,
-// literal patterns are compared as decoded Unicode. If prefix uses a '%'
-// encoding, escapedPath must use the same representation at that position.
+// path prefix matching; see cutPathPrefix for how characters are compared.
 func trimPathPrefix(escapedPath, prefix string) string {
-	iPath := 0
-	for _, token := range pathPatternTokens(prefix) {
-		if token.escaped {
-			if len(escapedPath)-iPath < len(token.value) ||
-				!strings.EqualFold(escapedPath[iPath:iPath+len(token.value)], token.value) {
-				return escapedPath
-			}
-			iPath += len(token.value)
-			continue
-		}
-
-		consumed, ok := matchEscapedPrefix(escapedPath[iPath:], token.value)
-		if !ok {
-			return escapedPath
-		}
-		iPath += consumed
+	if rest, ok := cutPathPrefix(escapedPath, prefix); ok {
+		return rest
 	}
-	return escapedPath[iPath:]
+	return escapedPath
 }
 
-// trimPathSuffix is the suffix counterpart of trimPathPrefix: it trims suffix
-// from the end of escapedPath using the same decoded and escaped comparison
-// semantics.
+// trimPathSuffix is the suffix counterpart of trimPathPrefix.
 func trimPathSuffix(escapedPath, suffix string) string {
-	iPath := len(escapedPath)
-	tokens := pathPatternTokens(suffix)
-	for _, token := range slices.Backward(tokens) {
-		if token.escaped {
-			if iPath < len(token.value) ||
-				!strings.EqualFold(escapedPath[iPath-len(token.value):iPath], token.value) {
-				return escapedPath
+	// a character in suffix takes up at most 12 bytes in escapedPath (4 escapes)
+	for i := max(0, len(escapedPath)-12*len(suffix)); i < len(escapedPath); i++ {
+		if rest, ok := cutPathPrefix(escapedPath[i:], suffix); ok && rest == "" {
+			return escapedPath[:i]
+		}
+		if hasValidPercentEncoding(escapedPath, i) {
+			i += 2 // don't start in the middle of an escape
+		}
+	}
+	return escapedPath
+}
+
+// cutPathPrefix removes prefix from the start of escapedPath and reports whether
+// it was there. An escape (%xx) in prefix only matches the same escape in
+// escapedPath. Other characters are compared in unescaped form, ignoring case
+// like the path matcher does.
+func cutPathPrefix(escapedPath, prefix string) (string, bool) {
+	for len(prefix) > 0 {
+		if hasValidPercentEncoding(prefix, 0) {
+			if len(escapedPath) < 3 || !strings.EqualFold(escapedPath[:3], prefix[:3]) {
+				return "", false
 			}
-			iPath -= len(token.value)
+			escapedPath, prefix = escapedPath[3:], prefix[3:]
 			continue
 		}
-
-		start, ok := matchEscapedSuffix(escapedPath[:iPath], token.value)
-		if !ok {
-			return escapedPath
+		want, wantSize := nextPathRune(prefix, false)
+		got, gotSize := nextPathRune(escapedPath, true)
+		if gotSize == 0 || unicode.ToLower(got) != unicode.ToLower(want) {
+			return "", false
 		}
-		iPath = start
+		escapedPath, prefix = escapedPath[gotSize:], prefix[wantSize:]
 	}
-	return escapedPath[:iPath]
+	return escapedPath, true
 }
 
-type pathPatternToken struct {
-	value   string
-	escaped bool
-}
-
-func pathPatternTokens(pattern string) []pathPatternToken {
-	var tokens []pathPatternToken
-	for len(pattern) > 0 {
-		if hasValidPercentEncoding(pattern, 0) {
-			tokens = append(tokens, pathPatternToken{value: pattern[:3], escaped: true})
-			pattern = pattern[3:]
-			continue
+// nextPathRune returns the first character of s and the number of bytes it
+// takes up in s, decoding escapes if unescape is true. A byte that is not valid
+// UTF-8 is returned as a negative number, so it only equals the same byte.
+func nextPathRune(s string, unescape bool) (rune, int) {
+	var buf [utf8.UTFMax]byte
+	var n, pos, firstSize int
+	for pos < len(s) && !utf8.FullRune(buf[:n]) {
+		buf[n] = s[pos]
+		size := 1
+		if unescape && hasValidPercentEncoding(s, pos) {
+			b, _ := strconv.ParseUint(s[pos+1:pos+3], 16, 8)
+			buf[n] = byte(b)
+			size = 3
 		}
-
-		end := 1
-		for end < len(pattern) && !hasValidPercentEncoding(pattern, end) {
-			end++
+		if n == 0 {
+			firstSize = size
 		}
-		tokens = append(tokens, pathPatternToken{value: pattern[:end]})
-		pattern = pattern[end:]
+		n++
+		pos += size
 	}
-	return tokens
-}
-
-func matchEscapedPrefix(escapedPath, literal string) (int, bool) {
-	iPath := 0
-	for len(literal) > 0 {
-		patternRune, patternSize := utf8.DecodeRuneInString(literal)
-		patternValid := patternRune != utf8.RuneError || patternSize > 1
-		if !patternValid {
-			patternRune = rune(literal[0])
-			pathByte, pathSize := nextEscapedByte(escapedPath[iPath:])
-			if pathSize == 0 || !asciiEqualFold(pathByte, byte(patternRune)) {
-				return 0, false
-			}
-			iPath += pathSize
-			literal = literal[patternSize:]
-			continue
-		}
-
-		pathRune, pathSize, pathValid := nextEscapedRune(escapedPath[iPath:])
-		if pathSize == 0 || !equalPathRune(pathRune, pathValid, patternRune, patternValid) {
-			return 0, false
-		}
-		iPath += pathSize
-		literal = literal[patternSize:]
+	r, size := utf8.DecodeRune(buf[:n])
+	if r == utf8.RuneError && size == 1 {
+		return -rune(buf[0]), firstSize
 	}
-	return iPath, true
-}
-
-func matchEscapedSuffix(escapedPath, literal string) (int, bool) {
-	iPath := len(escapedPath)
-	for len(literal) > 0 {
-		patternRune, patternSize := utf8.DecodeLastRuneInString(literal)
-		patternValid := patternRune != utf8.RuneError || patternSize > 1
-		if !patternValid {
-			patternRune = rune(literal[len(literal)-1])
-			pathByte, pathStart := prevEscapedByte(escapedPath[:iPath])
-			if pathStart == iPath || !asciiEqualFold(pathByte, byte(patternRune)) {
-				return 0, false
-			}
-			iPath = pathStart
-			literal = literal[:len(literal)-patternSize]
-			continue
-		}
-
-		pathRune, pathStart, pathValid := prevEscapedRune(escapedPath[:iPath])
-		if pathStart == iPath || !equalPathRune(pathRune, pathValid, patternRune, patternValid) {
-			return 0, false
-		}
-		iPath = pathStart
-		literal = literal[:len(literal)-patternSize]
-	}
-	return iPath, true
-}
-
-func nextEscapedRune(s string) (rune, int, bool) {
-	var decoded [utf8.UTFMax]byte
-	var rawEnds [utf8.UTFMax]int
-	rawPos := 0
-	for i := range decoded {
-		b, size := nextEscapedByte(s[rawPos:])
-		if size == 0 {
-			break
-		}
-		decoded[i] = b
-		rawPos += size
-		rawEnds[i] = rawPos
-		r, runeSize := utf8.DecodeRune(decoded[:i+1])
-		if runeSize == i+1 && (r != utf8.RuneError || runeSize > 1) {
-			return r, rawEnds[runeSize-1], true
-		}
-	}
-	b, size := nextEscapedByte(s)
-	return rune(b), size, false
-}
-
-func prevEscapedRune(s string) (rune, int, bool) {
-	var decoded [utf8.UTFMax]byte
-	end := len(s)
-	for count := 1; count <= len(decoded); count++ {
-		b, start := prevEscapedByte(s[:end])
-		if start == end {
-			break
-		}
-		decoded[len(decoded)-count] = b
-		end = start
-		candidate := decoded[len(decoded)-count:]
-		r, size := utf8.DecodeRune(candidate)
-		if size == count && (r != utf8.RuneError || size > 1) {
-			return r, end, true
-		}
-	}
-	b, start := prevEscapedByte(s)
-	return rune(b), start, false
-}
-
-func nextEscapedByte(s string) (byte, int) {
-	if len(s) >= 3 && s[0] == '%' {
-		if decoded, err := url.PathUnescape(s[:3]); err == nil && len(decoded) == 1 {
-			return decoded[0], 3
-		}
-	}
-	if len(s) == 0 {
-		return 0, 0
-	}
-	return s[0], 1
-}
-
-func prevEscapedByte(s string) (byte, int) {
-	if len(s) >= 3 && s[len(s)-3] == '%' {
-		if decoded, err := url.PathUnescape(s[len(s)-3:]); err == nil && len(decoded) == 1 {
-			return decoded[0], len(s) - 3
-		}
-	}
-	if len(s) == 0 {
-		return 0, 0
-	}
-	return s[len(s)-1], len(s) - 1
-}
-
-func equalPathRune(a rune, aValid bool, b rune, bValid bool) bool {
-	if aValid && bValid {
-		return unicode.ToLower(a) == unicode.ToLower(b)
-	}
-	if aValid != bValid || a > 0xff || b > 0xff {
-		return false
-	}
-	return asciiEqualFold(byte(a), byte(b))
-}
-
-func asciiEqualFold(a, b byte) bool {
-	if 'A' <= a && a <= 'Z' {
-		a += 'a' - 'A'
-	}
-	if 'A' <= b && b <= 'Z' {
-		b += 'a' - 'A'
-	}
-	return a == b
+	return r, pos
 }
 
 func hasValidPercentEncoding(s string, i int) bool {

@@ -1011,6 +1011,9 @@ func TestPathReplacementsCanonicalizeRemainder(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
 func TestUnicodePathMatcherAndRewriteAgree(t *testing.T) {
 	repl := caddy.NewReplacer()
 	req := newRequest(t, http.MethodGet, "/CAF%C3%89/foo")
@@ -1030,12 +1033,18 @@ func TestUnicodePathMatcherAndRewriteAgree(t *testing.T) {
 	}
 }
 
-func TestTrimPathInvalidUTF8RemainsByteOriented(t *testing.T) {
-	if got := trimPathPrefix("/%C2%A9/foo", "/\xc2"); got != "%A9/foo" {
-		t.Fatalf("prefix result = %q; want %q", got, "%A9/foo")
+func TestTrimPathInvalidUTF8(t *testing.T) {
+	if got := trimPathPrefix("/%E9/foo", "/\xe9"); got != "/foo" {
+		t.Errorf("matching prefix: got %q", got)
 	}
-	if got := trimPathSuffix("/foo/%C2%A9", "\xa9"); got != "/foo/%C2" {
-		t.Fatalf("suffix result = %q; want %q", got, "/foo/%C2")
+	if got := trimPathPrefix("/%E8/foo", "/\xe9"); got != "/%E8/foo" {
+		t.Errorf("different prefix: got %q", got)
+	}
+	if got := trimPathSuffix("/foo/%E9", "/\xe9"); got != "/foo" {
+		t.Errorf("matching suffix: got %q", got)
+	}
+	if got := trimPathSuffix("/foo/%E8", "/\xe9"); got != "/foo/%E8" {
+		t.Errorf("different suffix: got %q", got)
 	}
 }
 
