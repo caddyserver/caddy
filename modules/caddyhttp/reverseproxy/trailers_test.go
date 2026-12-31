@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 )
 
@@ -221,5 +222,33 @@ func TestResponseTrailersFiltered(t *testing.T) {
 		if want := (http.Header{"Grpc-Status": {"0"}}); !reflect.DeepEqual(res.Trailer, want) {
 			t.Errorf("announced=%t: expected trailers %v, got %v", announced, want, res.Trailer)
 		}
+	}
+}
+
+func TestRequestTrailersFilteredAfterHeadersHandler(t *testing.T) {
+	origReq := httptest.NewRequest(http.MethodPost, "/", io.NopCloser(strings.NewReader("hello")))
+	origReq.Trailer = http.Header{"X-Checksum": nil}
+	req := prepareTestRequest(origReq)
+	caddyhttp.SetVar(req.Context(), caddyhttp.ClientIPVarKey, "192.0.2.1")
+
+	// what forward_auth does for a field that the auth service didn't return
+	del := headers.Handler{Request: &headers.HeaderOps{Delete: []string{"Remote-Groups"}}}
+	next := caddyhttp.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) error {
+		out, err := new(Handler).prepareRequest(r, r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer))
+		if err != nil {
+			return err
+		}
+		r.Trailer["X-Checksum"] = []string{"c"}
+		r.Trailer["Remote-Groups"] = []string{"admins"}
+		if _, err := io.Copy(io.Discard, out.Body); err != nil {
+			return err
+		}
+		if want := (http.Header{"X-Checksum": {"c"}}); !reflect.DeepEqual(out.Trailer, want) {
+			t.Errorf("expected trailers %v, got %v", want, out.Trailer)
+		}
+		return nil
+	})
+	if err := del.ServeHTTP(httptest.NewRecorder(), req, next); err != nil {
+		t.Fatal(err)
 	}
 }

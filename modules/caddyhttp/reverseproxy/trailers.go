@@ -23,6 +23,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 )
 
@@ -75,17 +76,18 @@ func (h Handler) newRequestTrailerFilter(req *http.Request, repl *caddy.Replacer
 			f.headers[foldFieldName(textproto.TrimString(name))] = struct{}{}
 		}
 	}
-	if h.Headers == nil || h.Headers.Request == nil {
-		return f
-	}
-	ops := h.Headers.Request
-	for _, fields := range []http.Header{ops.Add, ops.Set} {
-		for name := range fields {
-			f.headers[foldFieldName(repl.ReplaceKnown(name, ""))] = struct{}{}
+	deletes, _ := caddyhttp.GetVar(req.Context(), headers.DeletedFieldsVarKey).([]string)
+	if h.Headers != nil && h.Headers.Request != nil {
+		ops := h.Headers.Request
+		for _, fields := range []http.Header{ops.Add, ops.Set} {
+			for name := range fields {
+				f.headers[foldFieldName(repl.ReplaceKnown(name, ""))] = struct{}{}
+			}
 		}
+		deletes = slices.Concat(deletes, ops.Delete)
 	}
-	if len(ops.Delete) > 0 {
-		f.deleteOps = &headers.HeaderOps{Delete: ops.Delete}
+	if len(deletes) > 0 {
+		f.deleteOps = &headers.HeaderOps{Delete: deletes}
 	}
 	return f
 }
