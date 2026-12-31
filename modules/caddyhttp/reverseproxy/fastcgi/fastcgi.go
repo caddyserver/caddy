@@ -200,7 +200,9 @@ func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	loggableEnv := loggableEnv{vars: env, logCredentials: logCreds}
 
-	logger := t.logger.With(
+	// only encode the fields once something is logged; the client only
+	// does that after sending env, so it's logged as it was sent
+	logger := t.logger.WithLazy(
 		zap.Object("request", loggableReq),
 		zap.Object("env", loggableEnv),
 	)
