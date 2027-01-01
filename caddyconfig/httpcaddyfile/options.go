@@ -617,47 +617,107 @@ func parseOptDNS(d *caddyfile.Dispenser, _ any) (any, error) {
 	return unm, nil
 }
 
+// echOptions is the parsed global ech option. Default is the ECH
+// configuration used by sites that select no profile; Profiles are
+// named configurations that a site selects with the tls ech subdirective.
+type echOptions struct {
+	Default  *caddytls.ECH
+	Profiles map[string]*caddytls.ECH
+}
+
+// echOff is the tls ech value that opts a site out of the default
+// ECH configuration; it cannot name a profile.
+const echOff = "off"
+
+// parseOptECH parses the global ech option. Syntax:
+//
+//	ech [<public_names...>] {
+//	    dns <provider> ...
+//	    profile <name> <public_names...> {
+//	        dns <provider> ...
+//	    }
+//	}
 func parseOptECH(d *caddyfile.Dispenser, _ any) (any, error) {
 	d.Next() // consume option name
 
-	ech := new(caddytls.ECH)
-
-	publicNames := d.RemainingArgs()
-	for _, publicName := range publicNames {
-		ech.Configs = append(ech.Configs, caddytls.ECHConfiguration{
-			PublicName: publicName,
-		})
-	}
-	if len(ech.Configs) == 0 {
-		return nil, d.ArgErr()
+	opts := &echOptions{Profiles: make(map[string]*caddytls.ECH)}
+	if publicNames := d.RemainingArgs(); len(publicNames) > 0 {
+		opts.Default = newECH(publicNames)
 	}
 
 	for nesting := d.Nesting(); d.NextBlock(nesting); {
 		switch d.Val() {
 		case "dns":
-			if !d.Next() {
-				return nil, d.ArgErr()
+			if opts.Default == nil {
+				return nil, d.Err("ech: dns needs public names on the ech option; set it in a profile instead")
 			}
-			providerName := d.Val()
-			modID := "dns.providers." + providerName
-			unm, err := caddyfile.UnmarshalModule(d, modID)
-			if err != nil {
+			if err := parseECHDNS(d, opts.Default); err != nil {
 				return nil, err
 			}
-			ech.Publication = append(ech.Publication, &caddytls.ECHPublication{
-				Configs: publicNames,
-				PublishersRaw: caddy.ModuleMap{
-					"dns": caddyconfig.JSON(caddytls.ECHDNSPublisher{
-						ProviderRaw: caddyconfig.JSONModuleObject(unm, "name", providerName, nil),
-					}, nil),
-				},
-			})
+		case "profile":
+			args := d.RemainingArgs()
+			if len(args) < 2 {
+				return nil, d.ArgErr()
+			}
+			name := args[0]
+			if name == echOff {
+				return nil, d.Errf("ech: '%s' cannot be used as a profile name", echOff)
+			}
+			if _, ok := opts.Profiles[name]; ok {
+				return nil, d.Errf("ech: duplicate profile '%s'", name)
+			}
+			profile := newECH(args[1:])
+			for profileNesting := d.Nesting(); d.NextBlock(profileNesting); {
+				if d.Val() != "dns" {
+					return nil, d.Errf("ech: unrecognized profile subdirective '%s'", d.Val())
+				}
+				if err := parseECHDNS(d, profile); err != nil {
+					return nil, err
+				}
+			}
+			opts.Profiles[name] = profile
 		default:
 			return nil, d.Errf("ech: unrecognized subdirective '%s'", d.Val())
 		}
 	}
 
-	return ech, nil
+	if opts.Default == nil && len(opts.Profiles) == 0 {
+		return nil, d.ArgErr()
+	}
+	return opts, nil
+}
+
+func newECH(publicNames []string) *caddytls.ECH {
+	ech := new(caddytls.ECH)
+	for _, publicName := range publicNames {
+		ech.Configs = append(ech.Configs, caddytls.ECHConfiguration{
+			PublicName: publicName,
+		})
+	}
+	return ech
+}
+
+// parseECHDNS parses a dns subdirective into a publication of all the
+// configs of ech.
+func parseECHDNS(d *caddyfile.Dispenser, ech *caddytls.ECH) error {
+	if !d.Next() {
+		return d.ArgErr()
+	}
+	providerName := d.Val()
+	modID := "dns.providers." + providerName
+	unm, err := caddyfile.UnmarshalModule(d, modID)
+	if err != nil {
+		return err
+	}
+	ech.Publication = append(ech.Publication, &caddytls.ECHPublication{
+		Configs: echPublicNames(ech.Configs),
+		PublishersRaw: caddy.ModuleMap{
+			"dns": caddyconfig.JSON(caddytls.ECHDNSPublisher{
+				ProviderRaw: caddyconfig.JSONModuleObject(unm, "name", providerName, nil),
+			}, nil),
+		},
+	})
+	return nil
 }
 
 func parseOptRenewalWindowRatio(d *caddyfile.Dispenser, _ any) (any, error) {

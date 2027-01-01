@@ -17,7 +17,9 @@ package httpcaddyfile
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -93,6 +95,21 @@ func (st ServerType) buildTLSApp(
 	}
 
 	forcedAutomatedNames := make(map[string]struct{}) // explicitly configured to be automated, even if covered by a wildcard
+	globalECHConfigured := false
+	var globalECHConfigs []string
+	echOpts, _ := options["ech"].(*echOptions)
+	if echOpts != nil && echOpts.Default != nil {
+		tlsApp.EncryptedClientHello = cloneECH(echOpts.Default)
+		globalECHConfigured = true
+		globalECHConfigs = echPublicNames(echOpts.Default.Configs)
+	}
+	globalECHPublicationCount := 0
+	globalECHDomains := make(map[string]struct{})
+	siteECHConfigured := false
+	echOffHosts := make(map[string]struct{})
+	if globalECHConfigured {
+		globalECHPublicationCount = len(tlsApp.EncryptedClientHello.Publication)
+	}
 
 	for _, p := range pairings {
 		// avoid setting up TLS automation policies for a server that is HTTP-only
@@ -120,6 +137,71 @@ func (st ServerType) buildTLSApp(
 			sblockHosts := sblock.hostsFromKeys(false)
 			if len(sblockHosts) == 0 && catchAllAP != nil {
 				ap = catchAllAP
+			}
+			echNames := echInnerNames(sblockHosts)
+			if globalECHConfigured {
+				if _, ok := sblock.pile["tls.ech"]; !ok {
+					for _, name := range echNames {
+						globalECHDomains[name] = struct{}{}
+					}
+				}
+			}
+
+			if echVals, ok := sblock.pile["tls.ech"]; ok {
+				siteECHConfigured = true
+				for _, echVal := range echVals {
+					profileName := echVal.Value.(string)
+					if profileName == echOff {
+						for _, name := range echNames {
+							echOffHosts[name] = struct{}{}
+						}
+						continue
+					}
+					var siteECH *caddytls.ECH
+					if echOpts != nil {
+						siteECH = echOpts.Profiles[profileName]
+					}
+					if siteECH == nil {
+						return nil, warnings, fmt.Errorf("ech: unknown profile '%s'; define it with profile in the global ech option", profileName)
+					}
+					// a site without hosts is a catch-all; one whose hosts are all
+					// IP addresses or Tailscale names has nothing ECH can protect
+					if len(sblockHosts) > 0 && len(echNames) == 0 {
+						warnings = append(warnings, caddyconfig.Warning{
+							Message: fmt.Sprintf("ech: profile '%s' is not applied to %v, which has no hostname ECH can protect", profileName, slices.Sorted(slices.Values(sblockHosts))),
+						})
+						continue
+					}
+					if tlsApp.EncryptedClientHello == nil {
+						tlsApp.EncryptedClientHello = new(caddytls.ECH)
+					}
+					for _, config := range siteECH.Configs {
+						if !slices.Contains(tlsApp.EncryptedClientHello.Configs, config) {
+							tlsApp.EncryptedClientHello.Configs = append(tlsApp.EncryptedClientHello.Configs, config)
+						}
+					}
+					if len(siteECH.Publication) == 0 {
+						tlsApp.EncryptedClientHello.Publication = append(
+							tlsApp.EncryptedClientHello.Publication,
+							newECHPublication(
+								echPublicNames(siteECH.Configs),
+								slices.Clone(echNames),
+								options["dns"],
+								&warnings,
+							),
+						)
+						continue
+					}
+					for _, publication := range siteECH.Publication {
+						publicationCopy := *publication
+						publicationCopy.Configs = slices.Clone(publication.Configs)
+						publicationCopy.Domains = slices.Clone(echNames)
+						tlsApp.EncryptedClientHello.Publication = append(
+							tlsApp.EncryptedClientHello.Publication,
+							&publicationCopy,
+						)
+					}
+				}
 			}
 
 			// on-demand tls
@@ -292,6 +374,62 @@ func (st ServerType) buildTLSApp(
 			}
 		}
 	}
+	if globalECHConfigured && siteECHConfigured {
+		domains := make([]string, 0, len(globalECHDomains))
+		for domain := range globalECHDomains {
+			domains = append(domains, domain)
+		}
+		if globalECHPublicationCount == 0 {
+			if len(domains) > 0 {
+				tlsApp.EncryptedClientHello.Publication = append(
+					tlsApp.EncryptedClientHello.Publication,
+					newECHPublication(
+						globalECHConfigs,
+						domains,
+						options["dns"],
+						&warnings,
+					),
+				)
+			}
+		} else {
+			publications := make([]*caddytls.ECHPublication, 0, len(tlsApp.EncryptedClientHello.Publication))
+			for _, publication := range tlsApp.EncryptedClientHello.Publication[:globalECHPublicationCount] {
+				if publication.Domains == nil {
+					if len(domains) == 0 {
+						continue
+					}
+					publication.Domains = slices.Clone(domains)
+				}
+				publications = append(publications, publication)
+			}
+			publications = append(publications, tlsApp.EncryptedClientHello.Publication[globalECHPublicationCount:]...)
+			tlsApp.EncryptedClientHello.Publication = publications
+		}
+	}
+	if siteECHConfigured && tlsApp.EncryptedClientHello != nil {
+		var err error
+		tlsApp.EncryptedClientHello.Publication, err = consolidateECHPublications(
+			tlsApp.EncryptedClientHello.Publication,
+		)
+		if err != nil {
+			return nil, warnings, err
+		}
+		for _, host := range slices.Sorted(maps.Keys(echOffHosts)) {
+			for _, publication := range tlsApp.EncryptedClientHello.Publication {
+				if publication.Domains == nil {
+					return nil, warnings, fmt.Errorf("ech: %s uses 'ech off', but a catch-all site publishes ECH configs for every hostname", host)
+				}
+				if slices.Contains(publication.Domains, host) {
+					return nil, warnings, fmt.Errorf("ech: %s uses 'ech off' in one site block, but another site block publishes ECH configs for it", host)
+				}
+			}
+		}
+		// an empty list would publish every config for every hostname, so
+		// keep a publication without publishers, which publishes nothing
+		if len(tlsApp.EncryptedClientHello.Publication) == 0 {
+			tlsApp.EncryptedClientHello.Publication = []*caddytls.ECHPublication{{}}
+		}
+	}
 
 	// group certificate loaders by module name, then add to config
 	if len(certLoaders) > 0 {
@@ -339,9 +477,26 @@ func (st ServerType) buildTLSApp(
 		tlsApp.Resolvers = globalResolvers.([]string)
 	}
 
-	// set up ECH from Caddyfile options
-	if ech, ok := options["ech"].(*caddytls.ECH); ok {
-		tlsApp.EncryptedClientHello = ech
+	// ECH outer server names need certificates, so include them in an
+	// automation policy that applies any global options.
+	if ech := tlsApp.EncryptedClientHello; ech != nil {
+		// site blocks add configs and publications in no particular order,
+		// so sort them; the global configs keep the order they were declared
+		if siteECHConfigured {
+			slices.SortStableFunc(ech.Configs[len(globalECHConfigs):], func(a, b caddytls.ECHConfiguration) int {
+				return strings.Compare(a.PublicName, b.PublicName)
+			})
+			for _, publication := range ech.Publication {
+				slices.Sort(publication.Configs)
+				slices.Sort(publication.Domains)
+			}
+			slices.SortStableFunc(ech.Publication, func(a, b *caddytls.ECHPublication) int {
+				if c := slices.Compare(a.Configs, b.Configs); c != 0 {
+					return c
+				}
+				return slices.Compare(a.Domains, b.Domains)
+			})
+		}
 
 		// outer server names will need certificates, so make sure they're included
 		// in an automation policy for them that applies any global options. A name
@@ -563,6 +718,135 @@ func (st ServerType) buildTLSApp(
 	}
 
 	return tlsApp, warnings, nil
+}
+
+// echPublicNames returns the public names of configs.
+func echPublicNames(configs []caddytls.ECHConfiguration) []string {
+	publicNames := make([]string, 0, len(configs))
+	for _, config := range configs {
+		publicNames = append(publicNames, config.PublicName)
+	}
+	return publicNames
+}
+
+// echInnerNames returns the hosts that ECH can protect. Like the names the
+// TLS app publishes by default, it leaves out IP addresses, which cannot
+// be used with ECH, and Tailscale names. It also leaves out hosts with a
+// placeholder, because publication domains are not expanded at runtime.
+func echInnerNames(hosts []string) []string {
+	names := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if host == "" || certmagic.SubjectIsIP(host) ||
+			strings.HasSuffix(host, ".ts.net") || strings.Contains(host, "{") {
+			continue
+		}
+		names = append(names, host)
+	}
+	return names
+}
+
+// cloneECH copies ech, so that adapting the site blocks does not modify
+// the parsed global options.
+func cloneECH(ech *caddytls.ECH) *caddytls.ECH {
+	clone := *ech
+	clone.Configs = slices.Clone(ech.Configs)
+	clone.Publication = nil
+	for _, publication := range ech.Publication {
+		publicationCopy := *publication
+		publicationCopy.Configs = slices.Clone(publication.Configs)
+		publicationCopy.Domains = slices.Clone(publication.Domains)
+		clone.Publication = append(clone.Publication, &publicationCopy)
+	}
+	return &clone
+}
+
+// consolidateECHPublications merges the publications that have the same
+// configs and publishers. It fails when a hostname, or the catch-all,
+// would be protected by different configs. The same configs may still be
+// published to a hostname by several publishers.
+func consolidateECHPublications(
+	publications []*caddytls.ECHPublication,
+) ([]*caddytls.ECHPublication, error) {
+	var consolidated []*caddytls.ECHPublication
+	isCatchAll := make(map[int]bool)
+	domainConfigs := make(map[string][]string)
+	var catchAllConfigs []string
+	hasCatchAll := false
+	for _, publication := range publications {
+		configs := slices.Sorted(slices.Values(publication.Configs))
+		i := slices.IndexFunc(consolidated, func(existing *caddytls.ECHPublication) bool {
+			return slices.Equal(existing.Configs, configs) &&
+				reflect.DeepEqual(existing.PublishersRaw, publication.PublishersRaw)
+		})
+		if i < 0 {
+			consolidated = append(consolidated, &caddytls.ECHPublication{
+				Configs:       configs,
+				PublishersRaw: publication.PublishersRaw,
+			})
+			i = len(consolidated) - 1
+		}
+		if len(publication.Domains) == 0 {
+			if hasCatchAll && !slices.Equal(catchAllConfigs, configs) {
+				return nil, errors.New("ech: catch-all sites select different ECH configs")
+			}
+			for _, domain := range slices.Sorted(maps.Keys(domainConfigs)) {
+				if !slices.Equal(domainConfigs[domain], configs) {
+					return nil, fmt.Errorf("ech: hostname %s has conflicting ECH assignments", domain)
+				}
+			}
+			hasCatchAll = true
+			catchAllConfigs = configs
+			isCatchAll[i] = true
+			consolidated[i].Domains = nil
+			continue
+		}
+		for _, domain := range publication.Domains {
+			if hasCatchAll && !slices.Equal(catchAllConfigs, configs) {
+				return nil, fmt.Errorf("ech: hostname %s has conflicting ECH assignments", domain)
+			}
+			if assigned, ok := domainConfigs[domain]; ok && !slices.Equal(assigned, configs) {
+				return nil, fmt.Errorf("ech: hostname %s has conflicting ECH assignments", domain)
+			}
+			domainConfigs[domain] = configs
+			if !isCatchAll[i] && !slices.Contains(consolidated[i].Domains, domain) {
+				consolidated[i].Domains = append(consolidated[i].Domains, domain)
+			}
+		}
+	}
+	return consolidated, nil
+}
+
+// newECHPublication publishes configs for domains with the global DNS
+// provider, if there is one.
+func newECHPublication(
+	configs, domains []string,
+	globalDNS any,
+	warnings *[]caddyconfig.Warning,
+) *caddytls.ECHPublication {
+	publication := &caddytls.ECHPublication{
+		Configs: configs,
+		Domains: domains,
+	}
+	if globalDNS == nil {
+		message := fmt.Sprintf("ech: no DNS provider is configured for %v, so these ECH configs will not be published", configs)
+		if !slices.ContainsFunc(*warnings, func(warning caddyconfig.Warning) bool { return warning.Message == message }) {
+			*warnings = append(*warnings, caddyconfig.Warning{Message: message})
+		}
+		return publication
+	}
+	publication.PublishersRaw = echDNSPublisher(globalDNS, warnings)
+	return publication
+}
+
+// echDNSPublisher returns a DNS publisher that uses the global DNS provider.
+func echDNSPublisher(globalDNS any, warnings *[]caddyconfig.Warning) caddy.ModuleMap {
+	dnsModule := globalDNS.(caddy.Module)
+	providerName := dnsModule.CaddyModule().ID.Name()
+	return caddy.ModuleMap{
+		"dns": caddyconfig.JSON(caddytls.ECHDNSPublisher{
+			ProviderRaw: caddyconfig.JSONModuleObject(dnsModule, "name", providerName, warnings),
+		}, warnings),
+	}
 }
 
 type acmeCapable interface{ GetACMEIssuer() *caddytls.ACMEIssuer }
