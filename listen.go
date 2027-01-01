@@ -26,8 +26,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"go.uber.org/zap"
 )
 
 func listenReusable(ctx context.Context, lnKey string, network, address string, config net.ListenConfig) (any, error) {
@@ -104,7 +102,7 @@ func listenReusable(ctx context.Context, lnKey string, network, address string, 
 		return nil, err
 	}
 
-	return &fakeCloseListener{sharedListener: sharedLn.(*sharedListener), keepAliveConfig: config.KeepAliveConfig}, nil
+	return &fakeCloseListener{sharedListener: sharedLn.(*sharedListener), config: config}, nil
 }
 
 // fakeCloseListener is a private wrapper over a listener that
@@ -118,11 +116,7 @@ func listenReusable(ctx context.Context, lnKey string, network, address string, 
 type fakeCloseListener struct {
 	closed          atomic.Bool
 	*sharedListener // embedded, so we also become a net.Listener
-	keepAliveConfig net.KeepAliveConfig
-}
-
-type canSetKeepAliveConfig interface {
-	SetKeepAliveConfig(config net.KeepAliveConfig) error
+	config          net.ListenConfig
 }
 
 func (fcl *fakeCloseListener) Accept() (net.Conn, error) {
@@ -134,14 +128,8 @@ func (fcl *fakeCloseListener) Accept() (net.Conn, error) {
 	// call underlying accept
 	conn, err := fcl.sharedListener.Accept()
 	if err == nil {
-		// if 0, do nothing, Go's default is already set
-		// and if the connection allows setting KeepAlive, set it
-		if tconn, ok := conn.(canSetKeepAliveConfig); ok && fcl.keepAliveConfig.Enable {
-			err = tconn.SetKeepAliveConfig(fcl.keepAliveConfig)
-			if err != nil {
-				Log().With(zap.String("server", fcl.sharedListener.key)).Warn("unable to set keepalive for new connection:", zap.Error(err))
-			}
-		}
+		// the listener may have been opened with other options
+		setKeepAlive(conn, fcl.config)
 		return conn, nil
 	}
 

@@ -551,6 +551,8 @@ func (app *App) Start() error {
 				if h1ok || h2ok && useTLS || h2cok {
 					// create the listener for this socket
 					lnAny, err := listenAddr.Listen(app.ctx, portOffset, net.ListenConfig{
+						// only turned off if this is negative, too
+						KeepAlive: min(0, time.Duration(srv.KeepAliveInterval)),
 						KeepAliveConfig: net.KeepAliveConfig{
 							Enable:   srv.KeepAliveInterval >= 0,
 							Interval: time.Duration(srv.KeepAliveInterval),

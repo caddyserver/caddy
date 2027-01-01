@@ -37,6 +37,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/qlog"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"golang.org/x/time/rate"
 
 	"github.com/caddyserver/caddy/v2/internal"
@@ -782,6 +783,29 @@ func getListenerFromPlugin(ctx context.Context, network, host, port string, port
 	}
 
 	return nil, nil
+}
+
+// setKeepAlive applies the keep-alive options of config to an accepted TCP connection.
+func setKeepAlive(conn net.Conn, config net.ListenConfig) {
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	options := config.KeepAliveConfig
+	if !options.Enable && config.KeepAlive > 0 {
+		options = net.KeepAliveConfig{Enable: true, Idle: config.KeepAlive}
+	}
+	var err error
+	if options.Enable {
+		err = tcpConn.SetKeepAliveConfig(options)
+	} else if config.KeepAlive < 0 {
+		err = tcpConn.SetKeepAlive(false)
+	}
+	if err != nil {
+		if c := Log().Check(zapcore.DebugLevel, "unable to set keepalive for new connection"); c != nil {
+			c.Write(zap.Error(err), zap.Stringer("address", conn.LocalAddr()))
+		}
+	}
 }
 
 func listenerKey(network, addr string) string {

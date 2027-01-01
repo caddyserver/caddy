@@ -26,6 +26,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"slices"
@@ -48,7 +49,7 @@ func reuseUnixSocket(network, addr string) (any, error) {
 	socket, exists := unixSockets[socketKey]
 	if exists {
 		// make copy of file descriptor
-		socketFile, err := socket.File() // does dup() deep down
+		socketFile, err := dupSocket(socket.(syscall.Conn))
 		if err != nil {
 			return nil, err
 		}
@@ -114,6 +115,7 @@ func listenReusable(ctx context.Context, lnKey string, network, address string, 
 		ln         io.Closer
 		err        error
 		socketFile *os.File
+		sharable   bool
 	)
 
 	fd := slices.Contains([]string{"fd", "fdgram"}, network)
@@ -144,6 +146,8 @@ func listenReusable(ctx context.Context, lnKey string, network, address string, 
 			return nil, fmt.Errorf("invalid socket file descriptor: %d", socketFd)
 		}
 	} else {
+		sharable = canShareTCPSocket(network, address, config)
+
 		// wrap any Control function set by the user so we can also add our reusePort control without clobbering theirs
 		oldControl := config.Control
 		config.Control = func(network, address string, c syscall.RawConn) error {
@@ -166,6 +170,8 @@ func listenReusable(ctx context.Context, lnKey string, network, address string, 
 	} else {
 		if fd {
 			ln, err = net.FileListener(socketFile)
+		} else if sharable {
+			ln, err = listenTCPShared(ctx, lnKey, network, address, config)
 		} else {
 			ln, err = config.Listen(ctx, network, address)
 		}
@@ -211,6 +217,108 @@ func listenReusable(ctx context.Context, lnKey string, network, address string, 
 
 	// other types, I guess we just return them directly
 	return ln, err
+}
+
+// canShareTCPSocket returns whether configs with these options can use the same socket.
+func canShareTCPSocket(network, address string, config net.ListenConfig) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || !strings.HasPrefix(network, "tcp") {
+		return false
+	}
+	// each listener on port 0 has its own port; a name, or a zone of
+	// IPv6, can refer to something else when the config is reloaded
+	if ip, err := netip.ParseAddr(host); port == "0" || host != "" && (err != nil || ip.Zone() != "") {
+		return false
+	}
+	// custom socket options may differ, and setKeepAlive can't leave options unchanged
+	keepAlive := config.KeepAliveConfig
+	return config.Control == nil &&
+		(!keepAlive.Enable || keepAlive.Idle >= 0 && keepAlive.Interval >= 0 && keepAlive.Count >= 0)
+}
+
+// listenTCPShared returns a listener with its own descriptor of the socket for lnKey,
+// which is opened if it isn't yet. With a socket for each listener, connections that
+// are waiting to be accepted would be reset when the old one is closed in a reload.
+func listenTCPShared(ctx context.Context, lnKey string, network, address string, config net.ListenConfig) (net.Listener, error) {
+	socket, _, err := sharedTCPSockets.LoadOrNew(lnKey, func() (Destructor, error) {
+		ln, err := config.Listen(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		defer ln.Close()
+		file, err := dupSocket(ln.(syscall.Conn))
+		if err != nil {
+			return nil, err
+		}
+		return sharedTCPSocket{file}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.FileListener(socket.(sharedTCPSocket).File)
+	if err != nil {
+		_, _ = sharedTCPSockets.Delete(lnKey)
+		return nil, err
+	}
+	return sharedTCPListener{ln, lnKey, config}, nil
+}
+
+// sharedTCPSockets has the TCP sockets that are
+// in use and can be shared, by their listener key.
+var sharedTCPSockets = NewUsagePool()
+
+// sharedTCPSocket is a descriptor that keeps a
+// TCP socket open as long as any listener uses it.
+type sharedTCPSocket struct{ *os.File }
+
+func (s sharedTCPSocket) Destruct() error { return s.Close() }
+
+// sharedTCPListener is a listener for a shared TCP socket. Like deleteListener,
+// which wraps it, it must not be closed more than once.
+type sharedTCPListener struct {
+	net.Listener
+	lnKey  string
+	config net.ListenConfig
+}
+
+// Accept applies the keep-alive options to accepted connections, since
+// Go only does this for listeners that it opened itself.
+func (l sharedTCPListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	isDefault := l.config.KeepAlive == 0 && l.config.KeepAliveConfig == net.KeepAliveConfig{Enable: true}
+	if err == nil && !isDefault {
+		setKeepAlive(conn, l.config)
+	}
+	return conn, err
+}
+
+func (l sharedTCPListener) Close() error {
+	_, _ = sharedTCPSockets.Delete(l.lnKey)
+	return l.Listener.Close()
+}
+
+// dupSocket returns a new descriptor for the socket of conn. Don't use the File
+// method of listeners for this: calling Fd on its result, like net.FileListener
+// does, makes the socket blocking for a moment. That also affects the listeners
+// which already use it, and they could get stuck in Accept.
+func dupSocket(conn syscall.Conn) (*os.File, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var fd int
+	var dupErr error
+	err = raw.Control(func(old uintptr) {
+		syscall.ForkLock.RLock() // until the new descriptor is close-on-exec
+		defer syscall.ForkLock.RUnlock()
+		if fd, dupErr = unix.Dup(int(old)); dupErr == nil {
+			unix.CloseOnExec(fd)
+		}
+	})
+	if err = errors.Join(err, dupErr); err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "socket"), nil
 }
 
 // reusePort sets SO_REUSEPORT. Ineffective for unix sockets.
