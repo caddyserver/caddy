@@ -1,90 +1,55 @@
+// Copyright 2015 Matthew Holt and The Caddy Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package standardstek
 
 import (
-	"bytes"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
 )
 
-func TestRotateExitsWhenKeysChanSendIsBlocked(t *testing.T) {
-	mutex.Lock()
-	prevKeys, prevLast := keys, lastRotation
-	keys = nil
-	lastRotation = time.Time{}
-	mutex.Unlock()
-	t.Cleanup(func() {
-		mutex.Lock()
-		keys, lastRotation = prevKeys, prevLast
-		mutex.Unlock()
-	})
-
-	p := &standardSTEKProvider{
-		stekConfig: &caddytls.SessionTicketService{
-			RotationInterval: caddy.Duration(time.Hour),
-			MaxKeys:          4,
-		},
-		timer: time.NewTimer(10 * time.Millisecond),
-	}
-
-	doneChan := make(chan struct{})
-	keysChan := make(chan [][32]byte) // unbuffered, no receiver
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		p.rotate(doneChan, keysChan)
-	}()
-
-	time.Sleep(30 * time.Millisecond)
-	close(doneChan)
-
-	select {
-	case <-exited:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("rotate leaked blocked on keysChan send after doneChan closed")
-	}
-}
-
-func TestRotateDoesNotMutatePreviousKeysBackingArray(t *testing.T) {
-	k1 := [32]byte{1}
-	k2 := [32]byte{2}
-	orig := [][32]byte{k1, k2}
-
-	mutex.Lock()
-	prevKeys, prevLast := keys, lastRotation
-	keys = orig
-	lastRotation = time.Now()
-	mutex.Unlock()
-	t.Cleanup(func() {
-		mutex.Lock()
-		keys, lastRotation = prevKeys, prevLast
-		mutex.Unlock()
-	})
-
-	p := &standardSTEKProvider{
-		stekConfig: &caddytls.SessionTicketService{
-			RotationInterval: caddy.Duration(time.Hour),
-			MaxKeys:          2,
-		},
-		timer: time.NewTimer(10 * time.Millisecond),
-	}
-
-	doneChan := make(chan struct{})
-	defer close(doneChan)
-	keysChan := make(chan [][32]byte, 1)
-	go p.rotate(doneChan, keysChan)
-
-	select {
-	case rotated := <-keysChan:
-		if len(rotated) != 2 {
-			t.Fatalf("len(rotated) = %d, want 2", len(rotated))
+func TestRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 12 * time.Hour
+		keys, lastRotation = nil, time.Time{}
+		p := &standardSTEKProvider{logger: zap.NewNop()}
+		oldKeys, err := p.Initialize(&caddytls.SessionTicketService{RotationInterval: caddy.Duration(interval), MaxKeys: 1})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !bytes.Equal(orig[1][:], k2[:]) {
-			t.Fatal("RotateSTEKs mutated the previous global keys backing array in place")
+		oldKey := oldKeys[0]
+		done := make(chan struct{})
+		keysChan := p.Next(done)
+
+		time.Sleep(interval)
+		newKeys := <-keysChan
+		if len(newKeys) != 1 || newKeys[0] == oldKey {
+			t.Errorf("expected only a new key, got %d keys", len(newKeys))
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("timed out waiting for rotated keys")
-	}
+		if oldKeys[0] != oldKey {
+			t.Error("keys that may still be in use were modified")
+		}
+
+		// it must also stop if nobody receives the next keys,
+		// or else the test fails with a deadlock
+		time.Sleep(interval + time.Second)
+		close(done)
+	})
 }

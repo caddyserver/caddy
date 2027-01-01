@@ -1,3 +1,17 @@
+// Copyright 2015 Matthew Holt and The Caddy Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package distributedstek
 
 import (
@@ -6,6 +20,7 @@ import (
 	"io/fs"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/caddyserver/certmagic"
@@ -15,106 +30,66 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
 )
 
-type flakySTEKStorage struct {
+type testStorage struct {
 	certmagic.Storage
-	failLock atomic.Bool
-	lockErr  error
-	data     []byte
+	value []byte
+	down  atomic.Bool
 }
 
-func (f *flakySTEKStorage) Lock(context.Context, string) error {
-	if f.failLock.Load() {
-		return f.lockErr
+func (s *testStorage) Lock(context.Context, string) error {
+	if s.down.Load() {
+		return errors.New("storage is down")
 	}
 	return nil
 }
-func (f *flakySTEKStorage) Unlock(context.Context, string) error { return nil }
-func (f *flakySTEKStorage) Load(context.Context, string) ([]byte, error) {
-	if f.data == nil {
+
+func (s *testStorage) Unlock(context.Context, string) error { return nil }
+
+func (s *testStorage) Load(context.Context, string) ([]byte, error) {
+	if s.value == nil {
 		return nil, fs.ErrNotExist
 	}
-	return f.data, nil
+	return s.value, nil
 }
-func (f *flakySTEKStorage) Store(_ context.Context, _ string, value []byte) error {
-	f.data = append([]byte(nil), value...)
+
+func (s *testStorage) Store(_ context.Context, _ string, value []byte) error {
+	s.value = value
 	return nil
 }
 
-func TestRotateRetriesAfterErrorAndStopsCleanly(t *testing.T) {
-	storage := &flakySTEKStorage{lockErr: errors.New("transient lock error")}
-	p := &Provider{
-		logger:  zap.NewNop(),
-		storage: storage,
-		stekConfig: &caddytls.SessionTicketService{
-			RotationInterval: caddy.Duration(25 * time.Millisecond),
-			MaxKeys:          4,
-		},
-		timer: time.NewTimer(10 * time.Millisecond),
-		ctx:   caddy.Context{Context: context.Background()},
-	}
-
-	// First tick fails; rotation must reset the timer and succeed on the next tick.
-	storage.failLock.Store(true)
-	doneChan := make(chan struct{})
-	keysChan := make(chan [][32]byte)
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		p.rotate(doneChan, keysChan)
-	}()
-
-	time.Sleep(25 * time.Millisecond)
-	storage.failLock.Store(false)
-
-	select {
-	case keys := <-keysChan:
-		if len(keys) == 0 {
-			t.Fatal("expected rotated keys after transient error")
+func TestRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 12 * time.Hour
+		storage := new(testStorage)
+		p := &Provider{storage: storage, logger: zap.NewNop(), ctx: caddy.Context{Context: t.Context()}}
+		oldKeys, err := p.Initialize(&caddytls.SessionTicketService{RotationInterval: caddy.Duration(interval), MaxKeys: 4})
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(500 * time.Millisecond):
-		close(doneChan)
-		t.Fatal("rotate halted permanently after transient error")
-	}
+		done := make(chan struct{})
+		keysChan := p.Next(done)
 
-	// Second tick fails right before shutdown; closing doneChan must not deadlock on <-s.timer.C.
-	storage.failLock.Store(true)
-	time.Sleep(40 * time.Millisecond)
-	close(doneChan)
+		// if it fails, it must try again
+		storage.down.Store(true)
+		time.Sleep(interval + 30*time.Second)
+		select {
+		case <-keysChan:
+			t.Fatal("expected no new keys while the storage is down")
+		default:
+		}
+		storage.down.Store(false)
+		select {
+		case newKeys := <-keysChan:
+			if len(newKeys) != 2 || newKeys[1] != oldKeys[0] {
+				t.Errorf("expected a new key and the old one, got %d keys", len(newKeys))
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("expected another attempt after 1 minute")
+		}
 
-	select {
-	case <-exited:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("rotate deadlocked on doneChan after timer already fired")
-	}
-}
-
-func TestRotateExitsWhenKeysChanSendIsBlocked(t *testing.T) {
-	storage := &flakySTEKStorage{}
-	p := &Provider{
-		logger:  zap.NewNop(),
-		storage: storage,
-		stekConfig: &caddytls.SessionTicketService{
-			RotationInterval: caddy.Duration(time.Hour),
-			MaxKeys:          4,
-		},
-		timer: time.NewTimer(10 * time.Millisecond),
-		ctx:   caddy.Context{Context: context.Background()},
-	}
-
-	doneChan := make(chan struct{})
-	keysChan := make(chan [][32]byte) // unbuffered, no receiver
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		p.rotate(doneChan, keysChan)
-	}()
-
-	time.Sleep(30 * time.Millisecond)
-	close(doneChan)
-
-	select {
-	case <-exited:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("rotate leaked blocked on keysChan send after doneChan closed")
-	}
+		// it must also stop if nobody receives the next keys,
+		// or else the test fails with a deadlock
+		time.Sleep(interval + time.Second)
+		close(done)
+	})
 }

@@ -217,10 +217,8 @@ func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) 
 		case <-s.timer.C:
 			dstek, err := s.getSTEK()
 			if err != nil {
-				// TODO: improve this handling
-				s.logger.Error("loading STEK", zap.Error(err))
-				// timer channel is already drained; reset so rotation retries
-				s.timer.Reset(time.Duration(s.stekConfig.RotationInterval))
+				s.logger.Error("loading STEK, will retry in 1 minute", zap.Error(err))
+				s.timer.Reset(time.Minute)
 				continue
 			}
 
@@ -228,15 +226,12 @@ func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) 
 			select {
 			case keysChan <- dstek.Keys:
 			case <-doneChan:
-				s.timer.Stop()
 				return
 			}
 
-			// timer channel is already drained, so reset directly (see godoc)
 			s.timer.Reset(time.Until(dstek.NextRotation))
 
 		case <-doneChan:
-			// Go 1.23+ guarantees Stop prevents further sends on C without draining
 			s.timer.Stop()
 			return
 		}
