@@ -15,10 +15,8 @@
 package caddy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -140,14 +138,10 @@ func TestUnbufferDefaultLogger(t *testing.T) {
 		defaultLoggerMu.Unlock()
 	})
 
-	// Set up an observing logger to verify buffer flushing and post-unbuffer logging
-	buf := new(bytes.Buffer)
-	destCore := zapcore.NewCore(
-		zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()),
-		zapcore.AddSync(buf),
-		zapcore.InfoLevel,
-	)
-	destLogger := zap.New(destCore)
+	// Set up an observing logger to verify buffer flushing and post-unbuffer logging.
+	// Servers of other tests may still be shutting down and use it at the same time.
+	observed, logs := observer.New(zapcore.InfoLevel)
+	destLogger := zap.New(observed)
 
 	defaultLoggerMu.Lock()
 	defaultLogger = &defaultCustomLog{
@@ -168,8 +162,8 @@ func TestUnbufferDefaultLogger(t *testing.T) {
 	bufferedLogger.Info("early startup log message")
 
 	// Messages should not be written to destination yet while buffered
-	if buf.Len() > 0 {
-		t.Fatalf("expected destination buffer to be empty while buffered, got: %s", buf.String())
+	if logs.FilterMessage("early startup log message").Len() > 0 {
+		t.Fatalf("expected no message at the destination while buffered, got: %v", logs.All())
 	}
 
 	// 3. Unbuffer the default logger
@@ -181,14 +175,14 @@ func TestUnbufferDefaultLogger(t *testing.T) {
 	}
 
 	// Verify early buffered logs were flushed to destination logger
-	if !strings.Contains(buf.String(), "early startup log message") {
-		t.Fatalf("expected destination buffer to contain early startup log message, got: %s", buf.String())
+	if logs.FilterMessage("early startup log message").Len() != 1 {
+		t.Fatalf("expected the early startup log message at the destination, got: %v", logs.All())
 	}
 
 	// 4. Log after unbuffering: should go directly to destination logger, not swallowed
 	Log().Error("startup failed error")
-	if !strings.Contains(buf.String(), "startup failed error") {
-		t.Fatalf("expected destination buffer to contain error message, got: %s", buf.String())
+	if logs.FilterMessage("startup failed error").Len() != 1 {
+		t.Fatalf("expected the error message at the destination, got: %v", logs.All())
 	}
 
 	// 5. Calling UnbufferDefaultLogger again when not buffered should be a safe no-op
