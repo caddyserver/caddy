@@ -27,6 +27,7 @@ import (
 	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/interpreter"
 	"cel.dev/cel-go/interpreter/functions"
 	"cel.dev/cel-go/parser"
@@ -339,149 +340,93 @@ func celMatcherResult(match bool, err error) ref.Val {
 }
 
 // celMatcherStringListMacroExpander validates that the macro is called
-// with a variable number of string arguments (at least one).
+// with string arguments (at least one).
 //
-// The arguments are collected into a single list argument the following
-// function call returned: <funcName>(request, [args])
+// The arguments are collected into a single list argument in the returned
+// function call: <funcName>(req, [args])
 func celMatcherStringListMacroExpander(funcName string) cel.MacroFactory {
-	return func(eh cel.MacroExprFactory, target ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
-		matchArgs := []ast.Expr{}
+	return func(eh cel.MacroExprFactory, _ ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
 		if len(args) == 0 {
 			return nil, eh.NewError(0, "matcher requires at least one argument")
 		}
 		for _, arg := range args {
-			if CELMatcherStringArgs(arg) {
-				matchArgs = append(matchArgs, arg)
-			} else {
+			if !CELMatcherStringArgs(arg) {
 				return nil, eh.NewError(arg.ID(), "matcher arguments must be string constants")
 			}
 		}
-		return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, eh.NewList(matchArgs...))), nil
+		return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, eh.NewList(args...))), nil
 	}
 }
 
-// celMatcherStringMacroExpander validates that the macro is called a single
-// string argument.
+// celMatcherStringMacroExpander validates that the argument of the macro is
+// a string.
 //
-// The following function call is returned: <funcName>(request, arg)
-func celMatcherStringMacroExpander(funcName string) parser.MacroExpander {
-	return func(eh cel.MacroExprFactory, target ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
-		if len(args) != 1 {
-			return nil, eh.NewError(0, "matcher requires one argument")
+// The following function call is returned: <funcName>(req, arg)
+func celMatcherStringMacroExpander(funcName string) cel.MacroFactory {
+	return func(eh cel.MacroExprFactory, _ ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
+		if !CELMatcherStringArgs(args[0]) {
+			return nil, eh.NewError(args[0].ID(), "matcher argument must be a string literal")
 		}
-		if CELMatcherStringArgs(args[0]) {
-			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, args[0])), nil
-		}
-		return nil, eh.NewError(args[0].ID(), "matcher argument must be a string literal")
+		return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, args[0])), nil
 	}
 }
 
-// celMatcherJSONMacroExpander validates that the macro is called a single
-// map literal argument.
+// celMatcherJSONMacroExpander validates that the argument of the macro is a
+// map literal from strings to strings or lists of strings.
 //
-// The following function call is returned: <funcName>(request, arg)
-func celMatcherJSONMacroExpander(funcName string) parser.MacroExpander {
-	return func(eh cel.MacroExprFactory, target ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
-		if len(args) != 1 {
-			return nil, eh.NewError(0, "matcher requires a map literal argument")
-		}
+// The following function call is returned: <funcName>(req, arg)
+func celMatcherJSONMacroExpander(funcName string) cel.MacroFactory {
+	return func(eh cel.MacroExprFactory, _ ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
 		arg := args[0]
-
-		switch arg.Kind() {
-		case ast.StructKind:
+		if arg.Kind() == ast.StructKind {
 			return nil, eh.NewError(arg.ID(),
 				fmt.Sprintf("matcher input must be a map literal, not a %s", arg.AsStruct().TypeName()))
-		case ast.MapKind:
-			mapExpr := arg.AsMap()
-			for _, entry := range mapExpr.Entries() {
-				if entry == nil { // CEL has already reported an error for it
-					return nil, eh.NewError(arg.ID(), "invalid map entry")
-				}
-				isStringPlaceholder := CELMatcherStringArgs(entry.AsMapEntry().Key())
-				if !isStringPlaceholder {
-					return nil, eh.NewError(entry.ID(), "matcher map keys must be string literals")
-				}
-				isStringListPlaceholder := CELMatcherStringArgs(entry.AsMapEntry().Value()) ||
-					isCELStringListLiteral(entry.AsMapEntry().Value())
-				if !isStringListPlaceholder {
-					return nil, eh.NewError(entry.AsMapEntry().Value().ID(), "matcher map values must be string or list literals")
-				}
-			}
-			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, arg)), nil
-		case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.SelectKind:
-			// appeasing the linter :)
 		}
-
-		return nil, eh.NewError(arg.ID(), "matcher requires a map literal argument")
+		if arg.Kind() != ast.MapKind {
+			return nil, eh.NewError(arg.ID(), "matcher requires a map literal argument")
+		}
+		for _, entry := range arg.AsMap().Entries() {
+			if entry == nil { // CEL has already reported an error for it
+				return nil, eh.NewError(arg.ID(), "invalid map entry")
+			}
+			key, value := entry.AsMapEntry().Key(), entry.AsMapEntry().Value()
+			if !CELMatcherStringArgs(key) {
+				return nil, eh.NewError(entry.ID(), "matcher map keys must be string literals")
+			}
+			if !CELMatcherStringArgs(value) && !isCELStringListLiteral(value) {
+				return nil, eh.NewError(value.ID(), "matcher map values must be string or list literals")
+			}
+		}
+		return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, arg)), nil
 	}
 }
 
-// CELValueToMapStrList converts a CEL value to a map[string][]string
-//
-// Earlier validation stages should guarantee that the value has this type
-// at compile time, and that the runtime value type is map[string]any.
-// The reason for the slight difference in value type is that CEL allows for
-// map literals containing heterogeneous values, in this case string and list
-// of string.
+// CELValueToMapStrList converts a CEL map to a map[string][]string. Its values
+// can be strings or lists of strings.
 func CELValueToMapStrList(data ref.Val) (map[string][]string, error) {
-	// Prefer map[string]any, but newer cel-go versions may return map[any]any
-	mapStrType := reflect.TypeFor[map[string]any]()
-	mapStrRaw, err := data.ConvertToNative(mapStrType)
-	var mapStrIface map[string]any
-	if err != nil {
-		// Try map[any]any and convert keys to strings
-		mapAnyType := reflect.TypeFor[map[any]any]()
-		mapAnyRaw, err2 := data.ConvertToNative(mapAnyType)
-		if err2 != nil {
-			return nil, err
-		}
-		mapAnyIface := mapAnyRaw.(map[any]any)
-		mapStrIface = make(map[string]any, len(mapAnyIface))
-		for k, v := range mapAnyIface {
-			ks, ok := k.(string)
-			if !ok {
-				return nil, fmt.Errorf("unsupported map key type in header match: %T", k)
-			}
-			mapStrIface[ks] = v
-		}
-	} else {
-		mapStrIface = mapStrRaw.(map[string]any)
+	mapping, ok := data.(traits.Mapper)
+	if !ok {
+		return nil, fmt.Errorf("matcher input must be a map, not %s", data.Type().TypeName())
 	}
-	mapStrListStr := make(map[string][]string, len(mapStrIface))
-	for k, v := range mapStrIface {
-		switch val := v.(type) {
-		case string:
-			mapStrListStr[k] = []string{val}
-		case types.String:
-			mapStrListStr[k] = []string{string(val)}
-		case []string:
-			mapStrListStr[k] = val
-		case []ref.Val:
-			convVals := make([]string, len(val))
-			for i, elem := range val {
-				strVal, ok := elem.(types.String)
-				if !ok {
-					return nil, fmt.Errorf("unsupported value type in matcher input: %T", val)
-				}
-				convVals[i] = string(strVal)
-			}
-			mapStrListStr[k] = convVals
-		case []any:
-			convVals := make([]string, len(val))
-			for i, elem := range val {
-				switch e := elem.(type) {
-				case string:
-					convVals[i] = e
-				case types.String:
-					convVals[i] = string(e)
-				default:
-					return nil, fmt.Errorf("unsupported element type in matcher input list: %T", elem)
-				}
-			}
-			mapStrListStr[k] = convVals
-		default:
-			return nil, fmt.Errorf("unsupported value type in matcher input: %T", val)
+	mapStrList := make(map[string][]string)
+	for it := mapping.Iterator(); it.HasNext() == types.True; {
+		key := it.Next()
+		name, ok := key.Value().(string)
+		if !ok {
+			return nil, fmt.Errorf("unsupported map key type in matcher input: %s", key.Type().TypeName())
 		}
+		value := mapping.Get(key)
+		elems := []ref.Val{value}
+		if list, ok := value.(traits.Lister); ok {
+			elems = celListElements(list)
+		}
+		strs := make([]string, len(elems))
+		for i, elem := range elems {
+			if strs[i], ok = elem.Value().(string); !ok {
+				return nil, fmt.Errorf("unsupported value type in matcher input: %s", elem.Type().TypeName())
+			}
+		}
+		mapStrList[name] = strs
 	}
-	return mapStrListStr, nil
+	return mapStrList, nil
 }
