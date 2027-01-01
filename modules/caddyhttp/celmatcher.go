@@ -262,11 +262,11 @@ func (m *MatchExpression) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		// quoted string; commonly quotes are used in Caddyfile to
 		// define the expression
 		m.Expr = d.Val()
-
-		// use the named matcher's name, to fill regexp
-		// matchers names by default
-		m.Name = d.GetContextString(caddyfile.MatcherNameCtxKey)
 	}
+
+	// use the named matcher's name, to fill regexp
+	// matchers names by default
+	m.Name = d.GetContextString(caddyfile.MatcherNameCtxKey)
 
 	// a matcher set holds only one expression matcher
 	if d.Next() {
