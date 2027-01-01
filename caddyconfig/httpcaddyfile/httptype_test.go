@@ -639,3 +639,21 @@ func BenchmarkAdaptManySites(b *testing.B) {
 		})
 	}
 }
+
+func TestAmbiguousSites(t *testing.T) {
+	for i, tc := range []struct {
+		input   string
+		wantErr string
+	}{
+		{input: "a.com {\n}\nb.com, c.com {\n}"},
+		{input: "a.com, a.com {\n}"}, // in the same block
+		{input: "a.com {\n}\nhttp://a.com {\n}"},
+		{input: "a.com {\n\tbind 127.0.0.1\n}\na.com {\n\tbind 127.0.0.2\n}"},
+		{input: "a.com, b.com {\n}\nc.com, b.com {\n}", wantErr: "ambiguous site definition: b.com"},
+	} {
+		_, _, err := caddyfile.Adapter{ServerType: ServerType{}}.Adapt([]byte(tc.input), nil)
+		if got := fmt.Sprint(err); err != nil && got != tc.wantErr || err == nil && tc.wantErr != "" {
+			t.Errorf("Test %d: got error %q, want %q", i, got, tc.wantErr)
+		}
+	}
+}
