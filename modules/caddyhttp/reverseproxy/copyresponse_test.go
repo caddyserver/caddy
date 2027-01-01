@@ -152,7 +152,7 @@ func TestCopyResponseHeadersStripLeavesUpstreamHeader(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req = req.WithContext(context.WithValue(req.Context(), caddyhttp.ResponseCopyCtxKey, &caddyhttp.ResponseCopyContext{
-		Header: res.Header, CopiedHeaders: make(map[string]struct{}),
+		Header: res.Header,
 	}))
 	rec := httptest.NewRecorder()
 	err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
@@ -213,7 +213,7 @@ func TestCopyResponseHeadersStripsContentLength(t *testing.T) {
 					res.Header.Set("X-Upstream", "kept")
 					req := httptest.NewRequest(http.MethodGet, "/", nil)
 					req = req.WithContext(context.WithValue(req.Context(), caddyhttp.ResponseCopyCtxKey, &caddyhttp.ResponseCopyContext{
-						Header: res.Header, CopiedHeaders: make(map[string]struct{}),
+						Header: res.Header,
 					}))
 					rec := httptest.NewRecorder()
 					err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {

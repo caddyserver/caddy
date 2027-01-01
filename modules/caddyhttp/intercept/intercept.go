@@ -53,10 +53,9 @@ type Intercept struct {
 	// The first handler that matches the original response will
 	// be invoked. If the route writes no response, the original status
 	// and body are forwarded with the modified headers. Otherwise, the
-	// route owns the response. Inherited representation header values are
-	// discarded, including an unchanged prefix of appended values, even
-	// if a handler explicitly set the same value. Use
-	// copy_response_headers to explicitly retain those headers, or
+	// route owns the response, and representation headers (such as ETag and
+	// Content-Encoding) that it did not set are discarded, except
+	// Content-Type. Use copy_response_headers to retain those headers, or
 	// copy_response to forward the original body.
 	//
 	// Three new placeholders are available in this handler chain:
@@ -194,12 +193,11 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 
 	interceptedHeaders := w.Header().Clone()
 	routeHeaders := interceptedHeaders.Clone()
-	copiedHeaders := make(map[string]struct{})
 	writer := &responseWriter{
 		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
 		header:                routeHeaders,
 		intercepted:           interceptedHeaders,
-		copied:                copiedHeaders,
+		inherited:             maps.Clone(routeHeaders),
 	}
 	// A route's response middleware may buffer until its next handler returns.
 	// Restore trailers after the entire route has finished writing the body.
@@ -212,11 +210,7 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		Header:           interceptedHeaders,
 		StatusCode:       rec.Status(),
 		HeadersInherited: true,
-		CopiedHeaders:    copiedHeaders,
 		CopyResponse: func(rw http.ResponseWriter, _ *http.Request, status int) error {
-			for field := range interceptedHeaders {
-				copiedHeaders[http.CanonicalHeaderKey(field)] = struct{}{}
-			}
 			return writer.writeResponse(rw, status, buf)
 		},
 	}
@@ -244,7 +238,7 @@ type responseWriter struct {
 	*caddyhttp.ResponseWriterWrapper
 	header      http.Header
 	intercepted http.Header
-	copied      map[string]struct{}
+	inherited   http.Header // shares its slices with header, to detect reassignment
 	committed   bool
 	passthrough bool
 	trailers    http.Header
@@ -305,11 +299,9 @@ func (w *responseWriter) WriteHeader(status int) {
 		w.trailers = detachTrailers(w.header)
 	} else {
 		for _, field := range representationHeaders {
-			if _, copied := w.copied[field]; copied {
-				continue
-			}
-			// A nil or empty Content-Type suppresses net/http's sniffing.
-			if field == "Content-Type" && len(w.header[field]) == 0 {
+			// Handlers like file_server don't replace an existing Content-Type,
+			// so removing it here would make net/http sniff the body.
+			if field == "Content-Type" && slices.Equal(w.header[field], w.intercepted[field]) {
 				continue
 			}
 			w.removeInheritedHeader(field)
@@ -331,10 +323,15 @@ func (w *responseWriter) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
+// removeInheritedHeader removes the values of field that the route did not set.
+// A handler that sets a field, even to the same value, assigns a new slice.
 func (w *responseWriter) removeInheritedHeader(field string) {
 	cur, orig := w.header[field], w.intercepted[field]
 	if slices.Equal(cur, orig) {
-		delete(w.header, field)
+		// a stale length is never worth keeping, since net/http can compute it
+		if field == "Content-Length" || len(cur) == 0 || &cur[0] == &w.inherited[field][0] {
+			delete(w.header, field)
+		}
 	} else if len(orig) > 0 && len(cur) > len(orig) && slices.Equal(cur[:len(orig)], orig) {
 		w.header[field] = slices.Clone(cur[len(orig):])
 	}

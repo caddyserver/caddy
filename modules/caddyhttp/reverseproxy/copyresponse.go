@@ -176,10 +176,10 @@ func (h CopyResponseHeadersHandler) ServeHTTP(rw http.ResponseWriter, req *http.
 			}
 		}
 
-		copyContext.CopiedHeaders[field] = struct{}{}
-		// Intercept routes already have the original headers. Avoid duplicating
-		// them when explicitly retaining their inherited values.
+		// Intercept routes already have the original headers. Assign them
+		// again, which marks them as set by the route, instead of duplicating.
 		if copyContext.HeadersInherited && slices.Equal(rw.Header()[field], values) {
+			rw.Header()[field] = values
 			continue
 		}
 		for _, value := range values {

@@ -1319,7 +1319,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 				return nil
 			}
 			h := rw.Header()
-			ownHeaders := h.Clone()
+			ownHeaders := maps.Clone(h)
 			upstreamHeaders := http.Header(header).Clone()
 			stripHopByHopHeaders(upstreamHeaders)
 			copyHeader(h, upstreamHeaders)
@@ -1354,7 +1354,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// do the round-trip
 	start := time.Now()
-	res, err := h.roundTrip(req)
+	res, err := h.roundTrip(req) //nolint:bodyclose // closed after the handle_response routes, or by finalizeResponse
 	duration := time.Since(start)
 
 	// record that the round trip is done for the 1xx response handler
@@ -1469,9 +1469,8 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// see the original request rather than the proxy cloned request.
 		isFinalized := false
 		copyContext := &caddyhttp.ResponseCopyContext{
-			Header:        res.Header,
-			StatusCode:    res.StatusCode,
-			CopiedHeaders: make(map[string]struct{}),
+			Header:     res.Header,
+			StatusCode: res.StatusCode,
 			CopyResponse: func(w http.ResponseWriter, r *http.Request, status int) error {
 				res.StatusCode = status
 				isFinalized = true

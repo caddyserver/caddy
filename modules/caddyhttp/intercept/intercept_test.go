@@ -114,7 +114,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		"Etag": {`"old"`}, "Last-Modified": {"Mon, 01 Jan 2024 00:00:00 GMT"},
 		"Digest": {"old"}, "Content-Digest": {"old"}, "Repr-Digest": {"old"},
 	}
-	replacement := http.Header{"X-Policy": {"original policy"}, "X-Original": {"old"}}
+	replacement := http.Header{"X-Policy": {"original policy"}, "X-Original": {"old"}, "Content-Type": {"application/example"}}
 	withHeaders := func(base http.Header, edits func(http.Header)) http.Header {
 		h := base.Clone()
 		edits(h)
@@ -218,9 +218,14 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		{name: "status only 200", body: originalBody, route: statusOnly(200), wantStatuses: []int{200}, wantHeaders: replacement},
 		{name: "replacement body", body: originalBody, route: func(w http.ResponseWriter, r *http.Request) error {
 			editHeaders(w.Header())
-			w.Header().Set("ETag", `"old"`) // same-value assignment is inherited
+			w.Header().Set("ETag", `"old"`) // same value, but set by the route
+			w.Header().Set("Content-Encoding", "gzip")
 			return writeBody(w, r)
-		}, wantStatuses: []int{200}, wantBody: replacementBody, wantHeaders: withHeaders(replacement, editHeaders)},
+		}, wantStatuses: []int{200}, wantBody: replacementBody, wantHeaders: withHeaders(replacement, func(h http.Header) {
+			editHeaders(h)
+			h.Set("ETag", `"old"`)
+			h.Set("Content-Encoding", "gzip")
+		})},
 		{name: "second proxy appends representation headers", body: originalBody, route: func(w http.ResponseWriter, r *http.Request) error {
 			// Model reverse_proxy's append of the second upstream response headers.
 			w.Header().Add("Content-Length", "14")

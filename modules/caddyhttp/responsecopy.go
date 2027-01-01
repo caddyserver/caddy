@@ -21,9 +21,13 @@ import (
 )
 
 // ResponseCopyCtxKey is the request context key for the active handle_response route.
+//
+// EXPERIMENTAL: Subject to change or removal.
 const ResponseCopyCtxKey caddy.CtxKey = "http_response_copy_context"
 
 // ResponseCopyContext provides the original response to copy_response handlers.
+//
+// EXPERIMENTAL: Subject to change or removal.
 type ResponseCopyContext struct {
 	Header       http.Header
 	StatusCode   int
@@ -31,6 +35,4 @@ type ResponseCopyContext struct {
 
 	// HeadersInherited indicates that the route begins with the original headers.
 	HeadersInherited bool
-	// CopiedHeaders records the canonical names of explicitly copied headers.
-	CopiedHeaders map[string]struct{}
 }
