@@ -23,6 +23,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -518,6 +519,13 @@ func (app *App) Start() error {
 		// this TLS config is used by the std lib to choose the actual TLS config for connections
 		// by looking through the connection policies to find the first one that matches
 		tlsCfg := srv.TLSConnPolicies.TLSConfig(app.ctx)
+		srv.RegisterConnState(srv.trackNewConns)
+		srv.RegisterConnContext(func(ctx context.Context, conn net.Conn) context.Context {
+			if !reflect.ValueOf(conn).Comparable() {
+				return ctx
+			}
+			return context.WithValue(ctx, newConnCtxKey{}, conn)
+		})
 		srv.configureServer(srv.server)
 
 		for lnIndex, lnAddr := range srv.Listen {
@@ -609,10 +617,14 @@ func (app *App) Start() error {
 						zap.Bool("tls", useTLS),
 						zap.Bool("http3", srv.h3server != nil))
 
+					// stopServer closes it before the HTTP server does
+					ln = onceCloseListener{ln, sync.OnceValue(ln.Close)}
 					srv.listeners = append(srv.listeners, ln)
 
-					//nolint:errcheck
-					go srv.server.Serve(ln)
+					srv.acceptLoops.Go(func() {
+						//nolint:errcheck
+						srv.server.Serve(ln)
+					})
 				}
 
 				if h2ok && !useTLS {
@@ -774,12 +786,19 @@ func (app *App) stop(exiting bool) error {
 	// these will run in goroutines
 	stopServer := func(server *Server) {
 		defer finishedShutdown.Done()
-		startedShutdown.Done()
 
 		// possible if server failed to Start
 		if server.server == nil {
+			startedShutdown.Done()
 			return
 		}
+
+		// Shutdown closes connections without an answer if their first
+		// request arrives after it was called, so call it only once all
+		// the connections that we have accepted have sent a request
+		server.stopAccepting(ctx)
+		startedShutdown.Done()
+		server.waitForNewConns(ctx)
 
 		if err := server.server.Shutdown(ctx); err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(err, context.DeadlineExceeded) {
@@ -958,6 +977,14 @@ const (
 	defaultReadIdleTimeout  = caddy.Duration(time.Minute)
 	defaultWriteIdleTimeout = caddy.Duration(time.Minute)
 )
+
+// onceCloseListener is a listener that can be closed more than once.
+type onceCloseListener struct {
+	net.Listener
+	close func() error
+}
+
+func (l onceCloseListener) Close() error { return l.close() }
 
 // Reloads outlive their app, so termination must track shutdowns across configurations.
 var pendingServerShutdowns sync.Map
