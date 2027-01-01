@@ -15,6 +15,7 @@
 package httpcaddyfile
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -186,8 +187,11 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 		tag, ok := tlsCertTags[certFilename]
 		if !ok {
 			// haven't seen this cert file yet, let's give it a tag
-			// and add a loader for it
-			tag = fmt.Sprintf("cert%d", len(tlsCertTags))
+			// and add a loader for it; the tag must not depend on the order
+			// of certs in the config, because cached certs keep their old
+			// tags across reloads (see #8530); the filename is hashed since
+			// it may have placeholders, which are only replaced in the loader
+			tag = fmt.Sprintf("cert_%x", sha256.Sum256([]byte(certFilename)))[:21]
 			fileLoader = append(fileLoader, caddytls.CertKeyFilePair{
 				Certificate: certFilename,
 				Key:         keyFilename,

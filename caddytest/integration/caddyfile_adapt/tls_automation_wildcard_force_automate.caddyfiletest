@@ -144,7 +144,7 @@ shadowed.example.com {
 							},
 							"certificate_selection": {
 								"any_tag": [
-									"cert0"
+									"cert_83fe6a38951205bb"
 								]
 							}
 						},
@@ -164,7 +164,7 @@ shadowed.example.com {
 						"certificate": "cert.pem",
 						"key": "key.pem",
 						"tags": [
-							"cert0"
+							"cert_83fe6a38951205bb"
 						]
 					}
 				]

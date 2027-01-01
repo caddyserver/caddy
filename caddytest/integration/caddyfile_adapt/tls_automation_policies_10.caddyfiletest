@@ -30,7 +30,7 @@ https://, example.com {
 						{
 							"certificate_selection": {
 								"any_tag": [
-									"cert0"
+									"cert_c2c4cf0cb9648ee4"
 								]
 							}
 						}
@@ -48,7 +48,7 @@ https://, example.com {
 						"certificate": "test.crt",
 						"key": "test.key",
 						"tags": [
-							"cert0"
+							"cert_c2c4cf0cb9648ee4"
 						]
 					}
 				]
