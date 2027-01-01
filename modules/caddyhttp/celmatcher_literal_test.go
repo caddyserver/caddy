@@ -199,7 +199,7 @@ func TestCELMatcherPluginRuntimeLiterals(t *testing.T) {
 		cel.Variable(CELRequestVarName, httpRequestCELType),
 		cel.Function(CELPlaceholderFuncName,
 			cel.Overload("ph_test", []*cel.Type{httpRequestCELType, cel.StringType}, cel.AnyType),
-			cel.SingletonBinaryBinding(MatchExpression{ta: celTypeAdapter{}}.caddyPlaceholderFunc)))
+			cel.SingletonBinaryBinding(caddyPlaceholderFunc)))
 	if err != nil {
 		t.Fatal(err)
 	}

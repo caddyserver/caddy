@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"cel.dev/cel-go/cel"
@@ -74,7 +75,6 @@ type MatchExpression struct {
 	expandedExpr string
 	placeholders []string
 	prg          cel.Program
-	ta           types.Adapter
 
 	log *zap.Logger
 }
@@ -133,9 +133,6 @@ func (m *MatchExpression) Provision(ctx caddy.Context) error {
 	// placeholder, so that it can be used as an input to other CEL functions
 	m.expandedExpr = escapedPlaceholderRegexp.ReplaceAllString(m.expandedExpr, escapedPlaceholderExpansion)
 
-	// our type adapter expands CEL's standard type support
-	m.ta = celTypeAdapter{}
-
 	// initialize the CEL libraries from the Matcher implementations which
 	// have been configured to support CEL.
 	matcherLibProducers := []CELLibraryProducer{}
@@ -165,20 +162,11 @@ func (m *MatchExpression) Provision(ctx caddy.Context) error {
 	matcherLib := cel.Lib(NewMatcherCELLibrary(matcherEnvOpts, matcherProgramOpts))
 
 	// create the CEL environment
-	env, err := cel.NewEnv(
-		cel.Function(CELPlaceholderFuncName, cel.SingletonBinaryBinding(m.caddyPlaceholderFunc), cel.Overload(
-			CELPlaceholderFuncName+"_httpRequest_string",
-			[]*cel.Type{httpRequestObjectType, cel.StringType},
-			cel.AnyType,
-		)),
-		cel.Variable(CELRequestVarName, httpRequestObjectType),
-		cel.CustomTypeAdapter(m.ta),
-		ext.Strings(),
-		ext.Bindings(),
-		ext.Lists(),
-		ext.Math(),
-		matcherLib,
-	)
+	baseEnv, err := celBaseEnv()
+	if err != nil {
+		return fmt.Errorf("setting up base CEL environment: %v", err)
+	}
+	env, err := baseEnv.Extend(matcherLib)
 	if err != nil {
 		return fmt.Errorf("setting up CEL environment: %v", err)
 	}
@@ -204,6 +192,25 @@ func (m *MatchExpression) Provision(ctx caddy.Context) error {
 	}
 	return nil
 }
+
+// celBaseEnv returns the part of the CEL environment that is the same for all
+// expressions, which is most of it. Extending it is a lot faster than creating
+// it again for each expression.
+var celBaseEnv = sync.OnceValues(func() (*cel.Env, error) {
+	return cel.NewEnv(
+		cel.Function(CELPlaceholderFuncName, cel.SingletonBinaryBinding(caddyPlaceholderFunc), cel.Overload(
+			CELPlaceholderFuncName+"_httpRequest_string",
+			[]*cel.Type{httpRequestObjectType, cel.StringType},
+			cel.AnyType,
+		)),
+		cel.Variable(CELRequestVarName, httpRequestObjectType),
+		cel.CustomTypeAdapter(celTypeAdapter{}),
+		ext.Strings(),
+		ext.Bindings(),
+		ext.Lists(),
+		ext.Math(),
+	)
+})
 
 // Placeholders returns the names of the placeholders the provisioned
 // expression reads. A name that is only known at evaluation time is
@@ -272,7 +279,7 @@ func (m *MatchExpression) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // caddyPlaceholderFunc implements the custom CEL function that accesses the
 // Replacer on a request and gets values from it.
-func (m MatchExpression) caddyPlaceholderFunc(lhs, rhs ref.Val) ref.Val {
+func caddyPlaceholderFunc(lhs, rhs ref.Val) ref.Val {
 	celReq, ok := lhs.(celHTTPRequest)
 	if !ok {
 		return types.NewErr(
@@ -293,7 +300,7 @@ func (m MatchExpression) caddyPlaceholderFunc(lhs, rhs ref.Val) ref.Val {
 	repl := celReq.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 	val, _ := repl.Get(string(phStr))
 
-	return m.ta.NativeToValue(val)
+	return celTypeAdapter{}.NativeToValue(val)
 }
 
 // httpRequestCELType is the type representation of a native HTTP request.
