@@ -337,9 +337,11 @@ func (r *IdleTimeoutReader) extend() {
 	if !r.reading || r.armed != deadlineIdle || r.finished || r.unsupported || r.Deadline.MinRate > 0 {
 		return
 	}
-	// setting a deadline has a cost, so don't do it for every
-	// write if it only makes an insignificant difference
-	if time.Until(r.installed) > r.Deadline.Timeout-r.Deadline.Timeout/8 {
+	// setting a deadline has a cost, so don't do it for every write if
+	// it only makes an insignificant difference; an expired deadline is
+	// kept, since the read is about to fail with it
+	left := time.Until(r.installed)
+	if left <= 0 || left > r.Deadline.Timeout-r.Deadline.Timeout/8 {
 		return
 	}
 	r.setDeadlineLocked("could not extend read deadline")
@@ -673,7 +675,7 @@ func (w *IdleTimeoutWriter) FlushError() error {
 // lets the reader know when the client receives the response, in which case
 // it is not considered to be idle even if it sends nothing.
 func (r *IdleTimeoutReader) WrapResponseWriter(w http.ResponseWriter) http.ResponseWriter {
-	return &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: w}, reader: r}
+	return &readDeadlineWriter{ResponseWriter: w, reader: r}
 }
 
 // readDeadlineWriter routes read deadlines set by handlers through

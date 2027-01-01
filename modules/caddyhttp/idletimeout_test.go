@@ -1458,7 +1458,7 @@ func TestIdleTimeoutReader_HandlerDeadline(t *testing.T) {
 		}
 
 		// handlers usually reach the reader through other wrappers
-		w := &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: rec}, reader: r}
+		w := &readDeadlineWriter{ResponseWriter: rec, reader: r}
 		ctrl := http.NewResponseController(&ResponseWriterWrapper{ResponseWriter: w})
 		for _, d := range tc.deadlines {
 			require.NoError(t, ctrl.SetReadDeadline(d))
@@ -1733,7 +1733,7 @@ func TestIdleTimeoutReaderExtendedByResponse(t *testing.T) {
 					ClearBetweenReads: r.ProtoMajor == 2,
 				}
 				defer reader.HandlerDone()
-				w = &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: w}, reader: reader}
+				w = &readDeadlineWriter{ResponseWriter: w, reader: reader}
 				ctrl := http.NewResponseController(w)
 				_ = ctrl.EnableFullDuplex()
 
@@ -1822,7 +1822,7 @@ func TestIdleTimeoutReaderExtendKeepsCeilings(t *testing.T) {
 		}
 		before := len(rec.snapshot())
 
-		w := &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: rec}, reader: r}
+		w := &readDeadlineWriter{ResponseWriter: rec, reader: r}
 		_, err := io.WriteString(w, "data")
 		require.NoError(t, err)
 
@@ -1834,4 +1834,31 @@ func TestIdleTimeoutReaderExtendKeepsCeilings(t *testing.T) {
 			<-readDone
 		}
 	}
+}
+
+// An expired deadline must stay expired: the read is about to fail with
+// it, and HTTP/1 relies on it to bound the drain of the body.
+func TestIdleTimeoutReaderExtendKeepsExpiredDeadline(t *testing.T) {
+	rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	body := &blockingReadCloser{started: make(chan struct{}), release: make(chan struct{})}
+	r := &IdleTimeoutReader{
+		ReadCloser: body,
+		Ctrl:       http.NewResponseController(rec),
+		Deadline:   IdleDeadline{Timeout: time.Millisecond},
+		Logger:     zap.NewNop(),
+	}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = r.Read(make([]byte, 1))
+	}()
+	<-body.started
+	time.Sleep(10 * time.Millisecond)
+
+	_, err := io.WriteString(r.WrapResponseWriter(rec), "data")
+	require.NoError(t, err)
+	assert.Len(t, rec.snapshot(), 1)
+
+	close(body.release)
+	<-readDone
 }
