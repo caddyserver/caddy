@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pires/go-proxyproto"
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -500,5 +503,54 @@ func TestHTTPTransport_DialContext_ProxyProtocolDestinationAddr(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Cleanup runs as soon as the config changes, but active requests still need their
+// HTTP/3 connection, which is only closed once the server is done with all of them.
+func TestHTTPTransportH3CleanupKeepsActiveRequests(t *testing.T) {
+	certs := httptest.NewTLSServer(nil)
+	defer certs.Close()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	release := make(chan struct{})
+	h3 := &http3.Server{
+		TLSConfig: http3.ConfigureTLSConfig(certs.TLS),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "before ")
+			_ = http.NewResponseController(w).Flush()
+			<-release
+			_, _ = io.WriteString(w, "after")
+		}),
+	}
+	defer h3.Close()
+	go func() { _ = h3.Serve(pc) }()
+
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.WithValue(context.Background(), caddyhttp.ServerCtxKey, new(caddyhttp.Server))})
+	defer cancel()
+	h := &HTTPTransport{Versions: []string{"3"}, TLS: &TLSConfig{InsecureSkipVerify: true}}
+	if err := h.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer h.closeH3()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+pc.LocalAddr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := h.h3Transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if err := h.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "before after" {
+		t.Errorf("got %q, error: %v", body, err)
 	}
 }

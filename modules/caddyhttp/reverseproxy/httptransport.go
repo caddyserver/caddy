@@ -165,6 +165,7 @@ type HTTPTransport struct {
 	proxyFunc func(*http.Request) (*url.URL, error)
 
 	h3Transport   *http3.Transport // TODO: EXPERIMENTAL (May 2024)
+	closeOnStop   bool             // whether h3Transport is closed once the server has stopped
 	quicTransport *quic.Transport  // used by h3Transport if sni placeholder is used, otherwise nil
 }
 
@@ -201,6 +202,13 @@ func (h *HTTPTransport) Provision(ctx caddy.Context) error {
 		return err
 	}
 	h.Transport = rt
+
+	if h.h3Transport != nil {
+		if server, ok := ctx.Value(caddyhttp.ServerCtxKey).(*caddyhttp.Server); ok {
+			h.closeOnStop = true
+			server.RegisterOnStop(func(context.Context) error { return h.closeH3() })
+		}
+	}
 
 	return nil
 }
@@ -754,17 +762,24 @@ func (h HTTPTransport) Cleanup() error {
 		return nil
 	}
 	h.Transport.CloseIdleConnections()
-	// h3 related cleanup, errors are ignored as nothing can be done.
-	// TODO: log these errors if any
 	if h.h3Transport != nil {
 		h.h3Transport.CloseIdleConnections()
-		_ = h.h3Transport.Close()
-		if h.quicTransport != nil {
-			_ = h.quicTransport.Close()
-			_ = h.quicTransport.Conn.Close()
+		if !h.closeOnStop {
+			// TODO: log the error if any
+			_ = h.closeH3()
 		}
 	}
 	return nil
+}
+
+// closeH3 closes all HTTP/3 connections, including those with active requests.
+func (h HTTPTransport) closeH3() error {
+	err := h.h3Transport.Close()
+	if h.quicTransport != nil {
+		_ = h.quicTransport.Close()
+		_ = h.quicTransport.Conn.Close()
+	}
+	return err
 }
 
 // TLSConfig holds configuration related to the TLS configuration for the

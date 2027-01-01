@@ -134,6 +134,53 @@ func TestStopForceClosesConnectionsAfterGracePeriod(t *testing.T) {
 	}
 }
 
+// Stop hooks release what handlers use, so they must not run while any handler
+// does, even if its connection was closed at the end of the grace period.
+func TestStopHooksRunAfterHandlers(t *testing.T) {
+	for _, grace := range []time.Duration{0, 10 * time.Millisecond} {
+		t.Run(fmt.Sprintf("grace=%s", grace), func(t *testing.T) {
+			release := make(chan struct{})
+			srv := new(Server)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				srv.activeRequests.Add(1)
+				defer srv.activeRequests.Add(-1)
+				_ = http.NewResponseController(w).Flush()
+				<-release
+			}))
+			defer ts.Close()
+			srv.server = ts.Config
+			hook := make(chan error, 1)
+			srv.RegisterOnStop(func(ctx context.Context) error {
+				hook <- ctx.Err()
+				return nil
+			})
+
+			resp, err := http.Get(ts.URL)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			app := &App{Servers: map[string]*Server{"srv": srv}, GracePeriod: caddy.Duration(grace), logger: zap.NewNop()}
+			require.NoError(t, app.stop(false))
+			if grace > 0 {
+				_, err = io.ReadAll(resp.Body)
+				require.Error(t, err, "the connection was not closed")
+			}
+
+			select {
+			case <-hook:
+				t.Error("stop hook ran before the handler was done")
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(release)
+			select {
+			case err := <-hook:
+				require.NoError(t, err, "stop hook got an expired context")
+			case <-time.After(10 * time.Second):
+				t.Error("stop hook did not run")
+			}
+		})
+	}
+}
+
 func appWithPendingResponse(t *testing.T, http2 bool) (*App, *http.Response, func()) {
 	t.Helper()
 

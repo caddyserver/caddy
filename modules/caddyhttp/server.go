@@ -456,6 +456,8 @@ type Server struct {
 	acceptLoops sync.WaitGroup
 	newConns    sync.Map // when connections without a request so far were accepted (net.Conn -> time.Time)
 	stopping    atomic.Bool
+
+	activeRequests atomic.Int64
 }
 
 // aliasPrefixRule pairs a canonical allowed prefix (underscore- or
@@ -605,6 +607,8 @@ var (
 
 // ServeHTTP is the entry point for all HTTP requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.activeRequests.Add(1)
+	defer s.activeRequests.Add(-1)
 	s.newConns.Delete(r.Context().Value(newConnCtxKey{}))
 	if r.ProtoMajor == 2 && s.stopping.Load() {
 		// net/http sends a GOAWAY frame for this, so that
@@ -1376,6 +1380,10 @@ func (s *Server) RegisterOnShutdown(f func()) {
 }
 
 // RegisterOnStop registers f to be invoked after the server has shut down completely.
+// Then, no more requests use the config. So handlers can release resources here which
+// active requests still need, since Cleanup is called right away when the config changes.
+// Unless the process is exiting, f runs in the background, even for [caddy.Stop].
+// The server is in the context of Provision, with ServerCtxKey.
 //
 // EXPERIMENTAL: Subject to change or removal.
 func (s *Server) RegisterOnStop(f func(context.Context) error) {

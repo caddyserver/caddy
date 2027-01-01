@@ -882,6 +882,7 @@ func (app *App) stop(exiting bool) error {
 	pendingServerShutdowns.Store(shutdownDone, struct{}{})
 	go func() {
 		finishedShutdown.Wait()
+		app.afterShutdown(exiting)
 		close(shutdownDone)
 		pendingServerShutdowns.Delete(shutdownDone)
 	}()
@@ -898,7 +899,7 @@ func (app *App) stop(exiting bool) error {
 	// reloads with long grace periods for a sustained length of time
 	// may deplete resources)
 	if exiting {
-		finishedShutdown.Wait()
+		<-shutdownDone
 
 		// Responses from earlier configurations must finish before the process exits.
 		pendingServerShutdowns.Range(func(done, _ any) bool {
@@ -912,15 +913,6 @@ func (app *App) stop(exiting bool) error {
 		})
 	}
 
-	// run stop callbacks now that the server shutdowns are complete
-	for name, s := range app.Servers {
-		for _, stopHook := range s.onStopFuncs {
-			if err := stopHook(ctx); err != nil {
-				app.logger.Error("server stop hook", zap.String("server", name), zap.Error(err))
-			}
-		}
-	}
-
 	// flush and shut down the OTLP metrics exporter (if configured) so any
 	// last data point reaches the collector before the process exits
 	if err := app.Metrics.shutdown(ctx); err != nil {
@@ -929,6 +921,34 @@ func (app *App) stop(exiting bool) error {
 
 	app.stopped = true
 	return nil
+}
+
+// afterShutdown runs the stop hooks once the servers are done with all requests.
+func (app *App) afterShutdown(exiting bool) {
+	// the servers don't wait for handlers of upgraded connections, or those that
+	// are still running after the grace period; when exiting, there's no point in
+	// waiting, and upgraded connections may only be closed after this app has stopped
+	for _, s := range app.Servers {
+		for s.activeRequests.Load() > 0 && !exiting && !caddy.Exiting() {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	ctx := context.Background()
+	if app.GracePeriod > 0 {
+		// the one for requests may have ended already, so they get their own
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(app.GracePeriod))
+		defer cancel()
+	}
+
+	for name, s := range app.Servers {
+		for _, stopHook := range s.onStopFuncs {
+			if err := stopHook(ctx); err != nil {
+				app.logger.Error("server stop hook", zap.String("server", name), zap.Error(err))
+			}
+		}
+	}
 }
 
 // Cleanup will close remaining listeners if they still remain
