@@ -502,17 +502,4 @@ func orderedMatcherNames(matcherSet map[string]any) []string {
 	})
 }
 
-// TODO: Is this used?
-func (ms MatcherSets) String() string {
-	var result strings.Builder
-	result.WriteByte('[')
-	for _, matcherSet := range ms {
-		for _, matcher := range matcherSet {
-			fmt.Fprintf(&result, " %#v", matcher)
-		}
-	}
-	result.WriteByte(']')
-	return result.String()
-}
-
 var routeGroupCtxKey = caddy.CtxKey("route_group")
