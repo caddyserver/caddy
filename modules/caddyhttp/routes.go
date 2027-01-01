@@ -15,8 +15,10 @@
 package caddyhttp
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -40,6 +42,10 @@ type Route struct {
 	// route for a request (essentially the "if" statement
 	// of this route). Each matcher set is OR'ed, but matchers
 	// within a set are AND'ed together.
+	//
+	// The matchers within a set are evaluated in a fixed order:
+	// header_regexp, path_regexp, url_pattern, vars_regexp, then
+	// all others alphabetically, then not, expression, and file.
 	MatcherSetsRaw RawMatcherSets `json:"match,omitempty" caddy:"namespace=http.matchers"`
 
 	// The list of handlers for this route. Upon matching a request, they are chained
@@ -441,10 +447,12 @@ func (ms MatcherSets) AnyMatchWithError(req *http.Request) (bool, error) {
 }
 
 // FromInterface fills ms from an 'any' value obtained from LoadModule.
+// The matchers of each set are sorted, see matcherOrder.
 func (ms *MatcherSets) FromInterface(matcherSets any) error {
 	for _, matcherSetIfaces := range matcherSets.([]map[string]any) {
 		var matcherSet MatcherSet
-		for _, matcher := range matcherSetIfaces {
+		for _, name := range orderedMatcherNames(matcherSetIfaces) {
+			matcher := matcherSetIfaces[name]
 			if m, ok := matcher.(RequestMatcherWithError); ok {
 				matcherSet = append(matcherSet, m)
 				continue
@@ -460,17 +468,38 @@ func (ms *MatcherSets) FromInterface(matcherSets any) error {
 	return nil
 }
 
-// TODO: Is this used?
-func (ms MatcherSets) String() string {
-	var result strings.Builder
-	result.WriteByte('[')
-	for _, matcherSet := range ms {
-		for _, matcher := range matcherSet {
-			fmt.Fprintf(&result, " %#v", matcher)
-		}
-	}
-	result.WriteByte(']')
-	return result.String()
+// matcherOrder is the position of matchers in a matcher set, relative to
+// matchers which aren't listed (those have position 0). A set is a JSON
+// object, so it has no order of its own, and iterating over it as a map
+// would evaluate its matchers in a random order. This order is documented,
+// so that for example a file matcher can use the captures of a path_regexp
+// matcher in the same set.
+var matcherOrder = map[string]int{
+	// these set placeholders from the request...
+	"path_regexp":   -2,
+	"header_regexp": -2,
+	"url_pattern":   -2,
+	// ...and this one may also use them to select the variable
+	"vars_regexp": -1,
+
+	// these may use the placeholders set above, and may return an error,
+	// so the matchers above get to rule out the request first
+	"not":        1,
+	"expression": 2,
+
+	// also accesses the file system
+	"file": 3,
+}
+
+// orderedMatcherNames returns the names of the matchers in the set
+// in the order in which they should be evaluated.
+func orderedMatcherNames(matcherSet map[string]any) []string {
+	return slices.SortedFunc(maps.Keys(matcherSet), func(a, b string) int {
+		return cmp.Or(
+			cmp.Compare(matcherOrder[a], matcherOrder[b]),
+			strings.Compare(a, b),
+		)
+	})
 }
 
 var routeGroupCtxKey = caddy.CtxKey("route_group")
