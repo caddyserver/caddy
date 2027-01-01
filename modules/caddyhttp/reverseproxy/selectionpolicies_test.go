@@ -585,6 +585,182 @@ func TestFirstPolicy(t *testing.T) {
 	}
 }
 
+func TestHashSelection(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	req := httptest.NewRequest(http.MethodGet, "/test/100000?shard=1", nil)
+	req = caddyhttp.PrepareRequest(req, caddy.NewReplacer(), nil, nil)
+	matcher := caddyhttp.MatchPathRE{MatchRegexp: caddyhttp.MatchRegexp{
+		Name: "sub", Pattern: `^/test/(\d+)$`,
+	}}
+	if err := matcher.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !matcher.Match(req) {
+		t.Fatal("expected path_regexp to match request")
+	}
+
+	pool := testPool()
+	for _, tc := range []struct {
+		name  string
+		value string
+		key   string
+	}{
+		{name: "path", value: "{http.request.uri.path}", key: "/test/100000"},
+		{name: "regexp capture", value: "{http.regexp.sub.1}", key: "100000"},
+		{name: "multiple placeholders", value: "{http.regexp.sub.1}-{http.request.uri.query.shard}", key: "100000-1"},
+		{name: "partially missing", value: "{http.regexp.sub.1}{http.request.header.X-Missing}", key: "100000"},
+		{name: "literal", value: "100000", key: "100000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := HashSelection{
+				Value:       tc.value,
+				FallbackRaw: caddyconfig.JSONModuleObject(CookieHashSelection{}, "policy", "cookie", nil),
+			}
+			if err := policy.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			if got, want := policy.Select(pool, req, w), hostByHashing(pool, tc.key); got != want {
+				t.Errorf("got upstream %v, want %v for hash key %q", got, want, tc.key)
+			}
+			if cookies := w.Result().Cookies(); len(cookies) != 0 {
+				t.Errorf("unexpected fallback cookies: %v", cookies)
+			}
+		})
+	}
+}
+
+func TestHashSelectionFallback(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	emptyReplacer := caddy.NewReplacer()
+	emptyReplacer.Set("empty", "")
+	for _, tc := range []struct {
+		name     string
+		value    string
+		replacer any
+	}{
+		{name: "missing placeholder", value: "{missing}", replacer: caddy.NewReplacer()},
+		{name: "empty placeholder", value: "{empty}", replacer: emptyReplacer},
+		{name: "no replacer", value: "literal"},
+		{name: "wrong replacer type", value: "literal", replacer: "invalid"},
+		{name: "nil replacer", value: "literal", replacer: (*caddy.Replacer)(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := HashSelection{
+				Value: tc.value,
+				FallbackRaw: caddyconfig.JSONModuleObject(CookieHashSelection{
+					FallbackRaw: caddyconfig.JSONModuleObject(FirstSelection{}, "policy", "first", nil),
+				}, "policy", "cookie", nil),
+			}
+			if err := policy.Provision(ctx); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/test", nil)
+			if tc.replacer != nil {
+				req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, tc.replacer))
+			}
+			pool := testPool()
+			w := httptest.NewRecorder()
+			if got := policy.Select(pool, req, w); got != pool[0] {
+				t.Errorf("got upstream %v, want fallback upstream %v", got, pool[0])
+			}
+			if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].Name != "lb" {
+				t.Errorf("expected fallback to set an lb cookie, got %v", cookies)
+			}
+		})
+	}
+}
+
+func TestHashSelectionAvailability(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	policy := HashSelection{Value: "{http.request.uri.path}"}
+	if err := policy.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool := testPool()
+	req := caddyhttp.PrepareRequest(httptest.NewRequest(http.MethodGet, "/test", nil), caddy.NewReplacer(), nil, nil)
+	for _, tc := range []struct {
+		name    string
+		healthy [3]bool
+		want    *Upstream
+	}{
+		{name: "all healthy", healthy: [3]bool{true, true, true}, want: pool[2]},
+		{name: "preferred upstream down", healthy: [3]bool{true, true, false}, want: pool[0]},
+		{name: "only one available", healthy: [3]bool{false, true, false}, want: pool[1]},
+		{name: "all down", healthy: [3]bool{false, false, false}},
+		{name: "recovered", healthy: [3]bool{true, true, true}, want: pool[2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i, healthy := range tc.healthy {
+				pool[i].setHealthy(healthy)
+			}
+			for range 3 {
+				if got := policy.Select(pool, req, nil); got != tc.want {
+					t.Fatalf("got upstream %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestHashSelectionProvision(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	var policy HashSelection
+	if err := policy.Provision(ctx); err == nil || err.Error() != "hash value is required" {
+		t.Fatalf("expected missing value error, got %v", err)
+	}
+	policy.Value = "{unknown.placeholder}"
+	if err := policy.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := policy.fallback.(*RandomSelection); !ok {
+		t.Errorf("expected default random fallback, got %T", policy.fallback)
+	}
+}
+
+func TestHashSelectionUnmarshalCaddyfile(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		input        string
+		wantValue    string
+		wantFallback string
+		wantErr      string
+	}{
+		{name: "value", input: `hash {path}`, wantValue: "{path}"},
+		{name: "fallback", input: "hash \"{path} {host}\" {\n\tfallback first\n}", wantValue: "{path} {host}", wantFallback: `{"policy":"first"}`},
+		{name: "missing value", input: "hash", wantErr: "wrong argument count"},
+		{name: "extra argument", input: "hash {path} extra", wantErr: "wrong argument count"},
+		{name: "missing fallback policy", input: "hash {path} {\n\tfallback\n}", wantErr: "wrong argument count"},
+		{name: "duplicate fallback", input: "hash {path} {\n\tfallback first\n\tfallback random\n}", wantErr: "fallback selection policy already specified"},
+		{name: "unknown option", input: "hash {path} {\n\tunknown\n}", wantErr: "unrecognized option 'unknown'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var policy HashSelection
+			err := policy.UnmarshalCaddyfile(caddyfile.NewTestDispenser(tc.input))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if policy.Value != tc.wantValue || string(policy.FallbackRaw) != tc.wantFallback {
+				t.Errorf("got value %q and fallback %s, want %q and %s", policy.Value, policy.FallbackRaw, tc.wantValue, tc.wantFallback)
+			}
+		})
+	}
+}
+
 func TestQueryHashPolicy(t *testing.T) {
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	defer cancel()
