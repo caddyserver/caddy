@@ -298,7 +298,7 @@ func celMatcherStringListMacroExpander(funcName string) cel.MacroFactory {
 			return nil, eh.NewError(0, "matcher requires at least one argument")
 		}
 		for _, arg := range args {
-			if isCELStringExpr(arg) {
+			if CELMatcherStringArgs(arg) {
 				matchArgs = append(matchArgs, arg)
 			} else {
 				return nil, eh.NewError(arg.ID(), "matcher arguments must be string constants")
@@ -317,7 +317,7 @@ func celMatcherStringMacroExpander(funcName string) parser.MacroExpander {
 		if len(args) != 1 {
 			return nil, eh.NewError(0, "matcher requires one argument")
 		}
-		if isCELStringExpr(args[0]) {
+		if CELMatcherStringArgs(args[0]) {
 			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, args[0])), nil
 		}
 		return nil, eh.NewError(args[0].ID(), "matcher argument must be a string literal")
@@ -345,11 +345,11 @@ func celMatcherJSONMacroExpander(funcName string) parser.MacroExpander {
 				if entry == nil { // CEL has already reported an error for it
 					return nil, eh.NewError(arg.ID(), "invalid map entry")
 				}
-				isStringPlaceholder := isCELStringExpr(entry.AsMapEntry().Key())
+				isStringPlaceholder := CELMatcherStringArgs(entry.AsMapEntry().Key())
 				if !isStringPlaceholder {
 					return nil, eh.NewError(entry.ID(), "matcher map keys must be string literals")
 				}
-				isStringListPlaceholder := isCELStringExpr(entry.AsMapEntry().Value()) ||
+				isStringListPlaceholder := CELMatcherStringArgs(entry.AsMapEntry().Value()) ||
 					isCELStringListLiteral(entry.AsMapEntry().Value())
 				if !isStringListPlaceholder {
 					return nil, eh.NewError(entry.AsMapEntry().Value().ID(), "matcher map values must be string or list literals")

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"cel.dev/cel-go/cel"
@@ -166,9 +167,6 @@ func celMatcherTemplate(e ast.Expr) (template string, pattern, ok bool) {
 		}
 		return s, strings.ContainsAny(s, `{*?[\%`), true
 	}
-	if e.Kind() != ast.CallKind {
-		return "", false, false
-	}
 	args := e.AsCall().Args()
 	if isCELCaddyPlaceholderCall(e) {
 		if len(args) != 2 || !isCELStringLiteral(args[1]) {
@@ -194,19 +192,15 @@ func celMatcherTemplate(e ast.Expr) (template string, pattern, ok bool) {
 	return template, pattern, true
 }
 
+// celMatcherStaticString returns whether e is a string without any placeholders.
 func celMatcherStaticString(e ast.Expr) bool {
 	if isCELStringLiteral(e) {
 		return true
 	}
-	if e.Kind() != ast.CallKind || e.AsCall().FunctionName() != operators.Add {
-		return false
-	}
-	for _, arg := range e.AsCall().Args() {
-		if !celMatcherStaticString(arg) {
-			return false
-		}
-	}
-	return true
+	call := e.AsCall()
+	return call.FunctionName() == operators.Add && !slices.ContainsFunc(call.Args(), func(arg ast.Expr) bool {
+		return !celMatcherStaticString(arg)
+	})
 }
 
 func celMatcherUntag(v ref.Val) ref.Val {
@@ -453,78 +447,37 @@ func celMatcherVarString(value any) (string, error) {
 	return fmt.Sprint(value), nil
 }
 
-// isCELStringExpr indicates whether the expression is a supported string expression
-func isCELStringExpr(e ast.Expr) bool {
-	return isCELStringLiteral(e) || isCELCaddyPlaceholderCall(e) || isCELConcatCall(e)
-}
-
-// isCELStringLiteral returns whether the expression is a CEL string literal.
-func isCELStringLiteral(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.LiteralKind:
-		constant := e.AsLiteral()
-		switch constant.Type() {
-		case types.StringType:
-			return true
+// CELMatcherStringArgs returns whether all of args are strings that a matcher
+// function accepts: literals, placeholders, or several of those joined with +.
+//
+// EXPERIMENTAL: Subject to change or removal.
+func CELMatcherStringArgs(args ...ast.Expr) bool {
+	for _, arg := range args {
+		if isCELStringLiteral(arg) || isCELCaddyPlaceholderCall(arg) {
+			continue
 		}
-	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
-	}
-	return false
-}
-
-// isCELCaddyPlaceholderCall returns whether the expression is a caddy placeholder call.
-func isCELCaddyPlaceholderCall(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.CallKind:
-		call := e.AsCall()
-		if call.FunctionName() == CELPlaceholderFuncName {
-			return true
-		}
-	case ast.UnspecifiedExprKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
-	}
-	return false
-}
-
-// isCELConcatCall tests whether the expression is a concat function (+) with string, placeholder, or
-// other concat call arguments.
-func isCELConcatCall(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.CallKind:
-		call := e.AsCall()
-		if call.Target().Kind() != ast.UnspecifiedExprKind {
+		call := arg.AsCall()
+		if call.FunctionName() != operators.Add || !CELMatcherStringArgs(call.Args()...) {
 			return false
 		}
-		if call.FunctionName() != operators.Add {
-			return false
-		}
-		for _, arg := range call.Args() {
-			if !isCELStringExpr(arg) {
-				return false
-			}
-		}
-		return true
-	case ast.UnspecifiedExprKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
 	}
-	return false
+	return true
 }
 
-// isCELStringListLiteral returns whether the expression resolves to a list literal
-// containing only string constants or a placeholder call.
+// isCELStringListLiteral returns whether e is a list literal of strings that
+// a matcher function accepts.
 func isCELStringListLiteral(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.ListKind:
-		list := e.AsList()
-		for _, elem := range list.Elements() {
-			if !isCELStringExpr(elem) {
-				return false
-			}
-		}
-		return true
-	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.LiteralKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
-	}
-	return false
+	return e.Kind() == ast.ListKind && CELMatcherStringArgs(e.AsList().Elements()...)
+}
+
+// isCELStringLiteral returns whether e is a CEL string literal.
+func isCELStringLiteral(e ast.Expr) bool {
+	_, ok := e.AsLiteral().(types.String)
+	return ok
+}
+
+// isCELCaddyPlaceholderCall returns whether e is a call of the function that
+// placeholders are replaced with.
+func isCELCaddyPlaceholderCall(e ast.Expr) bool {
+	return e.AsCall().FunctionName() == CELPlaceholderFuncName
 }
