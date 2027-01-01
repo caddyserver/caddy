@@ -940,6 +940,85 @@ func cloneChainPreference(pref *caddytls.ChainPreference) *caddytls.ChainPrefere
 	return &cloned
 }
 
+func cloneIssuers(issuers []certmagic.Issuer) ([]certmagic.Issuer, error) {
+	if issuers == nil {
+		return nil, nil
+	}
+
+	cloned := make([]certmagic.Issuer, len(issuers))
+	for i, iss := range issuers {
+		clonedIss, err := cloneIssuer(iss)
+		if err != nil {
+			return nil, err
+		}
+		cloned[i] = clonedIss
+	}
+	return cloned, nil
+}
+
+func cloneIssuer(iss certmagic.Issuer) (certmagic.Issuer, error) {
+	if iss == nil {
+		return nil, nil
+	}
+
+	switch v := iss.(type) {
+	case *caddytls.ACMEIssuer:
+		if v == nil {
+			return nil, nil
+		}
+		return cloneACMEIssuer(v), nil
+	case *caddytls.ZeroSSLIssuer:
+		if v == nil {
+			return nil, nil
+		}
+		return cloneZeroSSLIssuer(v), nil
+	case *caddytls.InternalIssuer:
+		if v == nil {
+			return nil, nil
+		}
+		return cloneInternalIssuer(v), nil
+	case caddytls.InternalIssuer:
+		return v, nil
+	}
+
+	mod, ok := iss.(caddy.Module)
+	if !ok {
+		return nil, fmt.Errorf("cannot clone issuer of type %T", iss)
+	}
+	encoded, err := json.Marshal(iss)
+	if err != nil {
+		return nil, err
+	}
+	clonedMod := mod.CaddyModule().New()
+	if err := json.Unmarshal(encoded, clonedMod); err != nil {
+		return nil, err
+	}
+	clonedIss, ok := clonedMod.(certmagic.Issuer)
+	if !ok {
+		return nil, fmt.Errorf("cloned module %T does not implement certmagic.Issuer", clonedMod)
+	}
+	return clonedIss, nil
+}
+
+func cloneZeroSSLIssuer(iss *caddytls.ZeroSSLIssuer) *caddytls.ZeroSSLIssuer {
+	if iss == nil {
+		return nil
+	}
+
+	cloned := *iss
+	cloned.CNAMEValidation = cloneDNSChallengeConfig(iss.CNAMEValidation)
+	return &cloned
+}
+
+func cloneInternalIssuer(iss *caddytls.InternalIssuer) *caddytls.InternalIssuer {
+	if iss == nil {
+		return nil
+	}
+
+	cloned := *iss
+	return &cloned
+}
+
 func appendUniqueStrings(existing []string, additions ...string) []string {
 	for _, value := range additions {
 		if !slices.Contains(existing, value) {
@@ -1036,7 +1115,11 @@ func newBaseAutomationPolicy(
 	}
 
 	if hasIssuers {
-		ap.Issuers = issuers.([]certmagic.Issuer)
+		clonedIssuers, err := cloneIssuers(issuers.([]certmagic.Issuer))
+		if err != nil {
+			return nil, fmt.Errorf("cloning global cert_issuer: %v", err)
+		}
+		ap.Issuers = clonedIssuers
 	} else if hasLocalCerts {
 		ap.Issuers = []certmagic.Issuer{new(caddytls.InternalIssuer)}
 	}

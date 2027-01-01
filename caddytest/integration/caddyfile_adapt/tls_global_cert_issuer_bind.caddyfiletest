@@ -1,0 +1,119 @@
+# issue #8463
+{
+	cert_issuer acme {
+		dir https://acme-v02.api.letsencrypt.org/directory
+		test_dir https://acme-v02.api.letsencrypt.org/directory
+	}
+}
+
+a.example.com {
+	bind 127.0.0.1
+	respond "a"
+}
+
+b.example.com {
+	respond "b"
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						"127.0.0.1:443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"a.example.com"
+									]
+								}
+							],
+							"handle": [
+								{
+									"handler": "subroute",
+									"routes": [
+										{
+											"handle": [
+												{
+													"body": "a",
+													"handler": "static_response"
+												}
+											]
+										}
+									]
+								}
+							],
+							"terminal": true
+						}
+					]
+				},
+				"srv1": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"b.example.com"
+									]
+								}
+							],
+							"handle": [
+								{
+									"handler": "subroute",
+									"routes": [
+										{
+											"handle": [
+												{
+													"body": "b",
+													"handler": "static_response"
+												}
+											]
+										}
+									]
+								}
+							],
+							"terminal": true
+						}
+					]
+				}
+			}
+		},
+		"tls": {
+			"automation": {
+				"policies": [
+					{
+						"subjects": [
+							"a.example.com"
+						],
+						"issuers": [
+							{
+								"ca": "https://acme-v02.api.letsencrypt.org/directory",
+								"challenges": {
+									"bind_host": "127.0.0.1"
+								},
+								"module": "acme",
+								"test_ca": "https://acme-v02.api.letsencrypt.org/directory"
+							}
+						]
+					},
+					{
+						"issuers": [
+							{
+								"ca": "https://acme-v02.api.letsencrypt.org/directory",
+								"module": "acme",
+								"test_ca": "https://acme-v02.api.letsencrypt.org/directory"
+							}
+						]
+					}
+				]
+			}
+		}
+	}
+}
