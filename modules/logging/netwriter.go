@@ -94,6 +94,7 @@ func (nw NetWriter) OpenWriter() (io.WriteCloser, error) {
 	reconn := &redialerConn{
 		nw:      nw,
 		timeout: time.Duration(nw.DialTimeout),
+		stderr:  os.Stderr,
 	}
 	conn, err := reconn.dial()
 	if err != nil {
@@ -102,11 +103,9 @@ func (nw NetWriter) OpenWriter() (io.WriteCloser, error) {
 		}
 		// don't block config load if remote is down or some other external problem;
 		// we can dump logs to stderr for now (see issue #5520)
-		fmt.Fprintf(os.Stderr, "[ERROR] net log writer failed to connect: %v (will retry connection and print errors here in the meantime)\n", err)
+		fmt.Fprintf(reconn.stderr, "[ERROR] net log writer failed to connect: %v (will retry connection and print errors here in the meantime)\n", err)
 	}
-	reconn.connMu.Lock()
-	reconn.Conn = conn
-	reconn.connMu.Unlock()
+	reconn.conn = conn
 	return reconn, nil
 }
 
@@ -157,35 +156,60 @@ func (nw *NetWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 // writes fail, the connection is redialed and the write
 // is retried.
 type redialerConn struct {
-	net.Conn
+	conn       net.Conn
 	connMu     sync.RWMutex
+	closed     bool
 	nw         NetWriter
 	timeout    time.Duration
 	lastRedial time.Time
+	dialFn     func() (net.Conn, error)
+	stderr     io.Writer
+}
+
+// Close closes the underlying connection and prevents further redials.
+func (reconn *redialerConn) Close() error {
+	reconn.connMu.Lock()
+	defer reconn.connMu.Unlock()
+
+	reconn.closed = true
+	if reconn.conn == nil {
+		return nil
+	}
+	err := reconn.conn.Close()
+	reconn.conn = nil
+	return err
 }
 
 // Write wraps the underlying Conn.Write method, but if that fails,
 // it will re-dial the connection anew and try writing again.
-func (reconn *redialerConn) Write(b []byte) (n int, err error) {
+func (reconn *redialerConn) Write(b []byte) (int, error) {
 	reconn.connMu.RLock()
-	conn := reconn.Conn
+	conn, closed := reconn.conn, reconn.closed
 	reconn.connMu.RUnlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
 	if conn != nil {
-		if n, err = conn.Write(b); err == nil {
-			return n, err
+		if n, err := conn.Write(b); err == nil {
+			return n, nil
 		}
 	}
 
 	// problem with the connection - lock it and try to fix it
 	reconn.connMu.Lock()
 	defer reconn.connMu.Unlock()
+	if reconn.closed {
+		return 0, net.ErrClosed
+	}
 
 	// if multiple concurrent writes failed on the same broken conn, then
 	// one of them might have already re-dialed by now; try writing again
-	if reconn.Conn != nil {
-		if n, err = reconn.Conn.Write(b); err == nil {
-			return n, err
+	if reconn.conn != nil {
+		if n, err := reconn.conn.Write(b); err == nil {
+			return n, nil
 		}
+		_ = reconn.conn.Close()
+		reconn.conn = nil
 	}
 
 	// there's still a problem, so try to re-attempt dialing the socket
@@ -197,24 +221,30 @@ func (reconn *redialerConn) Write(b []byte) (n int, err error) {
 		conn2, err2 := reconn.dial()
 		if err2 != nil {
 			// logger socket still offline; instead of discarding the log, dump it to stderr
-			os.Stderr.Write(b)
-			return n, err
+			return reconn.writeStderr(b)
 		}
-		if n, err = conn2.Write(b); err == nil {
-			if reconn.Conn != nil {
-				reconn.Conn.Close()
-			}
-			reconn.Conn = conn2
+		if n, err := conn2.Write(b); err == nil {
+			reconn.conn = conn2
+			return n, nil
 		}
-	} else {
-		// last redial attempt was too recent; just dump to stderr for now
-		os.Stderr.Write(b)
+		_ = conn2.Close()
 	}
 
-	return n, err
+	// Redial failed or was attempted too recently; dump to stderr for now.
+	return reconn.writeStderr(b)
+}
+
+func (reconn *redialerConn) writeStderr(b []byte) (int, error) {
+	if reconn.stderr == nil {
+		return os.Stderr.Write(b)
+	}
+	return reconn.stderr.Write(b)
 }
 
 func (reconn *redialerConn) dial() (net.Conn, error) {
+	if reconn.dialFn != nil {
+		return reconn.dialFn()
+	}
 	return net.DialTimeout(reconn.nw.addr.Network, reconn.nw.addr.JoinHostPort(0), reconn.timeout)
 }
 
