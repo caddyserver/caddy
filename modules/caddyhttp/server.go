@@ -678,7 +678,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer idleReader.HandlerDone()
 		r.Body = idleReader
-		w = &readDeadlineWriter{ResponseWriter: w, reader: idleReader}
+		w = idleReader.WrapResponseWriter(w)
 	}
 	if s.WriteIdleTimeout > 0 {
 		idleWriter = &IdleTimeoutWriter{
