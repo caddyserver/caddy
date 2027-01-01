@@ -1,6 +1,7 @@
 package caddyhttp
 
 import (
+	"context"
 	"crypto/tls"
 	"io"
 	"net"
@@ -13,15 +14,17 @@ type connectionStater interface {
 	ConnectionState() tls.ConnectionState
 }
 
-// http2Listener wraps the listener to solve the following problems:
-// 1. prevent genuine h2c connections from succeeding if h2c is not enabled
-// and the connection doesn't implement connectionStater or the resulting NegotiatedProtocol
-// isn't http2.
-// This does allow a connection to pass as tls enabled even if it's not, listener wrappers
-// can do this.
-// 2. After wrapping the connection doesn't implement connectionStater, emit a warning so that listener
-// wrapper authors will hopefully implement it.
-// 3. check if the connection matches a specific http version. h2/h2c has a distinct preface.
+type handshakeContexter interface {
+	HandshakeContext(context.Context) error
+}
+
+// http2Listener makes sure that net/http handles connections correctly
+// that aren't *tls.Conn, either because TLS is disabled or because a
+// listener wrapper returned something else:
+//   - If the connection has the state of the TLS connection, net/http needs
+//     HandshakeContext, too, to complete the handshake before it reads the state.
+//   - Otherwise, only the HTTP versions that are enabled for this listener are
+//     accepted. HTTP/2 is detected by its preface.
 type http2Listener struct {
 	useTLS bool
 	useH1  bool
@@ -42,52 +45,36 @@ func (h *http2Listener) Accept() (net.Conn, error) {
 		return tlsConn, nil
 	}
 
-	_, isConnectionStater := conn.(connectionStater)
-	// emit a warning
-	if h.useTLS && !isConnectionStater {
+	if cs, ok := conn.(connectionStater); ok {
+		if _, ok := conn.(handshakeContexter); ok {
+			return conn, nil
+		}
+		return handshakeConn{conn, cs}, nil
+	}
+
+	if h.useTLS {
 		h.logger.Warn("tls is enabled, but listener wrapper returns a connection that doesn't implement connectionStater")
-	} else if !h.useTLS && isConnectionStater {
-		h.logger.Warn("tls is disabled, but listener wrapper returns a connection that implements connectionStater")
 	}
 
 	// if both h1 and h2 are enabled, we don't need to check the preface
 	if h.useH1 && h.useH2 {
-		if isConnectionStater {
-			return tlsStateConn{conn}, nil
-		}
 		return conn, nil
 	}
 
 	// impossible both are false, either useH1 or useH2 must be true,
 	// or else the listener wouldn't be created
-	h2Conn := &http2Conn{
-		h2Expected: h.useH2,
-		logger:     h.logger,
-		Conn:       conn,
-	}
-	if isConnectionStater {
-		return tlsStateConn{http2StateConn{h2Conn}}, nil
-	}
-	return h2Conn, nil
+	return &http2Conn{h2Expected: h.useH2, logger: h.logger, Conn: conn}, nil
 }
 
-// tlsStateConn wraps a net.Conn that implements connectionStater to hide that method
-// we can call netConn to get the original net.Conn and get the tls connection state
-// golang 1.25 will call that method, and it breaks h2 with connections other than *tls.Conn
-type tlsStateConn struct {
+// handshakeConn adds HandshakeContext to wrapped TLS connections without it.
+type handshakeConn struct {
 	net.Conn
+	connectionStater
 }
 
-func (conn tlsStateConn) tlsNetConn() net.Conn {
-	return conn.Conn
-}
-
-type http2StateConn struct {
-	*http2Conn
-}
-
-func (conn http2StateConn) ConnectionState() tls.ConnectionState {
-	return conn.Conn.(connectionStater).ConnectionState()
+func (c handshakeConn) HandshakeContext(context.Context) error {
+	_, err := c.Conn.Read(nil) // completes the handshake, see tls.Conn.Read
+	return err
 }
 
 type http2Conn struct {

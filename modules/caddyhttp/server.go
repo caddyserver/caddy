@@ -623,13 +623,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer finish()
 	}
 
-	// If there are listener wrappers that process tls connections but don't return a *tls.Conn, this field will be nil.
-	if r.TLS == nil {
-		if tlsConnStateFunc, ok := r.Context().Value(tlsConnectionStateFuncCtxKey).(func() *tls.ConnectionState); ok {
-			r.TLS = tlsConnStateFunc()
-		}
-	}
-
 	// enable full-duplex for HTTP/1, ensuring the entire
 	// request body gets consumed before writing the response
 	if s.EnableFullDuplex && r.ProtoMajor == 1 {
@@ -2099,9 +2092,6 @@ const (
 	// To refer to the underlying connection, implement a middleware plugin
 	// that RegisterConnContext during provisioning.
 	ConnCtxKey caddy.CtxKey = "conn"
-
-	// used to get the tls connection state in the context, if available
-	tlsConnectionStateFuncCtxKey caddy.CtxKey = "tls_connection_state_func"
 
 	// For tracking whether the client is a trusted proxy
 	TrustedProxyVarKey string = "trusted_proxy"

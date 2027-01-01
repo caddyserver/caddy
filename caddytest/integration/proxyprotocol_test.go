@@ -340,6 +340,7 @@ func proxyProtoConfig(listenPort int, backendAddr, ppVersion string, transportVe
 				"servers": {
 					"proxy": {
 						"listen": [":%d"],
+						"protocols": ["h1", "h2c"],
 						"automatic_https": {
 							"disable": true
 						},
