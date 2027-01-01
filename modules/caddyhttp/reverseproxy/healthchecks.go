@@ -16,6 +16,7 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -99,6 +100,9 @@ type ActiveHealthChecks struct {
 	Body string `json:"body,omitempty"`
 
 	// Whether to follow HTTP redirects in response to active health checks (default off).
+	// Only redirects to the same origin or to the configured Host header are followed.
+	// Cross-origin redirects are rejected because the health-check transport may contain
+	// credentials which cannot be safely removed from arbitrary transport modules.
 	FollowRedirects bool `json:"follow_redirects,omitempty"`
 
 	// How frequently to perform active health checks (default 30s).
@@ -181,6 +185,18 @@ func (a *ActiveHealthChecks) Provision(ctx caddy.Context, h *Handler) error {
 			if !a.FollowRedirects {
 				return http.ErrUseLastResponse
 			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// the backend may redirect to its own name, i.e. the configured Host
+			// header, but the request must still go to the same address
+			if strings.EqualFold(req.URL.Host, via[0].Host) {
+				req.Host, req.URL.Host = via[0].Host, via[0].URL.Host
+			}
+			if !sameURLOrigin(via[0].URL, req.URL) {
+				return fmt.Errorf("cross-origin active health check redirect from %s://%s to %s://%s is not allowed",
+					via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)
+			}
 			return nil
 		},
 	}
@@ -219,6 +235,26 @@ func (a *ActiveHealthChecks) Provision(ctx caddy.Context, h *Handler) error {
 	}
 
 	return nil
+}
+
+func sameURLOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // IsEnabled checks if the active health checks have
