@@ -255,7 +255,7 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 			return nil, fmt.Errorf("unsupported network")
 		}
 	}
-	if h.Resolver != nil {
+	if h.Resolver != nil && len(h.Resolver.Addresses) > 0 {
 		err := h.Resolver.ParseAddresses()
 		if err != nil {
 			return nil, err
