@@ -38,8 +38,6 @@ import (
 
 func init() {
 	httpcaddyfile.RegisterHandlerDirective("reverse_proxy", parseCaddyfile)
-	httpcaddyfile.RegisterHandlerDirective("copy_response", parseCopyResponseCaddyfile)
-	httpcaddyfile.RegisterHandlerDirective("copy_response_headers", parseCopyResponseHeadersCaddyfile)
 }
 
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
@@ -159,10 +157,6 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	var transport http.RoundTripper
 	var transportModuleName string
 
-	// collect the response matchers defined as subdirectives
-	// prefixed with "@" for use with "handle_response" blocks
-	h.responseMatchers = make(map[string]caddyhttp.ResponseMatcher)
-
 	// appendUpstream creates an upstream for address and adds
 	// it to the list.
 	appendUpstream := func(address string) error {
@@ -229,13 +223,10 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	}
 
 	for d.NextBlock(0) {
-		// if the subdirective has an "@" prefix then we
-		// parse it as a response matcher for use with "handle_response"
-		if strings.HasPrefix(d.Val(), matcherPrefix) {
-			err := caddyhttp.ParseNamedResponseMatcher(d.NewFromNextSegment(), h.responseMatchers)
-			if err != nil {
-				return err
-			}
+		// named response matchers, handle_response and replace_status
+		if ok, err := h.responseParser.ParseOption(d, &h.HandleResponse); err != nil {
+			return err
+		} else if ok {
 			continue
 		}
 
@@ -880,44 +871,6 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			}
 			transport = rt
 
-		case "handle_response":
-			// delegate the parsing of handle_response to the caller,
-			// since we need the httpcaddyfile.Helper to parse subroutes.
-			// See h.FinalizeUnmarshalCaddyfile
-			h.handleResponseSegments = append(h.handleResponseSegments, d.NewFromNextSegment())
-
-		case "replace_status":
-			args := d.RemainingArgs()
-			if len(args) != 1 && len(args) != 2 {
-				return d.Errf("must have one or two arguments: an optional response matcher, and a status code")
-			}
-
-			responseHandler := caddyhttp.ResponseHandler{}
-
-			if len(args) == 2 {
-				if !strings.HasPrefix(args[0], matcherPrefix) {
-					return d.Errf("must use a named response matcher, starting with '@'")
-				}
-				foundMatcher, ok := h.responseMatchers[args[0]]
-				if !ok {
-					return d.Errf("no named response matcher defined with name '%s'", args[0][1:])
-				}
-				responseHandler.Match = &foundMatcher
-				responseHandler.StatusCode = caddyhttp.WeakString(args[1])
-			} else if len(args) == 1 {
-				responseHandler.StatusCode = caddyhttp.WeakString(args[0])
-			}
-
-			// make sure there's no block, cause it doesn't make sense
-			if nesting := d.Nesting(); d.NextBlock(nesting) {
-				return d.Errf("cannot define routes for 'replace_status', use 'handle_response' instead.")
-			}
-
-			h.HandleResponse = append(
-				h.HandleResponse,
-				responseHandler,
-			)
-
 		case "verbose_logs":
 			if h.VerboseLogs {
 				return d.Err("verbose_logs already specified")
@@ -979,67 +932,7 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 // FinalizeUnmarshalCaddyfile finalizes the Caddyfile parsing which
 // requires having an httpcaddyfile.Helper to function, to parse subroutes.
 func (h *Handler) FinalizeUnmarshalCaddyfile(helper httpcaddyfile.Helper) error {
-	for _, d := range h.handleResponseSegments {
-		// consume the "handle_response" token
-		d.Next()
-		args := d.RemainingArgs()
-
-		if len(args) > 1 {
-			return d.Errf("too many arguments for 'handle_response': only a single response matcher name is allowed, but got: %s", args)
-		}
-
-		var matcher *caddyhttp.ResponseMatcher
-		if len(args) == 1 {
-			// the first arg should always be a matcher.
-			if !strings.HasPrefix(args[0], matcherPrefix) {
-				return d.Errf("must use a named response matcher, starting with '@'")
-			}
-
-			foundMatcher, ok := h.responseMatchers[args[0]]
-			if !ok {
-				return d.Errf("no named response matcher defined with name '%s'", args[0][1:])
-			}
-			matcher = &foundMatcher
-		}
-
-		// parse the block as routes
-		handler, err := httpcaddyfile.ParseSegmentAsSubroute(helper.WithDispenser(d.NewFromNextSegment()))
-		if err != nil {
-			return err
-		}
-		subroute, ok := handler.(*caddyhttp.Subroute)
-		if !ok {
-			return helper.Errf("segment was not parsed as a subroute")
-		}
-		h.HandleResponse = append(
-			h.HandleResponse,
-			caddyhttp.ResponseHandler{
-				Match:  matcher,
-				Routes: subroute.Routes,
-			},
-		)
-	}
-
-	// move the handle_response entries without a matcher to the end.
-	// we can't use sort.SliceStable because it will reorder the rest of the
-	// entries which may be undesirable because we don't have a good
-	// heuristic to use for sorting.
-	withoutMatchers := []caddyhttp.ResponseHandler{}
-	withMatchers := []caddyhttp.ResponseHandler{}
-	for _, hr := range h.HandleResponse {
-		if hr.Match == nil {
-			withoutMatchers = append(withoutMatchers, hr)
-		} else {
-			withMatchers = append(withMatchers, hr)
-		}
-	}
-	h.HandleResponse = append(withMatchers, withoutMatchers...)
-
-	// clean up the bits we only needed for adapting
-	h.handleResponseSegments = nil
-	h.responseMatchers = nil
-
-	return nil
+	return h.responseParser.Finalize(helper, &h.HandleResponse)
 }
 
 // UnmarshalCaddyfile deserializes Caddyfile tokens into h.
@@ -1425,83 +1318,6 @@ func (h *HTTPTransport) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	return nil
 }
 
-func parseCopyResponseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
-	crh := new(CopyResponseHandler)
-	err := crh.UnmarshalCaddyfile(h.Dispenser)
-	if err != nil {
-		return nil, err
-	}
-	return crh, nil
-}
-
-// UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
-//
-//	copy_response [<matcher>] [<status>] {
-//	    status <status>
-//	}
-func (h *CopyResponseHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
-	d.Next() // consume directive name
-
-	args := d.RemainingArgs()
-	if len(args) == 1 {
-		if num, err := strconv.Atoi(args[0]); err == nil && num > 0 {
-			h.StatusCode = caddyhttp.WeakString(args[0])
-			return nil
-		}
-	}
-
-	for d.NextBlock(0) {
-		switch d.Val() {
-		case "status":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			h.StatusCode = caddyhttp.WeakString(d.Val())
-		default:
-			return d.Errf("unrecognized subdirective '%s'", d.Val())
-		}
-	}
-	return nil
-}
-
-func parseCopyResponseHeadersCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
-	crh := new(CopyResponseHeadersHandler)
-	err := crh.UnmarshalCaddyfile(h.Dispenser)
-	if err != nil {
-		return nil, err
-	}
-	return crh, nil
-}
-
-// UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
-//
-//	copy_response_headers [<matcher>] {
-//	    include <fields...>
-//	    exclude <fields...>
-//	}
-func (h *CopyResponseHeadersHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
-	d.Next() // consume directive name
-
-	args := d.RemainingArgs()
-	if len(args) > 0 {
-		return d.ArgErr()
-	}
-
-	for d.NextBlock(0) {
-		switch d.Val() {
-		case "include":
-			h.Include = append(h.Include, d.RemainingArgs()...)
-
-		case "exclude":
-			h.Exclude = append(h.Exclude, d.RemainingArgs()...)
-
-		default:
-			return d.Errf("unrecognized subdirective '%s'", d.Val())
-		}
-	}
-	return nil
-}
-
 // UnmarshalCaddyfile deserializes Caddyfile tokens into h.
 //
 //	dynamic srv [<name>] {
@@ -1749,8 +1565,6 @@ func (u *MultiUpstreams) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	}
 	return nil
 }
-
-const matcherPrefix = "@"
 
 // Interface guards
 var (

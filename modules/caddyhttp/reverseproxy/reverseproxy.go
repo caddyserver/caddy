@@ -48,11 +48,11 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/rewrite"
+	"github.com/caddyserver/caddy/v2/modules/internal/handleresponse"
 )
 
 // inFlightRequests uses sync.Map with atomic.Int64 for lock-free updates on the hot path
@@ -278,11 +278,8 @@ type Handler struct {
 	// Holds the parsed CIDR ranges from TrustedProxies
 	trustedProxies []netip.Prefix
 
-	// Holds the named response matchers from the Caddyfile while adapting
-	responseMatchers map[string]caddyhttp.ResponseMatcher
-
-	// Holds the handle_response Caddyfile tokens while adapting
-	handleResponseSegments []*caddyfile.Dispenser
+	// Parses handle_response and replace_status while adapting a Caddyfile
+	responseParser handleresponse.Parser
 
 	// Tracks hijacked/upgraded connections (WebSocket etc.) so they can be
 	// closed when their upstream is removed from the config.
@@ -1319,7 +1316,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 				return nil
 			}
 			h := rw.Header()
-			ownHeaders := h.Clone()
+			ownHeaders := maps.Clone(h)
 			upstreamHeaders := http.Header(header).Clone()
 			stripHopByHopHeaders(upstreamHeaders)
 			copyHeader(h, upstreamHeaders)
@@ -1354,7 +1351,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// do the round-trip
 	start := time.Now()
-	res, err := h.roundTrip(req)
+	res, err := h.roundTrip(req) //nolint:bodyclose // closed after the handle_response routes, or by finalizeResponse
 	duration := time.Since(start)
 
 	// record that the round trip is done for the 1xx response handler
@@ -1467,18 +1464,34 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// handler, and be able to copy the response.
 		// we use the original request here, so that any routes from 'next'
 		// see the original request rather than the proxy cloned request.
-		hrc := &handleResponseContext{
-			handler:      h,
-			response:     res,
-			start:        start,
-			logger:       logger,
-			upstreamAddr: di.Upstream.String(),
+		isFinalized := false
+		original := &handleresponse.Response{
+			StatusCode: res.StatusCode,
+			Header: func() http.Header {
+				// hop-by-hop headers belong to the upstream connection
+				h := res.Header.Clone()
+				stripHopByHopHeaders(h)
+				return h
+			},
+			Write: func(w http.ResponseWriter, r *http.Request, status int) error {
+				res.StatusCode = status
+				isFinalized = true
+				return h.finalizeResponse(w, r, res, repl, start, logger, di.Upstream.String())
+			},
 		}
-		ctx := origReq.Context()
-		ctx = context.WithValue(ctx, proxyHandleResponseContextCtxKey, hrc)
+
+		// if this proxy is in another handle_response route, handlers past
+		// this proxy (e.g. in forward_auth's 2xx response flow) get the
+		// response of that route again
+		routeNext := next
+		if outer := handleresponse.FromRequest(origReq); outer != nil {
+			routeNext = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				return next.ServeHTTP(w, handleresponse.WithResponse(r, outer))
+			})
+		}
 
 		// pass the request through the response handler routes
-		routeErr := rh.Routes.Compile(next).ServeHTTP(rw, origReq.WithContext(ctx))
+		routeErr := rh.Routes.Compile(routeNext).ServeHTTP(rw, handleresponse.WithResponse(origReq, original))
 
 		// close the response body afterwards, since we don't need it anymore;
 		// either a route had 'copy_response' which already consumed the body,
@@ -1486,7 +1499,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// body after that point (e.g. 'file_server' for X-Accel-Redirect flow),
 		// or we fell through to subsequent handlers past this proxy
 		// (e.g. forward auth's 2xx response flow).
-		if !hrc.isFinalized {
+		if !isFinalized {
 			res.Body.Close()
 		}
 
@@ -2578,41 +2591,6 @@ var bufPool = sync.Pool{
 		return new(bytes.Buffer)
 	},
 }
-
-// handleResponseContext carries some contextual information about the
-// current proxy handling.
-type handleResponseContext struct {
-	// handler is the active proxy handler instance, so that
-	// routes like copy_response may inherit some config
-	// options and have access to handler methods.
-	handler *Handler
-
-	// response is the actual response received from the proxy
-	// roundtrip, to potentially be copied if a copy_response
-	// handler is in the handle_response routes.
-	response *http.Response
-
-	// start is the time just before the proxy roundtrip was
-	// performed, used for logging.
-	start time.Time
-
-	// logger is the prepared logger which is used to write logs
-	// with the request, duration, and selected upstream attached.
-	logger *zap.Logger
-
-	// isFinalized is whether the response has been finalized,
-	// i.e. copied and closed, to make sure that it doesn't
-	// happen twice.
-	isFinalized bool
-
-	// upstreamAddr is the selected upstream address for this request.
-	upstreamAddr string
-}
-
-// proxyHandleResponseContextCtxKey is the context key for the active proxy handler
-// so that handle_response routes can inherit some config options
-// from the proxy handler.
-const proxyHandleResponseContextCtxKey caddy.CtxKey = "reverse_proxy_handle_response_context"
 
 // errNoUpstream occurs when there are no upstream available.
 var errNoUpstream = fmt.Errorf("no upstreams available")
