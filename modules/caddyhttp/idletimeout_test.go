@@ -1262,8 +1262,10 @@ func TestIdleTimeoutReaderPausedHandlerHTTP2(t *testing.T) {
 		}
 		// Override re-arms the short deadline if the first read failed to release it.
 		restore := reader.Override(idle, 0)
-		defer restore()
 		time.Sleep(pause)
+		// The short deadline only matters for the pause. Slow machines
+		// may need longer than that for the next data to arrive.
+		restore()
 		n, err := io.Copy(io.Discard, reader)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusRequestTimeout)
