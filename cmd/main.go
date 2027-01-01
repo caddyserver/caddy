@@ -242,9 +242,10 @@ func loadConfigWithLogger(logger *zap.Logger, configFile, adapterName string) ([
 
 // watchConfigFile watches the config file at filename for changes
 // and reloads the config if the file was updated. This function
-// blocks indefinitely; it only quits if the poller has errors for
-// long enough time. The filename passed in must be the actual
-// config file used, not one to be discovered.
+// blocks indefinitely; if the config cannot be loaded, the current
+// config is kept and polling continues until it can be. The filename
+// passed in must be the actual config file used, not one to be
+// discovered.
 // Each second the config files is loaded and parsed into an object
 // and is compared to the last config object that was loaded
 func watchConfigFile(filename, adapterName string) {
@@ -272,14 +273,21 @@ func watchConfigFile(filename, adapterName string) {
 	logger().Info("watching config file for changes")
 
 	// begin poller
+	var lastErr string
 	//nolint:staticcheck
 	for range time.Tick(1 * time.Second) {
 		// get current config
 		newCfg, _, _, err := loadConfigWithLogger(nil, filename, adapterName)
 		if err != nil {
-			logger().Error("unable to load latest config", zap.Error(err))
-			return
+			// the file may be invalid or missing only until the next
+			// save, so keep watching, but don't repeat the same error
+			if err.Error() != lastErr {
+				logger().Error("unable to load latest config", zap.Error(err))
+				lastErr = err.Error()
+			}
+			continue
 		}
+		lastErr = ""
 
 		// if it hasn't changed, nothing to do
 		if bytes.Equal(lastCfg, newCfg) {
