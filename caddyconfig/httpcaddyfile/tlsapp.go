@@ -102,10 +102,11 @@ func (st ServerType) buildTLSApp(
 	forcedAutomatedNames := make(map[string]struct{}) // explicitly configured to be automated, even if covered by a wildcard
 	globalECHConfigured := false
 	var globalECHConfigs []string
-	if ech, ok := options["ech"].(*caddytls.ECH); ok {
-		tlsApp.EncryptedClientHello = ech
+	echOpts, _ := options["ech"].(*echOptions)
+	if echOpts != nil && echOpts.Default != nil {
+		tlsApp.EncryptedClientHello = echOpts.Default
 		globalECHConfigured = true
-		globalECHConfigs = echPublicNames(ech.Configs)
+		globalECHConfigs = echPublicNames(echOpts.Default.Configs)
 	}
 	globalECHPublicationCount := 0
 	globalECHDomains := make(map[string]struct{})
@@ -151,11 +152,21 @@ func (st ServerType) buildTLSApp(
 
 			if echVals, ok := sblock.pile[tlsECHClass]; ok {
 				siteECHConfigured = true
-				if tlsApp.EncryptedClientHello == nil {
-					tlsApp.EncryptedClientHello = new(caddytls.ECH)
-				}
 				for _, echVal := range echVals {
-					siteECH := echVal.Value.(*caddytls.ECH)
+					profileName := echVal.Value.(string)
+					if profileName == echOff {
+						continue
+					}
+					var siteECH *caddytls.ECH
+					if echOpts != nil {
+						siteECH = echOpts.Profiles[profileName]
+					}
+					if siteECH == nil {
+						return nil, warnings, fmt.Errorf("unknown ECH profile '%s'; define it with profile in the global ech option", profileName)
+					}
+					if tlsApp.EncryptedClientHello == nil {
+						tlsApp.EncryptedClientHello = new(caddytls.ECH)
+					}
 					for _, config := range siteECH.Configs {
 						if !slices.Contains(tlsApp.EncryptedClientHello.Configs, config) {
 							tlsApp.EncryptedClientHello.Configs = append(tlsApp.EncryptedClientHello.Configs, config)
@@ -386,7 +397,7 @@ func (st ServerType) buildTLSApp(
 			tlsApp.EncryptedClientHello.Publication = publications
 		}
 	}
-	if siteECHConfigured {
+	if siteECHConfigured && tlsApp.EncryptedClientHello != nil {
 		var err error
 		tlsApp.EncryptedClientHello.Publication, err = consolidateECHPublications(
 			tlsApp.EncryptedClientHello.Publication,

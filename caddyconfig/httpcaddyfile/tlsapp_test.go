@@ -129,28 +129,31 @@ func TestSiteBlockECH(t *testing.T) {
 
 	input := `{
 	dns test
-	ech global-public.example.net
+	ech global-public.example.net {
+		profile main public.example.net {
+			dns test
+		}
+		profile second second-public.example.net
+	}
 }
 
 www.example.com, example.com {
 	tls {
-		ech public.example.net {
-			dns test
-		}
+		ech main
 	}
 	respond "protected"
 }
 
 second.example.com {
 	tls {
-		ech second-public.example.net
+		ech second
 	}
 	respond "also protected"
 }
 
 shared.example.com {
 	tls {
-		ech second-public.example.net
+		ech second
 	}
 	respond "shares an ECH config"
 }
@@ -213,9 +216,6 @@ unprotected.example.com {
 	); diff != "" {
 		t.Fatal(diff)
 	}
-	if _, ok := ech.Publication[1].PublishersRaw["dns"]; !ok {
-		t.Fatal("expected DNS publisher for example.com")
-	}
 	if diff := compareECHPublication(
 		ech.Publication[2],
 		[]string{"second-public.example.net"},
@@ -225,36 +225,94 @@ unprotected.example.com {
 	}
 	for _, publication := range ech.Publication {
 		if _, ok := publication.PublishersRaw["dns"]; !ok {
-			t.Fatalf("expected inherited DNS publisher for %v", publication.Domains)
+			t.Fatalf("expected a DNS publisher for %v", publication.Domains)
 		}
 	}
 }
 
-func TestSiteBlockECHWithoutGlobalECH(t *testing.T) {
-	input := `example.com {
-	tls {
-		ech public.example.net {
+func TestECHProfileWithoutDefault(t *testing.T) {
+	ech := adaptECH(t, `{
+	ech {
+		profile main public.example.net {
 			dns test
 		}
 	}
-}`
+}
 
+example.com {
+	tls {
+		ech main
+	}
+}
+
+other.example.com {
+}`)
+	if len(ech.Publication) != 1 {
+		t.Fatalf("unexpected ECH publication count: got %d, want 1", len(ech.Publication))
+	}
+	if diff := compareECHPublication(
+		ech.Publication[0],
+		[]string{"public.example.net"},
+		[]string{"example.com"},
+	); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
+func TestECHUnusedProfileIsNotConfigured(t *testing.T) {
+	ech := adaptECH(t, `{
+	dns test
+	ech global-public.example.net {
+		profile unused unused-public.example.net
+	}
+}
+
+example.com {
+}`)
+	expectedConfigs := []caddytls.ECHConfiguration{{PublicName: "global-public.example.net"}}
+	if !reflect.DeepEqual(ech.Configs, expectedConfigs) {
+		t.Fatalf("unexpected ECH configurations: got %v, want %v", ech.Configs, expectedConfigs)
+	}
+}
+
+func TestSiteBlockECHOff(t *testing.T) {
+	ech := adaptECH(t, `{
+	dns test
+	ech global-public.example.net
+}
+
+public.example.com {
+}
+
+internal.example.com {
+	tls {
+		ech off
+	}
+}`)
+	if len(ech.Publication) != 1 {
+		t.Fatalf("unexpected ECH publication count: got %d, want 1", len(ech.Publication))
+	}
+	if diff := compareECHPublication(
+		ech.Publication[0],
+		[]string{"global-public.example.net"},
+		[]string{"public.example.com"},
+	); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
+func TestSiteBlockECHOffWithoutGlobalECH(t *testing.T) {
 	adapter := caddyfile.Adapter{ServerType: ServerType{}}
-	output, _, err := adapter.Adapt([]byte(input), nil)
+	output, _, err := adapter.Adapt([]byte(`example.com {
+	tls {
+		ech off
+	}
+}`), nil)
 	if err != nil {
 		t.Fatalf("adapting Caddyfile: %v", err)
 	}
-
-	var config struct {
-		Apps struct {
-			TLS *caddytls.TLS `json:"tls"`
-		} `json:"apps"`
-	}
-	if err := json.Unmarshal(output, &config); err != nil {
-		t.Fatalf("unmarshaling adapted config: %v", err)
-	}
-	if config.Apps.TLS == nil || config.Apps.TLS.EncryptedClientHello == nil {
-		t.Fatal("expected site-specific ECH configuration")
+	if strings.Contains(string(output), "encrypted_client_hello") {
+		t.Fatalf("expected no ECH configuration, got %s", output)
 	}
 }
 
@@ -262,12 +320,13 @@ func TestSiteBlockECHRestrictsConfiguredGlobalPublication(t *testing.T) {
 	input := `{
 	ech global-public.example.net {
 		dns test
+		profile site site-public.example.net
 	}
 }
 
 site.example.com {
 	tls {
-		ech site-public.example.net
+		ech site
 	}
 }
 
@@ -298,12 +357,13 @@ func TestSiteBlockECHOmitGlobalPublicationWithoutDomains(t *testing.T) {
 	input := `{
 	ech global-public.example.net {
 		dns test
+		profile site site-public.example.net
 	}
 }
 
 site.example.com {
 	tls {
-		ech site-public.example.net
+		ech site
 	}
 }`
 
@@ -323,13 +383,16 @@ site.example.com {
 func TestSiteBlockECHAcrossListenerAddresses(t *testing.T) {
 	input := `{
 	dns test
+	ech {
+		profile main public.example.net {
+			dns test
+		}
+	}
 }
 
 https://a.example.com, https://b.example.com:8443 {
 	tls {
-		ech public.example.net {
-			dns test
-		}
+		ech main
 	}
 }`
 
@@ -348,32 +411,46 @@ https://a.example.com, https://b.example.com:8443 {
 
 func TestSiteBlockECHRejectsConflictingAssignments(t *testing.T) {
 	tests := map[string]string{
-		"configs": `example.com {
-	tls {
-		ech first-public.example.net {
+		"configs": `{
+	ech {
+		profile first first-public.example.net {
+			dns test
+		}
+		profile second second-public.example.net {
 			dns test
 		}
 	}
 }
 
+example.com {
+	tls {
+		ech first
+	}
+}
+
 example.com:8443 {
 	tls {
-		ech second-public.example.net {
-			dns test
-		}
+		ech second
 	}
 }`,
-		"publishers": `example.com {
-	tls {
-		ech public.example.net {
+		"publishers": `{
+	ech {
+		profile published public.example.net {
 			dns test
 		}
+		profile unpublished public.example.net
+	}
+}
+
+example.com {
+	tls {
+		ech published
 	}
 }
 
 example.com:8443 {
 	tls {
-		ech public.example.net
+		ech unpublished
 	}
 }`,
 	}
@@ -391,19 +468,23 @@ example.com:8443 {
 }
 
 func TestSiteBlockECHConsolidatesIdenticalHostAssignment(t *testing.T) {
-	input := `example.com {
-	tls {
-		ech public.example.net {
+	input := `{
+	ech {
+		profile main public.example.net {
 			dns test
 		}
 	}
 }
 
+example.com {
+	tls {
+		ech main
+	}
+}
+
 example.com:8443 {
 	tls {
-		ech public.example.net {
-			dns test
-		}
+		ech main
 	}
 }`
 
@@ -421,19 +502,23 @@ example.com:8443 {
 }
 
 func TestSiteBlockECHPreservesCatchAllAssignment(t *testing.T) {
-	input := `:443 {
-	tls {
-		ech public.example.net {
+	input := `{
+	ech {
+		profile main public.example.net {
 			dns test
 		}
 	}
 }
 
+:443 {
+	tls {
+		ech main
+	}
+}
+
 example.com:8443 {
 	tls {
-		ech public.example.net {
-			dns test
-		}
+		ech main
 	}
 }`
 
@@ -451,50 +536,56 @@ example.com:8443 {
 }
 
 func TestSiteBlockECHRejectsCatchAllConflict(t *testing.T) {
+	const profiles = `{
+	ech {
+		profile catch-all catch-all-public.example.net {
+			dns test
+		}
+		profile named named-public.example.net {
+			dns test
+		}
+		profile first first-public.example.net {
+			dns test
+		}
+		profile second second-public.example.net {
+			dns test
+		}
+	}
+}
+
+`
 	tests := map[string]string{
 		"catch-all first": `:443 {
 	tls {
-		ech catch-all-public.example.net {
-			dns test
-		}
+		ech catch-all
 	}
 }
 
 example.com:8443 {
 	tls {
-		ech named-public.example.net {
-			dns test
-		}
+		ech named
 	}
 }`,
 		"catch-all last": `example.com:8443 {
 	tls {
-		ech named-public.example.net {
-			dns test
-		}
+		ech named
 	}
 }
 
 :443 {
 	tls {
-		ech catch-all-public.example.net {
-			dns test
-		}
+		ech catch-all
 	}
 }`,
 		"two catch-alls": `:443 {
 	tls {
-		ech first-public.example.net {
-			dns test
-		}
+		ech first
 	}
 }
 
 :8443 {
 	tls {
-		ech second-public.example.net {
-			dns test
-		}
+		ech second
 	}
 }`,
 	}
@@ -502,7 +593,7 @@ example.com:8443 {
 	adapter := caddyfile.Adapter{ServerType: ServerType{}}
 	for name, input := range tests {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := adapter.Adapt([]byte(input), nil); err == nil {
+			if _, _, err := adapter.Adapt([]byte(profiles+input), nil); err == nil {
 				t.Fatal("expected catch-all ECH assignments to conflict")
 			}
 		})
@@ -510,17 +601,24 @@ example.com:8443 {
 }
 
 func TestSiteBlockECHSortsPublicationsWithIdenticalConfigsByDomain(t *testing.T) {
-	input := `b.example.com {
+	input := `{
+	ech {
+		profile unpublished public.example.net
+		profile published public.example.net {
+			dns test
+		}
+	}
+}
+
+b.example.com {
 	tls {
-		ech public.example.net
+		ech unpublished
 	}
 }
 
 a.example.com {
 	tls {
-		ech public.example.net {
-			dns test
-		}
+		ech published
 	}
 }`
 
@@ -565,14 +663,16 @@ func TestConsolidateECHPublicationsRejectsCatchAllAfterNamedAssignment(t *testin
 func TestSiteBlockECHRejectsGlobalAndSiteConflictForSameHost(t *testing.T) {
 	input := `{
 	dns test
-	ech global-public.example.net
+	ech global-public.example.net {
+		profile site site-public.example.net {
+			dns test
+		}
+	}
 }
 
 https://example.com/api {
 	tls {
-		ech site-public.example.net {
-			dns test
-		}
+		ech site
 	}
 }
 
@@ -586,16 +686,98 @@ https://example.com/app {
 	}
 }
 
-func TestSiteBlockECHRequiresPublicName(t *testing.T) {
-	input := `example.com {
+func TestSiteBlockECHRejectsInvalidSelection(t *testing.T) {
+	tests := map[string]struct{ input, errorPart string }{
+		"missing profile name": {`example.com {
 	tls {
 		ech
 	}
-}`
+}`, "argument"},
+		"two profile names": {`{
+	ech {
+		profile a a.example.net
+		profile b b.example.net
+	}
+}
+
+example.com {
+	tls {
+		ech a b
+	}
+}`, "argument"},
+		"unknown profile": {`{
+	ech {
+		profile known public.example.net
+	}
+}
+
+example.com {
+	tls {
+		ech missing
+	}
+}`, "missing"},
+		"no global ech option": {`example.com {
+	tls {
+		ech missing
+	}
+}`, "missing"},
+	}
 
 	adapter := caddyfile.Adapter{ServerType: ServerType{}}
-	if _, _, err := adapter.Adapt([]byte(input), nil); err == nil {
-		t.Fatal("expected adapting ECH without a public name to fail")
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := adapter.Adapt([]byte(test.input), nil); err == nil {
+				t.Fatal("expected adapting to fail")
+			} else if !strings.Contains(err.Error(), test.errorPart) {
+				t.Fatalf("expected the error to mention %q, got: %v", test.errorPart, err)
+			}
+		})
+	}
+}
+
+func TestECHOptionRejectsInvalidProfiles(t *testing.T) {
+	tests := map[string]string{
+		"empty option": `{
+	ech
+}`,
+		"profile without public name": `{
+	ech {
+		profile main
+	}
+}`,
+		"duplicate profile": `{
+	ech {
+		profile main a.example.net
+		profile main b.example.net
+	}
+}`,
+		"profile named off": `{
+	ech {
+		profile off public.example.net
+	}
+}`,
+		"dns without default public names": `{
+	ech {
+		dns test
+		profile main public.example.net
+	}
+}`,
+		"unknown profile subdirective": `{
+	ech {
+		profile main public.example.net {
+			publish test
+		}
+	}
+}`,
+	}
+
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := adapter.Adapt([]byte(input+"\n\nexample.com {\n}\n"), nil); err == nil {
+				t.Fatal("expected adapting the ech option to fail")
+			}
+		})
 	}
 }
 

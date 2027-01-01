@@ -116,7 +116,7 @@ func parseBind(h Helper) ([]ConfigValue, error) {
 //	    get_certificate               <module_name> [...]
 //	    insecure_secrets_log          <log_file>
 //	    renewal_window_ratio          <ratio>
-//	    ech                           <public_names...>
+//	    ech                           <profile>|off
 //	}
 func parseTLS(h Helper) ([]ConfigValue, error) {
 	h.Next() // consume directive name
@@ -134,7 +134,7 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 	var reusePrivateKeys bool
 	var forceAutomate bool
 	var renewalWindowRatio float64
-	var ech *caddytls.ECH
+	var echProfile string
 
 	// Track which DNS challenge options are set
 	var dnsOptionsSet []string
@@ -505,11 +505,11 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 			renewalWindowRatio = ratio
 
 		case "ech":
-			var err error
-			ech, err = parseECH(h.NewFromNextSegment())
-			if err != nil {
-				return nil, err
+			args := h.RemainingArgs()
+			if len(args) != 1 {
+				return nil, h.ArgErr()
 			}
+			echProfile = args[0]
 
 		default:
 			return nil, h.Errf("unknown subdirective: %s", h.Val())
@@ -628,10 +628,10 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 		})
 	}
 
-	if ech != nil {
+	if echProfile != "" {
 		configVals = append(configVals, ConfigValue{
 			Class: tlsECHClass,
-			Value: ech,
+			Value: echProfile,
 		})
 	}
 

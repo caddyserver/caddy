@@ -1,0 +1,151 @@
+{
+	email nobody@example.com
+	ech ech.example.net {
+		profile private-a ech.a.example
+		profile private-b ech.b.example
+	}
+}
+
+blog.a.example {
+	tls {
+		ech private-a
+	}
+}
+
+drive.b.example {
+	tls {
+		ech private-b
+	}
+}
+
+public.example.com {
+}
+
+internal.example.com {
+	tls {
+		ech off
+	}
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"internal.example.com"
+									]
+								}
+							],
+							"terminal": true
+						},
+						{
+							"match": [
+								{
+									"host": [
+										"public.example.com"
+									]
+								}
+							],
+							"terminal": true
+						},
+						{
+							"match": [
+								{
+									"host": [
+										"drive.b.example"
+									]
+								}
+							],
+							"terminal": true
+						},
+						{
+							"match": [
+								{
+									"host": [
+										"blog.a.example"
+									]
+								}
+							],
+							"terminal": true
+						}
+					]
+				}
+			}
+		},
+		"tls": {
+			"automation": {
+				"policies": [
+					{
+						"subjects": [
+							"ech.example.net",
+							"ech.a.example",
+							"ech.b.example",
+							"internal.example.com",
+							"public.example.com",
+							"drive.b.example",
+							"blog.a.example"
+						],
+						"issuers": [
+							{
+								"email": "nobody@example.com",
+								"module": "acme"
+							},
+							{
+								"ca": "https://acme.zerossl.com/v2/DV90",
+								"email": "nobody@example.com",
+								"module": "acme"
+							}
+						]
+					}
+				]
+			},
+			"encrypted_client_hello": {
+				"configs": [
+					{
+						"public_name": "ech.example.net"
+					},
+					{
+						"public_name": "ech.a.example"
+					},
+					{
+						"public_name": "ech.b.example"
+					}
+				],
+				"publication": [
+					{
+						"configs": [
+							"ech.a.example"
+						],
+						"domains": [
+							"blog.a.example"
+						]
+					},
+					{
+						"configs": [
+							"ech.b.example"
+						],
+						"domains": [
+							"drive.b.example"
+						]
+					},
+					{
+						"configs": [
+							"ech.example.net"
+						],
+						"domains": [
+							"public.example.com"
+						]
+					}
+				]
+			}
+		}
+	}
+}
