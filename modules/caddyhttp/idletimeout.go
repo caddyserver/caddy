@@ -62,7 +62,6 @@ type IdleDeadline struct {
 	HardDeadline time.Time
 
 	transferred int64
-	disabled    bool
 }
 
 func (d *IdleDeadline) next() (deadline time.Time) {
@@ -116,15 +115,6 @@ func (d *IdleDeadline) override(timeout time.Duration, minRate int64) idleOverri
 	d.Timeout = timeout
 	d.MinRate = minRate
 	d.transferred = 0
-	d.disabled = false
-	return o
-}
-
-// disable suspends the idle timeout until restore is called, preserving
-// HardDeadline and shifting the previous MinRate window forward on restore.
-func (d *IdleDeadline) disable() idleOverride {
-	o := idleOverride{prev: *d, at: time.Now()}
-	d.disabled = true
 	return o
 }
 
@@ -316,7 +306,6 @@ func (r *IdleTimeoutReader) HandlerDone() {
 // no read in flight.
 func (r *IdleTimeoutReader) Override(timeout time.Duration, minRate int64) (restore func()) {
 	r.mu.Lock()
-	wasIdle := r.armed == deadlineIdle
 	o := r.Deadline.override(timeout, minRate)
 	r.rearmLocked()
 	r.mu.Unlock()
@@ -324,28 +313,7 @@ func (r *IdleTimeoutReader) Override(timeout time.Duration, minRate int64) (rest
 	return func() {
 		r.mu.Lock()
 		r.Deadline.restore(o)
-		if (wasIdle || r.armed == deadlineIdle) && !r.finished && !r.unsupported && r.terminalErr == nil {
-			r.setDeadlineLocked("could not set read deadline")
-		}
-		r.mu.Unlock()
-	}
-}
-
-// Disable suspends the idle read timeout until the returned function is
-// called, leaving HardDeadline and any handler deadline in place.
-func (r *IdleTimeoutReader) Disable() (restore func()) {
-	r.mu.Lock()
-	wasIdle := r.armed == deadlineIdle
-	o := r.Deadline.disable()
-	r.rearmLocked()
-	r.mu.Unlock()
-
-	return func() {
-		r.mu.Lock()
-		r.Deadline.restore(o)
-		if (wasIdle || r.armed == deadlineIdle) && !r.finished && !r.unsupported && r.terminalErr == nil {
-			r.setDeadlineLocked("could not set read deadline")
-		}
+		r.rearmLocked()
 		r.mu.Unlock()
 	}
 }
@@ -358,10 +326,6 @@ func (r *IdleTimeoutReader) rearmLocked() {
 }
 
 func (r *IdleTimeoutReader) setDeadlineLocked(logMessage string) {
-	if r.Deadline.disabled {
-		r.releaseDeadlineLocked()
-		return
-	}
 	deadline := r.Deadline.next()
 	if !r.handlerDeadline.IsZero() && deadline.After(r.handlerDeadline) {
 		deadline = r.handlerDeadline
@@ -513,10 +477,6 @@ func (w *IdleTimeoutWriter) resetDeadline() {
 	if w.unsupported {
 		return
 	}
-	if w.Deadline.disabled {
-		w.releaseDeadline()
-		return
-	}
 
 	deadline := w.Deadline.next()
 	if !w.handlerDeadline.IsZero() && deadline.After(w.handlerDeadline) {
@@ -547,14 +507,7 @@ func (w *IdleTimeoutWriter) setWriteDeadline(deadline time.Time, logMessage stri
 // which is zero (no deadline) if there is neither. It does nothing
 // unless ClearBetweenWrites is set.
 func (w *IdleTimeoutWriter) clearDeadline() {
-	if !w.ClearBetweenWrites {
-		return
-	}
-	w.releaseDeadline()
-}
-
-func (w *IdleTimeoutWriter) releaseDeadline() {
-	if !w.deadlineSet || w.unsupported {
+	if !w.ClearBetweenWrites || !w.deadlineSet || w.unsupported {
 		return
 	}
 
@@ -591,7 +544,6 @@ func (w *IdleTimeoutWriter) HandlerDone() {
 // new settings both times, since on HTTP/2 it is a timer that resets
 // the stream when it fires.
 func (w *IdleTimeoutWriter) Override(timeout time.Duration, minRate int64, maxChunk int) (restore func()) {
-	wasSet := w.deadlineSet
 	o := w.Deadline.override(timeout, minRate)
 	prevMaxChunk := w.MaxChunk
 	if maxChunk > 0 {
@@ -602,28 +554,7 @@ func (w *IdleTimeoutWriter) Override(timeout time.Duration, minRate int64, maxCh
 	return func() {
 		w.Deadline.restore(o)
 		w.MaxChunk = prevMaxChunk
-		if wasSet {
-			w.resetDeadline()
-		} else {
-			w.rearm()
-		}
-	}
-}
-
-// Disable suspends the idle write timeout until the returned function is
-// called, leaving HardDeadline and any handler deadline in place.
-func (w *IdleTimeoutWriter) Disable() (restore func()) {
-	wasSet := w.deadlineSet
-	o := w.Deadline.disable()
-	w.rearm()
-
-	return func() {
-		w.Deadline.restore(o)
-		if wasSet {
-			w.resetDeadline()
-		} else {
-			w.rearm()
-		}
+		w.rearm()
 	}
 }
 
