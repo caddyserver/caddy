@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"sync"
 	"testing"
@@ -240,6 +241,32 @@ func TestProvisionReplacesExpiredOrRenewableIntermediate(t *testing.T) {
 				t.Fatalf("leaf NotAfter %s was clamped into the expired intermediate %s", leaf.NotAfter, stored.NotAfter)
 			}
 		})
+	}
+}
+
+type readOnlyStorage struct{ certmagic.Storage }
+
+func (readOnlyStorage) Store(context.Context, string, []byte) error {
+	return errors.New("read-only storage")
+}
+
+func TestProvisionKeepsIntermediateIfRenewalFails(t *testing.T) {
+	now := time.Now()
+	storage := &certmagic.FileStorage{Path: t.TempDir()}
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	t.Cleanup(cancel)
+	root, rootKey := newTestCACert(t, "Test Root", now.Add(-time.Hour), now.Add(10*365*24*time.Hour), nil, nil)
+	stored, storedKey := newTestCACert(t, "Test Intermediate", now.Add(-6*24*time.Hour), now.Add(24*time.Hour), root, rootKey)
+
+	ca := &CA{ID: DefaultCAID, storage: readOnlyStorage{storage}}
+	storeTestKeyPair(t, storage, ca.storageKeyRootCert(), ca.storageKeyRootKey(), root, rootKey)
+	storeTestKeyPair(t, storage, ca.storageKeyIntermediateCert(), ca.storageKeyIntermediateKey(), stored, storedKey)
+
+	if err := ca.Provision(ctx, DefaultCAID, zap.NewNop()); err != nil {
+		t.Fatalf("a failed renewal must not prevent startup: %v", err)
+	}
+	if !ca.IntermediateCertificateChain()[0].Equal(stored) {
+		t.Fatal("stored intermediate was not kept")
 	}
 }
 

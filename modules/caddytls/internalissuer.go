@@ -102,6 +102,15 @@ func (iss InternalIssuer) IssuerKey() string {
 
 // Issue issues a certificate to satisfy the CSR.
 func (iss InternalIssuer) Issue(ctx context.Context, csr *x509.CertificateRequest) (*certmagic.IssuedCertificate, error) {
+	// prepare the signing authority
+	authCfg := caddypki.AuthorityConfig{
+		SignWithRoot: iss.SignWithRoot,
+	}
+	auth, err := iss.ca.NewAuthority(authCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	// get the cert (public key) that will be used for signing
 	var issuerCert *x509.Certificate
 	if iss.SignWithRoot {
@@ -111,34 +120,19 @@ func (iss InternalIssuer) Issue(ctx context.Context, csr *x509.CertificateReques
 		issuerCert = chain[0]
 	}
 
-	// ensure issued certificate does not expire later than its issuer.
-	// An issuer that is already expired must not be clamped into a
-	// negative lifetime and then used to sign.
-	lifetime := time.Duration(iss.Lifetime)
-	remaining := time.Until(issuerCert.NotAfter)
-	if remaining <= 0 {
-		iss.logger.Error("issuer certificate has expired; refusing to sign",
-			zap.Time("not_after", issuerCert.NotAfter),
-			zap.Duration("time_remaining", remaining),
-		)
+	if time.Now().After(issuerCert.NotAfter) {
 		return nil, fmt.Errorf("issuer certificate expired at %s", issuerCert.NotAfter.Format(time.RFC3339))
 	}
-	if lifetime > remaining {
-		lifetime = remaining
+
+	// ensure issued certificate does not expire later than its issuer
+	lifetime := time.Duration(iss.Lifetime)
+	if time.Now().Add(lifetime).After(issuerCert.NotAfter) {
+		lifetime = time.Until(issuerCert.NotAfter)
 		iss.logger.Warn("cert lifetime would exceed issuer NotAfter, clamping lifetime",
 			zap.Duration("orig_lifetime", time.Duration(iss.Lifetime)),
 			zap.Duration("lifetime", lifetime),
 			zap.Time("not_after", issuerCert.NotAfter),
 		)
-	}
-
-	// prepare the signing authority
-	authCfg := caddypki.AuthorityConfig{
-		SignWithRoot: iss.SignWithRoot,
-	}
-	auth, err := iss.ca.NewAuthority(authCfg)
-	if err != nil {
-		return nil, err
 	}
 
 	certChain, err := auth.SignWithContext(ctx, csr, provisioner.SignOptions{}, customCertLifetime(caddy.Duration(lifetime)))

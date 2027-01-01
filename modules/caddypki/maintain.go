@@ -15,7 +15,6 @@
 package caddypki
 
 import (
-	"crypto"
 	"crypto/x509"
 	"fmt"
 	"log"
@@ -76,28 +75,33 @@ func (p *PKI) renewCertsForCA(ca *CA) error {
 		}
 	}
 
-	// only maintain the intermediate if it's not manually provided in the config
-	if ca.Intermediate == nil {
-		if ca.needsRenewal(ca.interChain[0]) {
-			log.Info("intermediate expires soon; renewing",
-				zap.Duration("time_remaining", time.Until(ca.interChain[0].NotAfter)),
-			)
+	return ca.renewIntermediateIfNeeded(log)
+}
 
-			rootCert, rootKey, err := ca.loadOrGenRoot()
-			if err != nil {
-				return fmt.Errorf("loading root key: %v", err)
-			}
-			interCert, interKey, err := ca.genIntermediate(rootCert, rootKey)
-			if err != nil {
-				return fmt.Errorf("generating new certificate: %v", err)
-			}
-			ca.interChain, ca.interKey = []*x509.Certificate{interCert}, interKey
-
-			log.Info("renewed intermediate",
-				zap.Time("new_expiration", ca.interChain[0].NotAfter),
-			)
-		}
+// renewIntermediateIfNeeded renews the intermediate if it expires soon or has
+// expired, unless it's manually provided in the config. ca.mu must be locked.
+func (ca *CA) renewIntermediateIfNeeded(log *zap.Logger) error {
+	if ca.Intermediate != nil || !ca.needsRenewal(ca.interChain[0]) {
+		return nil
 	}
+
+	log.Info("intermediate expires soon; renewing",
+		zap.Duration("time_remaining", time.Until(ca.interChain[0].NotAfter)),
+	)
+
+	rootCert, rootKey, err := ca.loadOrGenRoot()
+	if err != nil {
+		return fmt.Errorf("loading root key: %v", err)
+	}
+	interCert, interKey, err := ca.genIntermediate(rootCert, rootKey)
+	if err != nil {
+		return fmt.Errorf("generating new certificate: %v", err)
+	}
+	ca.interChain, ca.interKey = []*x509.Certificate{interCert}, interKey
+
+	log.Info("renewed intermediate",
+		zap.Time("new_expiration", ca.interChain[0].NotAfter),
+	)
 
 	return nil
 }
@@ -113,33 +117,4 @@ func (ca *CA) needsRenewal(cert *x509.Certificate) bool {
 	renewalWindow := time.Duration(float64(lifetime) * ratio)
 	renewalWindowStart := cert.NotAfter.Add(-renewalWindow)
 	return time.Now().After(renewalWindowStart)
-}
-
-// renewIntermediateIfNeeded replaces a stored intermediate that has already
-// expired or entered its renewal window, and stores the replacement.
-// CA.Provision calls it so leaf issuance does not wait for PKI.Start, which
-// can run after the tls app has already signed.
-func (ca CA) renewIntermediateIfNeeded(
-	rootCert *x509.Certificate,
-	rootKey crypto.Signer,
-	interCertChain []*x509.Certificate,
-	interKey crypto.Signer,
-) ([]*x509.Certificate, crypto.Signer, error) {
-	if len(interCertChain) == 0 || !ca.needsRenewal(interCertChain[0]) {
-		return interCertChain, interKey, nil
-	}
-
-	ca.log.Info("intermediate expires soon; renewing",
-		zap.Duration("time_remaining", time.Until(interCertChain[0].NotAfter)),
-	)
-
-	interCert, newKey, err := ca.genIntermediate(rootCert, rootKey)
-	if err != nil {
-		return nil, nil, fmt.Errorf("renewing intermediate certificate: %v", err)
-	}
-
-	ca.log.Info("renewed intermediate",
-		zap.Time("new_expiration", interCert.NotAfter),
-	)
-	return []*x509.Certificate{interCert}, newKey, nil
 }
