@@ -21,6 +21,7 @@ func TestCELMatcherRuntimeLiterals(t *testing.T) {
 	t.Setenv("CADDY_CEL_TEST", "secret")
 	t.Setenv("CADDY_CEL_PATH", "/s*")
 	t.Setenv("CADDY_CEL_DIR", "/")
+	t.Setenv("CADDY_CEL_RANGE", "192.0.2.0/24")
 	private := filepath.Join(t.TempDir(), "synthetic.txt")
 	if err := os.WriteFile(private, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
@@ -89,6 +90,9 @@ func TestCELMatcherRuntimeLiterals(t *testing.T) {
 		{"host static template", `host('\{http.request.host}')`, "", "secret", true},
 		{"method runtime", `method({input})`, "GET", "secret", true},
 		{"tls runtime", `tls({input})`, "any", "secret", false},
+		{"remote ip runtime", `remote_ip({input})`, "192.0.2.0/24", "secret", true},
+		{"remote ip static template", `remote_ip('\{env.CADDY_CEL_RANGE}')`, "", "secret", true},
+		{"client ip runtime", `client_ip({input}, '192.0.2.0/24')`, "203.0.113.1", "secret", true},
 		{"regexp runtime unchanged", `path_regexp({input})`, "^/s.*", "secret", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,6 +111,7 @@ func TestCELMatcherRuntimeLiterals(t *testing.T) {
 			repl.Set("input", tc.input)
 			repl.Set("list", []string{"other", tc.input})
 			SetVar(req.Context(), "foo", tc.actual)
+			SetVar(req.Context(), ClientIPVarKey, "192.0.2.1")
 			SetVar(req.Context(), "{env.CADDY_CEL_TEST}", "literal-key-value")
 			got, err := m.MatchWithError(req)
 			if err != nil || got != tc.want {
@@ -180,6 +185,7 @@ func TestCELMatcherFactoryCompatibility(t *testing.T) {
 }
 
 func TestCELMatcherLiteralErrors(t *testing.T) {
+	t.Setenv("CADDY_CEL_RANGE", "192.0.2.0/24")
 	for _, tc := range []struct {
 		expr  string
 		input any
@@ -189,6 +195,8 @@ func TestCELMatcherLiteralErrors(t *testing.T) {
 		{`header({'Field': 'prefix' + {input}})`, true},
 		{`query({'token': 'secret', {input}: 'other'})`, "token"},
 		{`path_regexp({input})`, "["},
+		{`remote_ip({input})`, "{env.CADDY_CEL_RANGE}"},
+		{`client_ip({input})`, "{env.CADDY_CEL_RANGE}"},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
 			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})

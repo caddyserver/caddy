@@ -107,16 +107,15 @@ func (MatchRemoteIP) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 		// internal data type of the MatchPath value.
 		[]*cel.Type{cel.ListType(cel.StringType)},
 		// function to convert a constant list of strings to a MatchPath instance.
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
+		CELMatcherLiteralFactory(func(data ref.Val) (RequestMatcherWithError, error) {
+			ranges, err := celMatcherEscapedStrings(data)
 			if err != nil {
 				return nil, err
 			}
 
 			m := MatchRemoteIP{}
 
-			for _, input := range strList.([]string) {
+			for _, input := range ranges {
 				if input == "forwarded" {
 					return nil, errors.New("the 'forwarded' option is no longer supported; use the 'client_ip' matcher instead")
 				}
@@ -125,7 +124,7 @@ func (MatchRemoteIP) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 
 			err = m.Provision(ctx)
 			return m, err
-		},
+		}),
 	)
 }
 
@@ -220,20 +219,19 @@ func (MatchClientIP) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 		// internal data type of the MatchPath value.
 		[]*cel.Type{cel.ListType(cel.StringType)},
 		// function to convert a constant list of strings to a MatchPath instance.
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
+		CELMatcherLiteralFactory(func(data ref.Val) (RequestMatcherWithError, error) {
+			ranges, err := celMatcherEscapedStrings(data)
 			if err != nil {
 				return nil, err
 			}
 
 			m := MatchClientIP{
-				Ranges: strList.([]string),
+				Ranges: ranges,
 			}
 
 			err = m.Provision(ctx)
 			return m, err
-		},
+		}),
 	)
 }
 

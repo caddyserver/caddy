@@ -1026,6 +1026,22 @@ func celMatchLiteral(matcher any, data ref.Val, r *http.Request) (bool, bool, er
 
 var celMatcherEscapeBraces = strings.NewReplacer("{", `\{`, "}", `\}`)
 
+// celMatcherEscapedStrings converts a list of arguments for a matcher that expands
+// placeholders in its strings. Strings with runtime data are escaped to prevent that.
+func celMatcherEscapedStrings(data ref.Val) ([]string, error) {
+	native, err := celMatcherUntag(data).ConvertToNative(stringSliceType)
+	if err != nil {
+		return nil, err
+	}
+	strs, list := native.([]string), data.(traits.Lister)
+	for i := range strs {
+		if celMatcherIsRuntime(list.Get(types.Int(i))) {
+			strs[i] = celMatcherEscapeBraces.Replace(strs[i])
+		}
+	}
+	return strs, nil
+}
+
 func celMatcherVarString(value any) (string, error) {
 	switch v := value.(type) {
 	case nil:
@@ -1099,6 +1115,9 @@ func celMatcherJSONMacroExpander(funcName string) parser.MacroExpander {
 		case ast.MapKind:
 			mapExpr := arg.AsMap()
 			for _, entry := range mapExpr.Entries() {
+				if entry == nil { // CEL has already reported an error for it
+					return nil, eh.NewError(arg.ID(), "invalid map entry")
+				}
 				isStringPlaceholder := isCELStringExpr(entry.AsMapEntry().Key())
 				if !isStringPlaceholder {
 					return nil, eh.NewError(entry.ID(), "matcher map keys must be string literals")

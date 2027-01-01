@@ -746,6 +746,9 @@ func isCELTryFilesLiteral(e ast.Expr) bool {
 	case ast.MapKind:
 		mapExpr := e.AsMap()
 		for _, entry := range mapExpr.Entries() {
+			if entry == nil { // CEL has already reported an error for it
+				return false
+			}
 			mapKey := entry.AsMapEntry().Key()
 			mapVal := entry.AsMapEntry().Value()
 			if !isCELStringLiteral(mapKey) {
