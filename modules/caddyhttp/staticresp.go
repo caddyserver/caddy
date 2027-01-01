@@ -207,7 +207,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 			newVals := make([]string, len(vals))
 			for i := range vals {
 				newVals[i] = repl.ReplaceKnown(vals[i], "")
-				if !httpguts.ValidHeaderFieldValue(newVals[i]) {
+				if !validHeaderFieldValue(newVals[i]) {
 					return Error(http.StatusBadRequest, fmt.Errorf("invalid header field value for %q: %q", field, newVals[i]))
 				}
 			}
@@ -289,6 +289,20 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, next H
 	}
 
 	return nil
+}
+
+// validHeaderFieldValue reports whether v contains no control bytes other than
+// HTAB, CR, and LF. CR and LF are allowed to preserve existing multi-line
+// header configs (e.g. long Content-Security-Policy values) and net/http's
+// HTTP/1.1 newline-to-space behavior; HTTP/2 and HTTP/3 still drop them.
+func validHeaderFieldValue(v string) bool {
+	for i := range len(v) {
+		b := v[i]
+		if (b < ' ' && b != '\t' && b != '\r' && b != '\n') || b == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // htmlEscapingReplacer returns a replacer with the

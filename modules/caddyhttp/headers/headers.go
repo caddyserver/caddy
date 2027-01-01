@@ -236,8 +236,8 @@ type RespHeaderOps struct {
 }
 
 // ApplyTo applies ops to hdr using repl.
-// Invalid header field names or values (such as control bytes disallowed
-// by RFC 9110 §5.5) are skipped.
+// Invalid header field names or values (such as control bytes other than
+// HTAB, CR, and LF) are skipped.
 func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 	_ = ops.applyTo(hdr, repl)
 }
@@ -273,7 +273,7 @@ func (ops *HeaderOps) applyTo(hdr http.Header, repl *caddy.Replacer) error {
 		}
 		for _, v := range vals {
 			v = repl.ReplaceKnown(v, "")
-			if !httpguts.ValidHeaderFieldValue(v) {
+			if !validHeaderFieldValue(v) {
 				recordErr(fmt.Errorf("invalid header field value for %q: %q", fieldName, v))
 				continue
 			}
@@ -294,7 +294,7 @@ func (ops *HeaderOps) applyTo(hdr http.Header, repl *caddy.Replacer) error {
 		valid := true
 		for i := range vals {
 			newVals[i] = repl.ReplaceKnown(vals[i], "")
-			if !httpguts.ValidHeaderFieldValue(newVals[i]) {
+			if !validHeaderFieldValue(newVals[i]) {
 				recordErr(fmt.Errorf("invalid header field value for %q: %q", fieldName, newVals[i]))
 				valid = false
 				break
@@ -372,7 +372,7 @@ func (ops *HeaderOps) applyTo(hdr http.Header, repl *caddy.Replacer) error {
 					} else {
 						newVals[i] = strings.ReplaceAll(v, search, replace)
 					}
-					if !httpguts.ValidHeaderFieldValue(newVals[i]) {
+					if !validHeaderFieldValue(newVals[i]) {
 						recordErr(fmt.Errorf("invalid header field value for %q: %q", hdrFieldName, newVals[i]))
 						valid = false
 						break
@@ -461,6 +461,20 @@ func (rww *responseWriterWrapper) Write(d []byte) (int, error) {
 		rww.WriteHeader(http.StatusOK)
 	}
 	return rww.ResponseWriterWrapper.Write(d)
+}
+
+// validHeaderFieldValue reports whether v contains no control bytes other than
+// HTAB, CR, and LF. CR and LF are allowed to preserve existing multi-line
+// header configs (e.g. long Content-Security-Policy values) and net/http's
+// HTTP/1.1 newline-to-space behavior; HTTP/2 and HTTP/3 still drop them.
+func validHeaderFieldValue(v string) bool {
+	for i := range len(v) {
+		b := v[i]
+		if (b < ' ' && b != '\t' && b != '\r' && b != '\n') || b == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // Interface guards

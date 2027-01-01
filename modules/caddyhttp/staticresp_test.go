@@ -180,12 +180,16 @@ func TestStaticResponseRejectsInvalidHeaders(t *testing.T) {
 	}{
 		{"nul", "Location", "foo\x00bar", true},
 		{"soh", "Location", "foo\x01bar", true},
-		{"cr", "Location", "foo\rbar", true},
-		{"lf", "Location", "foo\nbar", true},
+		{"vt", "Location", "foo\x0bbar", true},
+		{"ff", "Location", "foo\x0cbar", true},
 		{"del", "Location", "foo\x7fbar", true},
+		{"crlf with nul", "Location", "foo\r\n\x00bar", true},
 		{"bad name", "Bad Name", "ok", true},
 		{"empty name", "", "ok", true},
 		{"htab allowed", "X-Tab", "foo\tbar", false},
+		{"cr allowed", "X-Cr", "foo\rbar", false},
+		{"lf allowed", "X-Lf", "foo\nbar", false},
+		{"crlf allowed", "Content-Security-Policy", "default-src 'self';\r\nscript-src 'self'", false},
 		{"percent encoded", "Location", "foo%00bar", false},
 		{"empty value", "X-Empty", "", false},
 	} {

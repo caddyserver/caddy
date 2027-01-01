@@ -521,9 +521,48 @@ func TestHeaderOpsRejectsInvalidHeaders(t *testing.T) {
 	invalidValues := []string{
 		"foo\x00bar",
 		"foo\x01bar",
+		"foo\x0bbar",
+		"foo\x0cbar",
+		"foo\x7fbar",
+		"foo\r\n\x00bar",
+	}
+
+	allowedValues := []string{
+		"foo\tbar",
 		"foo\rbar",
 		"foo\nbar",
-		"foo\x7fbar",
+		"default-src 'self';\r\nscript-src 'self'",
+	}
+
+	for _, okVal := range allowedValues {
+		t.Run(fmt.Sprintf("immediate_response_allowed_%q", okVal), func(t *testing.T) {
+			repl := caddy.NewReplacer()
+			repl.Set("val", okVal)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+			rr := httptest.NewRecorder()
+			h := Handler{
+				Response: &RespHeaderOps{
+					HeaderOps: &HeaderOps{
+						Set: http.Header{"Content-Security-Policy": {"{val}"}},
+					},
+				},
+			}
+			nextCalled := false
+			err := h.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+				nextCalled = true
+				return nil
+			}))
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", okVal, err)
+			}
+			if !nextCalled {
+				t.Fatal("expected next handler to run")
+			}
+			if got := rr.Header().Get("Content-Security-Policy"); got != okVal {
+				t.Fatalf("Content-Security-Policy = %q, want %q", got, okVal)
+			}
+		})
 	}
 
 	for _, bad := range invalidValues {
@@ -589,9 +628,10 @@ func TestHeaderOpsRejectsInvalidHeaders(t *testing.T) {
 				"{bad_name}": {"ignored"},
 			},
 			Set: http.Header{
-				"Location":   {"{bad}"},
-				"Set-Cookie": {"a=1", "b={bad}"},
-				"X-Tab":      {"foo\tbar"},
+				"Location":                {"{bad}"},
+				"Set-Cookie":              {"a=1", "b={bad}"},
+				"X-Tab":                   {"foo\tbar"},
+				"Content-Security-Policy": {"default-src 'self';\nscript-src 'self'"},
 			},
 			Replace: map[string][]Replacement{
 				"X-Repl": {{Search: "ok", Replace: "{bad}"}},
@@ -618,6 +658,9 @@ func TestHeaderOpsRejectsInvalidHeaders(t *testing.T) {
 		}
 		if got := hdr.Get("X-Tab"); got != "foo\tbar" {
 			t.Errorf("X-Tab = %q, want %q", got, "foo\tbar")
+		}
+		if got := hdr.Get("Content-Security-Policy"); got != "default-src 'self';\nscript-src 'self'" {
+			t.Errorf("Content-Security-Policy = %q, want %q", got, "default-src 'self';\nscript-src 'self'")
 		}
 		if got := hdr.Get("X-Repl"); got != "ok" {
 			t.Errorf("X-Repl = %q, want %q", got, "ok")
