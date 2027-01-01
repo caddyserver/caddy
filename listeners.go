@@ -16,7 +16,9 @@ package caddy
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -25,10 +27,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -498,10 +502,18 @@ func (na NetworkAddress) ListenQUIC(ctx context.Context, portOffset uint, config
 		// Require clients to verify their source address when we're handling more than 1000 handshakes per second.
 		// TODO: make tunable?
 		limiter := rate.NewLimiter(1000, 1000)
+		// Without a key, quic-go doesn't tell clients that their connection is gone, so they stall.
+		// Listeners must not share a key, or one can be used to get valid reset tokens for
+		// another's live connections (RFC 9000, section 21.11).
+		mac := hmac.New(sha256.New, quicResetSecret())
+		mac.Write([]byte(lnKey))
+		resetKey := quic.StatelessResetKey(mac.Sum(nil))
 		tr := &quic.Transport{
 			Conn:                h3ln,
 			VerifySourceAddress: func(addr net.Addr) bool { return !limiter.Allow() },
-			StatelessResetKey:   quicStatelessResetKey(),
+			StatelessResetKey:   &resetKey,
+			// the default of 4 bytes is short enough to collect the reset tokens of all IDs
+			ConnectionIDLength: 8,
 		}
 		allow0rtt := true
 		if opts.Allow0RTT != nil {
@@ -561,17 +573,50 @@ type contextAndCancelFunc struct {
 	context.CancelCauseFunc
 }
 
-// quicStatelessResetKey returns the key that the stateless reset tokens of all QUIC
-// listeners are derived from. Without a key, quic-go silently drops packets for
-// connections it no longer knows, and the client has to wait for its own timeout to
-// notice that the connection is gone. The key only lives as long as the process, so
-// connections from before a restart are not reset.
-var quicStatelessResetKey = sync.OnceValue(func() *quic.StatelessResetKey {
-	var key quic.StatelessResetKey
-	// rand.Read never returns an error.
-	_, _ = rand.Read(key[:])
-	return &key
+// quicResetSecret returns the secret that the stateless reset keys of the QUIC
+// listeners are derived from. It is stored in the local data directory, like the
+// instance ID, so that clients which didn't notice a restart, such as a laptop
+// that was asleep, are also told that their connection is gone.
+var quicResetSecret = sync.OnceValue(func() []byte {
+	secret, err := loadQUICResetSecret(quicResetSecretPath())
+	if err != nil {
+		// it still works until the next restart
+		Log().Warn("unable to store QUIC stateless reset secret", zap.Error(err))
+	}
+	return secret
 })
+
+func quicResetSecretPath() string {
+	return filepath.Join(AppDataDir(), "quic_reset.key")
+}
+
+// quicResetSecretMaxAge is for how long after Caddy was stopped the secret is
+// reused. By then, clients have given up their connections, unless they slept.
+const quicResetSecretMaxAge = 5 * time.Minute
+
+func loadQUICResetSecret(path string) ([]byte, error) {
+	var secret []byte
+	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) < quicResetSecretMaxAge {
+		secret, _ = os.ReadFile(path)
+	}
+	if len(secret) != sha256.Size {
+		secret = make([]byte, sha256.Size)
+		_, _ = rand.Read(secret) // never returns an error
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return secret, err
+		}
+		if err := os.WriteFile(path, secret, 0o600); err != nil {
+			return secret, err
+		}
+	}
+	// the modification time says when Caddy was stopped; until then, keep it
+	// in the future, so that the secret is also reused after a crash
+	return secret, setQUICResetSecretTime(path, time.Now().AddDate(1, 0, 0))
+}
+
+func setQUICResetSecretTime(path string, stopped time.Time) error {
+	return os.Chtimes(path, time.Time{}, stopped)
+}
 
 // sharedQUICState manages GetConfigForClient
 // see issue: https://github.com/caddyserver/caddy/pull/4849

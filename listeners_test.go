@@ -15,9 +15,12 @@
 package caddy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -840,48 +843,86 @@ func TestListenQUICWebTransportCapability(t *testing.T) {
 	}
 }
 
-// TestListenQUICSendsStatelessReset verifies that a packet for a connection
-// the listener doesn't know is answered with a stateless reset.
+// A packet for an unknown connection must be answered with a stateless reset. Listeners
+// must not share tokens, or one can be used to reset another's live connections.
 func TestListenQUICSendsStatelessReset(t *testing.T) {
-	probe, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("ListenPacket probe: %v", err)
-	}
-	port := uint(probe.LocalAddr().(*net.UDPAddr).Port)
-	_ = probe.Close()
+	reset := func() []byte {
+		probe, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := uint(probe.LocalAddr().(*net.UDPAddr).Port)
+		_ = probe.Close()
 
-	na := NetworkAddress{Network: "udp", Host: "127.0.0.1", StartPort: port, EndPort: port}
-	ln, err := na.ListenQUIC(context.Background(), 0, net.ListenConfig{}, ListenQUICOptions{
-		TLSConfig: &tls.Config{}, //nolint:gosec // test listener; no client handshake
-	})
-	if err != nil {
-		t.Fatalf("ListenQUIC: %v", err)
-	}
-	defer ln.Close()
+		na := NetworkAddress{Network: "udp", Host: "127.0.0.1", StartPort: port, EndPort: port}
+		ln, err := na.ListenQUIC(context.Background(), 0, net.ListenConfig{}, ListenQUICOptions{
+			TLSConfig: &tls.Config{}, //nolint:gosec // test listener; no client handshake
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
 
-	client, err := net.Dial("udp", na.JoinHostPort(0))
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer client.Close()
+		client, err := net.Dial("udp", na.JoinHostPort(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 
-	// A short header packet, as a client would send on an established connection.
-	packet := make([]byte, 100)
-	packet[0] = 0x40
-	if _, err := client.Write(packet); err != nil {
-		t.Fatalf("Write: %v", err)
+		// a short header packet, like on an established connection
+		if _, err := client.Write(append([]byte{0x40}, make([]byte, 99)...)); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, 1500)
+		n, err := client.Read(reply)
+		if err != nil {
+			t.Fatalf("no stateless reset received: %v", err)
+		}
+		// it looks like a short header packet and ends with the 16 byte token
+		if n < 21 || reply[0]&0x80 != 0 {
+			t.Fatalf("reply of %d bytes starting with %#x is not a stateless reset", n, reply[0])
+		}
+		return reply[n-16 : n]
 	}
 
-	if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
+	if first, second := reset(), reset(); bytes.Equal(first, second) {
+		t.Error("two listeners use the same token for the same connection ID")
 	}
-	reply := make([]byte, 1500)
-	n, err := client.Read(reply)
-	if err != nil {
-		t.Fatalf("no stateless reset received: %v", err)
+}
+
+func TestLoadQUICResetSecret(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "caddy", "quic_reset.key")
+	load := func() []byte {
+		t.Helper()
+		secret, err := loadQUICResetSecret(path)
+		if err != nil || len(secret) != 32 {
+			t.Fatalf("got %d bytes, error: %v", len(secret), err)
+		}
+		return secret
 	}
-	// A stateless reset looks like a short header packet and ends with the 16 byte token.
-	if n < 21 || reply[0]&0x80 != 0 {
-		t.Errorf("reply of %d bytes starting with %#x is not a stateless reset", n, reply[0])
+	stopped := func(ago time.Duration) {
+		t.Helper()
+		if err := setQUICResetSecretTime(path, time.Now().Add(-ago)); err != nil {
+			t.Fatal(err)
+		}
 	}
+
+	first := load()
+	if !bytes.Equal(load(), first) {
+		t.Error("the secret was not reused after a crash")
+	}
+	stopped(quicResetSecretMaxAge - time.Minute)
+	if !bytes.Equal(load(), first) {
+		t.Error("the secret was not reused after a restart")
+	}
+	stopped(quicResetSecretMaxAge + time.Minute)
+	second := load()
+	if bytes.Equal(second, first) {
+		t.Error("an old secret was reused")
+	}
+	if err := os.WriteFile(path, second[:5], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load() // a damaged file is replaced
 }
