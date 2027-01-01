@@ -719,7 +719,7 @@ func parseVars(h Helper) (caddyhttp.MiddlewareHandler, error) {
 func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next() // consume directive name
 	if !h.NextArg() {
-		return nil, h.ArgErr()
+		return nil, h.Err("redir needs a target; a path as the first argument is a matcher, so to redirect to a path, use: redir * /path")
 	}
 	to := h.Val()
 

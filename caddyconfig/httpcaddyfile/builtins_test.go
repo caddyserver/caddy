@@ -314,6 +314,11 @@ func TestRedirDirectiveSyntax(t *testing.T) {
 			continue
 		}
 	}
+
+	_, _, err := caddyfile.Adapter{ServerType: ServerType{}}.Adapt([]byte(":8080 {\n\tredir /new.html\n}"), nil)
+	if err == nil || !strings.Contains(err.Error(), "use: redir * /path, at Caddyfile:2") {
+		t.Errorf("expected an error that explains how to redirect to a path, got: %v", err)
+	}
 }
 
 func TestImportErrorLine(t *testing.T) {
