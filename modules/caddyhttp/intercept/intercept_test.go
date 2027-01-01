@@ -112,7 +112,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		"Content-Encoding": {"gzip"}, "Content-Range": {"bytes 0-12/13"},
 		"Content-Language": {"en"}, "Content-Location": {"/old"}, "Accept-Ranges": {"bytes"},
 		"Etag": {`"old"`}, "Last-Modified": {"Mon, 01 Jan 2024 00:00:00 GMT"},
-		"Digest": {"old"}, "Content-Digest": {"old"}, "Repr-Digest": {"old"},
+		"Digest": {"old"}, "Content-Digest": {"old"}, "Repr-Digest": {"old"}, "Content-Md5": {"old"},
 	}
 	replacement := http.Header{"X-Policy": {"original policy"}, "X-Original": {"old"}, "Content-Type": {"application/example"}}
 	withHeaders := func(base http.Header, edits func(http.Header)) http.Header {
@@ -137,6 +137,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		}
 	}
 	hints := func(w http.ResponseWriter) {
+		length := w.Header()["Content-Length"]
 		w.Header().Set("Link", "</first>")
 		w.Header().Set("Content-Length", "99")
 		w.Header().Set("Content-Type", "text/hint")
@@ -145,7 +146,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		w.Header().Set("X-Policy", "hint policy")
 		w.WriteHeader(http.StatusEarlyHints)
 		w.Header().Del("Link")
-		w.Header().Set("Content-Length", "13")
+		w.Header()["Content-Length"] = length
 		w.Header().Set("Content-Type", "application/example")
 		w.Header().Set("X-Policy", "original policy")
 	}
@@ -226,6 +227,11 @@ func TestInterceptResponseOwnership(t *testing.T) {
 			h.Set("ETag", `"old"`)
 			h.Set("Content-Encoding", "gzip")
 		})},
+		{name: "replacement sets the same length", body: originalBody, route: func(w http.ResponseWriter, _ *http.Request) error {
+			w.Header().Set("Content-Length", "13")
+			_, err := io.WriteString(w, "Hello, Caddy!")
+			return err
+		}, wantStatuses: []int{200}, wantBody: "Hello, Caddy!", wantHeaders: withHeaders(replacement, func(h http.Header) { h.Set("Content-Length", "13") })},
 		{name: "second proxy appends representation headers", body: originalBody, route: func(w http.ResponseWriter, r *http.Request) error {
 			// Model reverse_proxy's append of the second upstream response headers.
 			w.Header().Add("Content-Length", "14")
@@ -326,6 +332,10 @@ func TestInterceptResponseOwnership(t *testing.T) {
 			wantStatuses: []int{200}, wantBody: originalBody, wantHeaders: allTrailers, wantInitial: wantInitialTrailers, wantTrailers: wantTrailers},
 		{name: "trailers replacement", body: originalBody, upstream: trailers, lateHeaders: trailerValues,
 			route: statusOnly(200), wantStatuses: []int{200}, wantHeaders: replacement},
+		{name: "trailers copy headers then replacement", body: originalBody, upstream: trailers, lateHeaders: trailerValues,
+			route: func(w http.ResponseWriter, r *http.Request) error {
+				return handleresponse.CopyResponseHeadersHandler{}.ServeHTTP(w, r, caddyhttp.HandlerFunc(statusOnly(200)))
+			}, wantStatuses: []int{200}, wantHeaders: withHeaders(trailers, func(h http.Header) { h.Del("Trailer") })},
 		{name: "own trailers", body: originalBody, upstream: trailers, lateHeaders: trailerValues,
 			route: func(w http.ResponseWriter, _ *http.Request) error {
 				w.Header().Set("Trailer", "X-New-Trailer")
@@ -341,11 +351,11 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		{name: "error before commitment", body: originalBody, handlers: []caddyhttp.MiddlewareHandler{deferredHeaders}, route: func(w http.ResponseWriter, _ *http.Request) error {
 			editHeaders(w.Header())
 			return failure
-		}, wantHeaders: preHeaders, wantErr: failure},
+		}, wantHeaders: withHeaders(replacement, editHeaders), wantErr: failure},
 		{name: "error after hints", body: originalBody, route: func(w http.ResponseWriter, _ *http.Request) error {
 			hints(w)
 			return failure
-		}, wantStatuses: []int{103, 103}, wantHeaders: preHeaders, wantErr: failure},
+		}, wantStatuses: []int{103, 103}, wantHeaders: replacement, wantErr: failure},
 		{name: "error after commitment", body: originalBody, route: func(w http.ResponseWriter, r *http.Request) error {
 			if err := writeBody(w, r); err != nil {
 				return err

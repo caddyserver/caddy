@@ -1480,11 +1480,11 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 			},
 		}
 
-		// handlers past this proxy (e.g. in forward_auth's 2xx response
-		// flow) get the response of the enclosing route again, if any
+		// if this proxy is in another handle_response route, handlers past
+		// this proxy (e.g. in forward_auth's 2xx response flow) get the
+		// response of that route again
 		routeNext := next
-		if next != nil {
-			outer := handleresponse.FromRequest(origReq)
+		if outer := handleresponse.FromRequest(origReq); outer != nil {
 			routeNext = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
 				return next.ServeHTTP(w, handleresponse.WithResponse(r, outer))
 			})

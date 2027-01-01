@@ -186,12 +186,12 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	}
 
 	interceptedHeaders := w.Header().Clone()
-	routeHeaders := interceptedHeaders.Clone()
 	writer := &responseWriter{
 		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
-		header:                routeHeaders,
+		header:                maps.Clone(w.Header()),
+		before:                preInterceptHeaders,
 		intercepted:           interceptedHeaders,
-		inherited:             maps.Clone(routeHeaders),
+		inherited:             maps.Clone(w.Header()),
 	}
 	// A route's response middleware may buffer until its next handler returns.
 	// Restore trailers after the entire route has finished writing the body.
@@ -205,6 +205,7 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		Header: func() http.Header {
 			// the trailers only belong to the original body
 			h := interceptedHeaders.Clone()
+			detachTrailers(h)
 			h.Del("Trailer")
 			return h
 		},
@@ -221,7 +222,11 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	r = handleresponse.WithResponse(r, original)
 	if err := rec.handler.Routes.Compile(fallback).ServeHTTP(writer, r); err != nil {
 		if !writer.committed {
-			replaceHeaders(w.Header(), preInterceptHeaders)
+			// keep the route's headers, such as WWW-Authenticate,
+			// but the error response has its own body
+			writer.removeOriginalHeaders()
+			writer.removeInheritedHeader("Content-Type")
+			replaceHeaders(w.Header(), writer.header)
 		}
 		return err
 	}

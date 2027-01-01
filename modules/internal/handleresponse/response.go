@@ -37,8 +37,8 @@ type Response struct {
 
 const responseCtxKey caddy.CtxKey = "handle_response_original"
 
-// WithResponse returns r with the original response for copy_response and
-// copy_response_headers. If resp is nil, they can't be used.
+// WithResponse returns r with the original response
+// for copy_response and copy_response_headers.
 func WithResponse(r *http.Request, resp *Response) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), responseCtxKey, resp))
 }

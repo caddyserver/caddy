@@ -32,6 +32,7 @@ import (
 type responseWriter struct {
 	*caddyhttp.ResponseWriterWrapper
 	header      http.Header
+	before      http.Header // as they were before the original response
 	intercepted http.Header
 	inherited   http.Header // shares its slices with header, to detect reassignment
 	committed   bool
@@ -82,7 +83,7 @@ func (w *responseWriter) WriteHeader(status int) {
 		}
 		replaceHeaders(w.ResponseWriter.Header(), hints)
 		w.ResponseWriter.WriteHeader(status)
-		replaceHeaders(w.ResponseWriter.Header(), w.intercepted)
+		replaceHeaders(w.ResponseWriter.Header(), w.inherited)
 		return
 	}
 	if w.passthrough {
@@ -93,24 +94,11 @@ func (w *responseWriter) WriteHeader(status int) {
 		// the initial header block is committed. Restore them after the body.
 		w.trailers = detachTrailers(w.header)
 	} else {
-		for _, field := range representationHeaders {
-			// Handlers like file_server don't replace an existing Content-Type,
-			// so removing it here would make net/http sniff the body.
-			if field == "Content-Type" && slices.Equal(w.header[field], w.intercepted[field]) {
-				continue
-			}
-			w.removeInheritedHeader(field)
-		}
-		w.removeInheritedHeader("Trailer")
-		for _, declaration := range w.intercepted.Values("Trailer") {
-			for field := range strings.SplitSeq(declaration, ",") {
-				w.removeInheritedHeader(http.CanonicalHeaderKey(strings.TrimSpace(field)))
-			}
-		}
-		for field := range w.intercepted {
-			if strings.HasPrefix(field, http.TrailerPrefix) {
-				w.removeInheritedHeader(field)
-			}
+		w.removeOriginalHeaders()
+		// Handlers like file_server don't replace an existing Content-Type,
+		// so removing it here would make net/http sniff the body.
+		if !slices.Equal(w.header["Content-Type"], w.intercepted["Content-Type"]) {
+			w.removeInheritedHeader("Content-Type")
 		}
 	}
 	replaceHeaders(w.ResponseWriter.Header(), w.header)
@@ -118,13 +106,37 @@ func (w *responseWriter) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
-// removeInheritedHeader removes the values of field that the route did not set.
-// A handler that sets a field, even to the same value, assigns a new slice.
+// removeOriginalHeaders removes the headers that describe the
+// original body, except Content-Type, and its trailers.
+func (w *responseWriter) removeOriginalHeaders() {
+	for _, field := range representationHeaders {
+		if field != "Content-Type" {
+			w.removeInheritedHeader(field)
+		}
+	}
+	w.removeInheritedHeader("Trailer")
+	for _, declaration := range w.intercepted.Values("Trailer") {
+		for field := range strings.SplitSeq(declaration, ",") {
+			w.removeInheritedHeader(http.CanonicalHeaderKey(strings.TrimSpace(field)))
+		}
+	}
+	for field := range w.intercepted {
+		if strings.HasPrefix(field, http.TrailerPrefix) {
+			w.removeInheritedHeader(field)
+		}
+	}
+}
+
+// removeInheritedHeader removes the values of field that came with the original
+// response, unless the route set them. A handler that sets a field, even to the
+// same value, assigns a new slice.
 func (w *responseWriter) removeInheritedHeader(field string) {
 	cur, orig := w.header[field], w.intercepted[field]
+	if slices.Equal(orig, w.before[field]) {
+		return
+	}
 	if slices.Equal(cur, orig) {
-		// a stale length is never worth keeping, since net/http can compute it
-		if field == "Content-Length" || len(cur) == 0 || &cur[0] == &w.inherited[field][0] {
+		if len(cur) == 0 || &cur[0] == &w.inherited[field][0] {
 			delete(w.header, field)
 		}
 	} else if len(orig) > 0 && len(cur) > len(orig) && slices.Equal(cur[:len(orig)], orig) {
@@ -183,13 +195,15 @@ func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, brw, err
 }
 
+// replaceHeaders keeps the slices, so that if the route of another
+// intercept handler runs this one, it can tell which headers changed.
 func replaceHeaders(dst, src http.Header) {
 	clear(dst)
-	maps.Copy(dst, src.Clone())
+	maps.Copy(dst, src)
 }
 
 var representationHeaders = []string{
 	"Content-Length", "Content-Type", "Content-Encoding", "Content-Range",
 	"Content-Language", "Content-Location", "Accept-Ranges", "Etag",
-	"Last-Modified", "Digest", "Content-Digest", "Repr-Digest",
+	"Last-Modified", "Digest", "Content-Digest", "Repr-Digest", "Content-Md5",
 }

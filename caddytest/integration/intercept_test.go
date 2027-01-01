@@ -123,6 +123,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		handle /upstream {
 			header Content-Length 13
 			header Content-Type application/example
+			header Content-Language en
 			header X-Original old
 			respond "Hello, World!"
 		}
@@ -143,6 +144,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 			copy_response
 		}
 		handle {
+			header Content-Location /before-intercept
 			intercept {
 				handle_response {
 					handle /replace {
@@ -194,9 +196,22 @@ func TestInterceptResponseOwnership(t *testing.T) {
 							respond "Hello, Caddy2!"
 						}
 					}
+					handle /nested {
+						intercept {
+							handle_response {
+								header X-Added yes
+							}
+						}
+						respond "Hello, Caddy2!"
+					}
 					handle /error {
 						header X-Original changed
 						error "fallback" 503
+					}
+					handle /basic-auth {
+						basic_auth {
+							Bob $2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG
+						}
 					}
 				}
 			}
@@ -215,7 +230,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		body    string
 		headers map[string]string
 	}{
-		{"/replace", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "X-Original": "old"}},
+		{"/replace", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Language": "", "Content-Location": "/before-intercept", "X-Original": "old"}},
 		{"/headers", 200, "Hello, World!", map[string]string{"Content-Length": "13", "Content-Type": "application/example", "X-Original": "", "X-Added": "yes"}},
 		{"/proxy-replace", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/replacement"}},
 		{"/status", 204, "", map[string]string{"Content-Length": "", "X-Original": "old"}},
@@ -225,8 +240,10 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		{"/copy-headers", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/example"}},
 		{"/auth-copy", 201, "Hello, World!", map[string]string{"Content-Length": "13", "Content-Type": "application/example", "X-Auth": ""}},
 		{"/auth-copy-headers", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Type": "application/example", "X-Auth": "", "X-Seen-Auth": "allowed"}},
-		{"/auth-outside-copy", 500, "fallback", nil},
-		{"/error", 503, "fallback", map[string]string{"X-Original": "", "Content-Length": "8"}},
+		{"/auth-outside-copy", 200, "auth service reply", nil},
+		{"/nested", 200, "Hello, Caddy2!", map[string]string{"Content-Length": "14", "Content-Language": "", "X-Added": "yes"}},
+		{"/error", 503, "fallback", map[string]string{"X-Original": "changed", "Content-Length": "8", "Content-Type": "text/plain; charset=utf-8"}},
+		{"/basic-auth", 401, "fallback", map[string]string{"Www-Authenticate": `Basic realm="restricted"`, "Content-Length": "8"}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			resp, _ := tester.AssertGetResponse("http://localhost:9080"+tc.path, tc.status, tc.body)
