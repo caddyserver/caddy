@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -404,12 +405,14 @@ func (st ServerType) buildTLSApp(
 		if err != nil {
 			return nil, warnings, err
 		}
-		for _, publication := range tlsApp.EncryptedClientHello.Publication {
-			if publication.Domains != nil {
-				continue
-			}
-			for host := range echOffHosts {
-				return nil, warnings, fmt.Errorf("ech: %s uses 'ech off', but a catch-all site publishes ECH configs for every hostname", host)
+		for _, host := range slices.Sorted(maps.Keys(echOffHosts)) {
+			for _, publication := range tlsApp.EncryptedClientHello.Publication {
+				if publication.Domains == nil {
+					return nil, warnings, fmt.Errorf("ech: %s uses 'ech off', but a catch-all site publishes ECH configs for every hostname", host)
+				}
+				if slices.Contains(publication.Domains, host) {
+					return nil, warnings, fmt.Errorf("ech: %s uses 'ech off' in one site block, but another site block publishes ECH configs for it", host)
+				}
 			}
 		}
 		// an empty list would publish every config for every hostname, so
@@ -743,6 +746,7 @@ func consolidateECHPublications(
 	isCatchAll := make(map[int]bool)
 	domainConfigs := make(map[string][]string)
 	var catchAllConfigs []string
+	hasCatchAll := false
 	for _, publication := range publications {
 		configs := slices.Sorted(slices.Values(publication.Configs))
 		i := slices.IndexFunc(consolidated, func(existing *caddytls.ECHPublication) bool {
@@ -757,21 +761,22 @@ func consolidateECHPublications(
 			i = len(consolidated) - 1
 		}
 		if len(publication.Domains) == 0 {
-			if catchAllConfigs != nil && !slices.Equal(catchAllConfigs, configs) {
+			if hasCatchAll && !slices.Equal(catchAllConfigs, configs) {
 				return nil, errors.New("ech: catch-all sites select different ECH configs")
 			}
-			for domain, assigned := range domainConfigs {
-				if !slices.Equal(assigned, configs) {
+			for _, domain := range slices.Sorted(maps.Keys(domainConfigs)) {
+				if !slices.Equal(domainConfigs[domain], configs) {
 					return nil, fmt.Errorf("ech: hostname %s has conflicting ECH assignments", domain)
 				}
 			}
+			hasCatchAll = true
 			catchAllConfigs = configs
 			isCatchAll[i] = true
 			consolidated[i].Domains = nil
 			continue
 		}
 		for _, domain := range publication.Domains {
-			if catchAllConfigs != nil && !slices.Equal(catchAllConfigs, configs) {
+			if hasCatchAll && !slices.Equal(catchAllConfigs, configs) {
 				return nil, fmt.Errorf("ech: hostname %s has conflicting ECH assignments", domain)
 			}
 			if assigned, ok := domainConfigs[domain]; ok && !slices.Equal(assigned, configs) {
@@ -798,9 +803,10 @@ func newECHPublication(
 		Domains: domains,
 	}
 	if globalDNS == nil {
-		*warnings = append(*warnings, caddyconfig.Warning{
-			Message: fmt.Sprintf("ech: no DNS provider is configured for %v, so these ECH configs will not be published", configs),
-		})
+		message := fmt.Sprintf("ech: no DNS provider is configured for %v, so these ECH configs will not be published", configs)
+		if !slices.ContainsFunc(*warnings, func(warning caddyconfig.Warning) bool { return warning.Message == message }) {
+			*warnings = append(*warnings, caddyconfig.Warning{Message: message})
+		}
 		return publication
 	}
 	publication.PublishersRaw = echDNSPublisher(globalDNS, warnings)

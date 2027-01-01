@@ -848,6 +848,53 @@ internal.example.com {
 	}
 }
 
+func TestSiteBlockECHOffRejectsPublicationFromAnotherSiteBlock(t *testing.T) {
+	tests := map[string]string{
+		"default": `{
+	dns test
+	ech global-public.example.net
+}
+
+example.com {
+	tls {
+		ech off
+	}
+}
+
+example.com:8443 {
+}`,
+		"profile": `{
+	ech {
+		profile main public.example.net {
+			dns test
+		}
+	}
+}
+
+example.com {
+	tls {
+		ech off
+	}
+}
+
+example.com:8443 {
+	tls {
+		ech main
+	}
+}`,
+	}
+
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := adapter.Adapt([]byte(input), nil)
+			if err == nil || !strings.Contains(err.Error(), "example.com") {
+				t.Fatalf("expected 'ech off' to conflict with another site block of the same host, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestSiteBlockECHOffOnEveryNamedSitePublishesNothing(t *testing.T) {
 	ech := adaptECH(t, `{
 	dns test
