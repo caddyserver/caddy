@@ -107,8 +107,8 @@ func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- 
 			var err error
 			keysCopy, err = s.stekConfig.RotateSTEKs(keysCopy)
 			if err != nil {
-				// TODO: improve this handling
-				s.logger.Error("generating STEK", zap.Error(err))
+				s.logger.Error("generating STEK, will retry in 1 minute", zap.Error(err))
+				s.timer.Reset(time.Minute)
 				continue
 			}
 
@@ -119,17 +119,17 @@ func (s *standardSTEKProvider) rotate(doneChan <-chan struct{}, keysChan chan<- 
 			lastRotation = now
 			mutex.Unlock()
 
-			// send the updated keys to the service
-			keysChan <- keysCopy
+			// send the updated keys to the service, or exit if stopped
+			select {
+			case keysChan <- keysCopy:
+			case <-doneChan:
+				return
+			}
 
-			// timer channel is already drained, so reset directly (see godoc)
 			s.timer.Reset(time.Duration(s.stekConfig.RotationInterval))
 
 		case <-doneChan:
-			// again, see godocs for why timer is stopped this way
-			if !s.timer.Stop() {
-				<-s.timer.C
-			}
+			s.timer.Stop()
 			return
 		}
 	}

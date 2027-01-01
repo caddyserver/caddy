@@ -217,22 +217,22 @@ func (s *Provider) rotate(doneChan <-chan struct{}, keysChan chan<- [][32]byte) 
 		case <-s.timer.C:
 			dstek, err := s.getSTEK()
 			if err != nil {
-				// TODO: improve this handling
-				s.logger.Error("loading STEK", zap.Error(err))
+				s.logger.Error("loading STEK, will retry in 1 minute", zap.Error(err))
+				s.timer.Reset(time.Minute)
 				continue
 			}
 
-			// send the updated keys to the service
-			keysChan <- dstek.Keys
+			// send the updated keys to the service, or exit if stopped
+			select {
+			case keysChan <- dstek.Keys:
+			case <-doneChan:
+				return
+			}
 
-			// timer channel is already drained, so reset directly (see godoc)
 			s.timer.Reset(time.Until(dstek.NextRotation))
 
 		case <-doneChan:
-			// again, see godocs for why timer is stopped this way
-			if !s.timer.Stop() {
-				<-s.timer.C
-			}
+			s.timer.Stop()
 			return
 		}
 	}
