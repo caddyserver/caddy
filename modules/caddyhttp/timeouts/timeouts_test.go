@@ -348,3 +348,48 @@ func TestTimeoutsRearmReadDeadlineHTTP2(t *testing.T) {
 	require.Equal(t, 2, resp.ProtoMajor)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	read, write time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error  { d.read = t; return nil }
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error { d.write = t; return nil }
+
+func TestTimeoutsNegativeDisablesServerWide(t *testing.T) {
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	ctrl := http.NewResponseController(rec)
+	server := caddyhttp.IdleDeadline{Start: time.Now(), Timeout: time.Minute}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+	reader := &caddyhttp.IdleTimeoutReader{ReadCloser: req.Body, Ctrl: ctrl, Deadline: server, Logger: zap.NewNop()}
+	writer := &caddyhttp.IdleTimeoutWriter{
+		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: rec}, Ctrl: ctrl, Deadline: server, Logger: zap.NewNop(),
+	}
+	req.Body = reader
+	req = req.WithContext(caddyhttp.ContextWithIdleTimeouts(req.Context(), reader, writer))
+
+	transfer := func() (read, write time.Duration) {
+		_, err := reader.Read(make([]byte, 1))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("a"))
+		require.NoError(t, err)
+		return time.Until(rec.read), time.Until(rec.write)
+	}
+	assertServerWide := func() {
+		read, write := transfer()
+		assert.LessOrEqual(t, read, time.Minute)
+		assert.LessOrEqual(t, write, time.Minute)
+	}
+
+	assertServerWide()
+	tm := Timeouts{ReadTimeout: -1, WriteTimeout: -1, logger: zap.NewNop()}
+	err := tm.ServeHTTP(writer, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		read, write := transfer()
+		assert.Greater(t, read, 365*24*time.Hour)
+		assert.Greater(t, write, 365*24*time.Hour)
+		return nil
+	}))
+	require.NoError(t, err)
+	assertServerWide()
+}

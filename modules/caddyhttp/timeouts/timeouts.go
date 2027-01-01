@@ -15,6 +15,7 @@
 package timeouts
 
 import (
+	"math"
 	"net/http"
 	"time"
 
@@ -38,7 +39,8 @@ type Timeouts struct {
 	// How long to allow a read from the request body to stall before
 	// aborting the connection, reset on every successful read (like the
 	// server-wide read_idle_timeout, but scoped to routes matching this
-	// handler). If zero, the server-wide setting applies.
+	// handler). If zero, the server-wide setting applies. If negative,
+	// reads have no idle timeout.
 	// EXPERIMENTAL. Subject to change/removal.
 	ReadTimeout time.Duration `json:"read_timeout,omitempty"`
 
@@ -52,7 +54,8 @@ type Timeouts struct {
 	// How long to allow a write to the client to stall before aborting
 	// the connection, reset on every successful write (like the
 	// server-wide write_idle_timeout, but scoped to routes matching this
-	// handler). If zero, the server-wide setting applies.
+	// handler). If zero, the server-wide setting applies. If negative,
+	// writes have no idle timeout.
 	// EXPERIMENTAL. Subject to change/removal.
 	WriteTimeout time.Duration `json:"write_timeout,omitempty"`
 
@@ -73,6 +76,9 @@ type Timeouts struct {
 	logger *zap.Logger
 }
 
+// noTimeout is long enough to never expire.
+const noTimeout time.Duration = math.MaxInt64
+
 // CaddyModule returns the Caddy module information.
 func (Timeouts) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -87,7 +93,7 @@ func (t *Timeouts) Provision(ctx caddy.Context) error {
 }
 
 func (t Timeouts) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	if t.ReadTimeout <= 0 && t.WriteTimeout <= 0 {
+	if t.ReadTimeout == 0 && t.WriteTimeout == 0 {
 		return next.ServeHTTP(w, r)
 	}
 
@@ -99,6 +105,14 @@ func (t Timeouts) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	var wrapped bool
 	var rc *http.ResponseController
 	start := time.Now()
+
+	// a negative timeout only matters if there is one to override
+	if t.ReadTimeout < 0 && idleReader != nil {
+		defer idleReader.Override(noTimeout, 0)()
+	}
+	if t.WriteTimeout < 0 && idleWriter != nil {
+		defer idleWriter.Override(noTimeout, 0, t.MaxWriteChunk)()
+	}
 
 	if t.ReadTimeout > 0 && r.Body != nil {
 		if idleReader != nil {
