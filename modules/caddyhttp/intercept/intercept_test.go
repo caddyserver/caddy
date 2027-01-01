@@ -33,7 +33,7 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
+	"github.com/caddyserver/caddy/v2/modules/internal/handleresponse"
 )
 
 type routeFunc func(http.ResponseWriter, *http.Request) error
@@ -151,7 +151,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 	}
 	copyStatus := func(status caddyhttp.WeakString) routeFunc {
 		return func(w http.ResponseWriter, r *http.Request) error {
-			return (reverseproxy.CopyResponseHandler{StatusCode: status}).ServeHTTP(w, r, nil)
+			return (handleresponse.CopyResponseHandler{StatusCode: status}).ServeHTTP(w, r, nil)
 		}
 	}
 	trailers := withHeaders(original, func(h http.Header) {
@@ -168,7 +168,7 @@ func TestInterceptResponseOwnership(t *testing.T) {
 	})
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	defer cancel()
-	copyHeaders := &reverseproxy.CopyResponseHeadersHandler{Include: []string{"etag", "Content-Length"}}
+	copyHeaders := &handleresponse.CopyResponseHeadersHandler{Include: []string{"etag", "Content-Length"}}
 	if err := copyHeaders.Provision(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -246,11 +246,11 @@ func TestInterceptResponseOwnership(t *testing.T) {
 			return copyHeaders.ServeHTTP(w, r, caddyhttp.HandlerFunc(writeBody))
 		}, wantStatuses: []int{200}, wantBody: replacementBody, wantHeaders: withHeaders(replacement, func(h http.Header) { h.Set("ETag", `"old"`) })},
 		{name: "copy response", body: originalBody, status: 202, route: func(w http.ResponseWriter, r *http.Request) error {
-			return (reverseproxy.CopyResponseHandler{}).ServeHTTP(w, r, nil)
+			return (handleresponse.CopyResponseHandler{}).ServeHTTP(w, r, nil)
 		}, wantStatuses: []int{202}, wantBody: originalBody, wantHeaders: original},
 		{name: "copy response override", body: originalBody, route: func(w http.ResponseWriter, r *http.Request) error {
 			r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer).Set("override", "201")
-			return (reverseproxy.CopyResponseHandler{StatusCode: "{override}"}).ServeHTTP(w, r, nil)
+			return (handleresponse.CopyResponseHandler{StatusCode: "{override}"}).ServeHTTP(w, r, nil)
 		}, wantStatuses: []int{201}, wantBody: originalBody, wantHeaders: original},
 		{name: "copy response 204", body: originalBody, route: copyStatus("204"), wantStatuses: []int{204}, wantHeaders: noContentHeaders},
 		{name: "copy response 304", body: originalBody, route: copyStatus("304"), wantStatuses: []int{304}, wantHeaders: original},
@@ -478,7 +478,7 @@ func TestInterceptHTTP1ShortTrailerPrefixFallback(t *testing.T) {
 		route caddyhttp.MiddlewareHandler
 	}{
 		{name: "header-only fallback"},
-		{name: "copy_response", route: reverseproxy.CopyResponseHandler{}},
+		{name: "copy_response", route: handleresponse.CopyResponseHandler{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var route caddyhttp.Route

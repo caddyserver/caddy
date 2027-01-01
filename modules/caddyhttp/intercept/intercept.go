@@ -15,15 +15,11 @@
 package intercept
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +31,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2/modules/internal/handleresponse"
 )
 
 func init() {
@@ -63,11 +60,8 @@ type Intercept struct {
 	// - `{http.intercept.header.*}` The headers from the response
 	HandleResponse []caddyhttp.ResponseHandler `json:"handle_response,omitempty"`
 
-	// Holds the named response matchers from the Caddyfile while adapting
-	responseMatchers map[string]caddyhttp.ResponseMatcher
-
-	// Holds the handle_response Caddyfile tokens while adapting
-	handleResponseSegments []*caddyfile.Dispenser
+	// Parses handle_response and replace_status while adapting a Caddyfile
+	responseParser handleresponse.Parser
 
 	logger *zap.Logger
 }
@@ -206,11 +200,15 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 			maps.Copy(w.Header(), writer.trailers)
 		}
 	}()
-	copyContext := &caddyhttp.ResponseCopyContext{
-		Header:           interceptedHeaders,
-		StatusCode:       rec.Status(),
-		HeadersInherited: true,
-		CopyResponse: func(rw http.ResponseWriter, _ *http.Request, status int) error {
+	original := &handleresponse.Response{
+		StatusCode: rec.Status(),
+		Header: func() http.Header {
+			// the trailers only belong to the original body
+			h := interceptedHeaders.Clone()
+			h.Del("Trailer")
+			return h
+		},
+		Write: func(rw http.ResponseWriter, _ *http.Request, status int) error {
 			return writer.writeResponse(rw, status, buf)
 		},
 	}
@@ -220,7 +218,7 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		}
 		return writer.writeResponse(rw, rec.Status(), buf)
 	})
-	r = r.WithContext(context.WithValue(r.Context(), caddyhttp.ResponseCopyCtxKey, copyContext))
+	r = handleresponse.WithResponse(r, original)
 	if err := rec.handler.Routes.Compile(fallback).ServeHTTP(writer, r); err != nil {
 		if !writer.committed {
 			replaceHeaders(w.Header(), preInterceptHeaders)
@@ -230,173 +228,6 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 
 	// A handler may return without producing output or calling next.
 	return fallback.ServeHTTP(writer, r)
-}
-
-// responseWriter delays commitment until the response route produces output.
-// After commitment, Header exposes the underlying map for response trailers.
-type responseWriter struct {
-	*caddyhttp.ResponseWriterWrapper
-	header      http.Header
-	intercepted http.Header
-	inherited   http.Header // shares its slices with header, to detect reassignment
-	committed   bool
-	passthrough bool
-	trailers    http.Header
-}
-
-func (w *responseWriter) writeResponse(rw http.ResponseWriter, status int, buf *bytes.Buffer) error {
-	w.passthrough = true
-	if status != 0 {
-		rw.WriteHeader(status)
-	}
-	if status == http.StatusNoContent || status == http.StatusNotModified || (status >= 100 && status <= 199) {
-		return nil
-	}
-	if buf.Len() > 0 {
-		_, err := io.Copy(rw, buf)
-		return err
-	}
-	return nil
-}
-
-func (w *responseWriter) Header() http.Header {
-	if w.committed {
-		return w.ResponseWriter.Header()
-	}
-	return w.header
-}
-
-func (w *responseWriter) WriteHeader(status int) {
-	if w.committed {
-		return
-	}
-	if status >= 100 && status <= 199 && status != http.StatusSwitchingProtocols {
-		hints := make(http.Header)
-		for field, values := range w.header {
-			if slices.Contains(representationHeaders, http.CanonicalHeaderKey(field)) {
-				continue
-			}
-			orig := w.intercepted[field]
-			if slices.Equal(values, orig) {
-				continue
-			}
-			if len(orig) > 0 && len(values) > len(orig) && slices.Equal(values[:len(orig)], orig) {
-				values = values[len(orig):]
-			}
-			hints[field] = values
-		}
-		replaceHeaders(w.ResponseWriter.Header(), hints)
-		w.ResponseWriter.WriteHeader(status)
-		replaceHeaders(w.ResponseWriter.Header(), w.intercepted)
-		return
-	}
-	if w.passthrough {
-		if status == http.StatusNoContent {
-			w.header.Del("Content-Length")
-		}
-		// Separate trailers after deferred header operations have run, before
-		// the initial header block is committed. Restore them after the body.
-		w.trailers = detachTrailers(w.header)
-	} else {
-		for _, field := range representationHeaders {
-			// Handlers like file_server don't replace an existing Content-Type,
-			// so removing it here would make net/http sniff the body.
-			if field == "Content-Type" && slices.Equal(w.header[field], w.intercepted[field]) {
-				continue
-			}
-			w.removeInheritedHeader(field)
-		}
-		w.removeInheritedHeader("Trailer")
-		for _, declaration := range w.intercepted.Values("Trailer") {
-			for field := range strings.SplitSeq(declaration, ",") {
-				w.removeInheritedHeader(http.CanonicalHeaderKey(strings.TrimSpace(field)))
-			}
-		}
-		for field := range w.intercepted {
-			if strings.HasPrefix(field, http.TrailerPrefix) {
-				w.removeInheritedHeader(field)
-			}
-		}
-	}
-	replaceHeaders(w.ResponseWriter.Header(), w.header)
-	w.committed = true
-	w.ResponseWriter.WriteHeader(status)
-}
-
-// removeInheritedHeader removes the values of field that the route did not set.
-// A handler that sets a field, even to the same value, assigns a new slice.
-func (w *responseWriter) removeInheritedHeader(field string) {
-	cur, orig := w.header[field], w.intercepted[field]
-	if slices.Equal(cur, orig) {
-		// a stale length is never worth keeping, since net/http can compute it
-		if field == "Content-Length" || len(cur) == 0 || &cur[0] == &w.inherited[field][0] {
-			delete(w.header, field)
-		}
-	} else if len(orig) > 0 && len(cur) > len(orig) && slices.Equal(cur[:len(orig)], orig) {
-		w.header[field] = slices.Clone(cur[len(orig):])
-	}
-}
-
-func detachTrailers(h http.Header) http.Header {
-	trailers := make(http.Header)
-	for _, declaration := range h.Values("Trailer") {
-		for field := range strings.SplitSeq(declaration, ",") {
-			field = http.CanonicalHeaderKey(strings.TrimSpace(field))
-			if values, ok := h[field]; ok && field != "Trailer" {
-				trailers[field] = values
-				delete(h, field)
-			}
-		}
-	}
-	for field, values := range h {
-		if name, ok := strings.CutPrefix(field, http.TrailerPrefix); ok {
-			trailers[field] = values
-			delete(h, field)
-			// Declare unannounced trailers before WriteHeader so HTTP/1.1
-			// uses chunked framing instead of auto-computing Content-Length.
-			h.Add("Trailer", name)
-		}
-	}
-	if len(trailers) > 0 {
-		h.Del("Content-Length")
-	}
-	return trailers
-}
-
-func (w *responseWriter) Write(p []byte) (int, error) {
-	w.WriteHeader(http.StatusOK)
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
-	w.WriteHeader(http.StatusOK)
-	return w.ResponseWriterWrapper.ReadFrom(r)
-}
-
-func (w *responseWriter) Flush() { _ = w.FlushError() }
-
-func (w *responseWriter) FlushError() error {
-	w.WriteHeader(http.StatusOK)
-	return http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	conn, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
-	if err == nil {
-		w.committed = true
-	}
-	return conn, brw, err
-}
-
-func replaceHeaders(dst, src http.Header) {
-	clear(dst)
-	maps.Copy(dst, src.Clone())
-}
-
-var representationHeaders = []string{
-	"Content-Length", "Content-Type", "Content-Encoding", "Content-Range",
-	"Content-Language", "Content-Location", "Accept-Ranges", "Etag",
-	"Last-Modified", "Digest", "Content-Digest", "Repr-Digest",
 }
 
 // UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
@@ -418,64 +249,19 @@ var representationHeaders = []string{
 //
 // EXPERIMENTAL: Subject to change or removal.
 func (i *Intercept) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
-	// collect the response matchers defined as subdirectives
-	// prefixed with "@" for use with "handle_response" blocks
-	i.responseMatchers = make(map[string]caddyhttp.ResponseMatcher)
-
 	d.Next() // consume the directive name
 	if d.NextArg() {
 		return d.Errf("unexpected argument '%s'; options must be in a block", d.Val())
 	}
 	for d.NextBlock(0) {
-		// if the subdirective has an "@" prefix then we
-		// parse it as a response matcher for use with "handle_response"
-		if strings.HasPrefix(d.Val(), matcherPrefix) {
-			err := caddyhttp.ParseNamedResponseMatcher(d.NewFromNextSegment(), i.responseMatchers)
-			if err != nil {
-				return err
-			}
+		// named response matchers, handle_response and replace_status
+		if ok, err := i.responseParser.ParseOption(d, &i.HandleResponse); err != nil {
+			return err
+		} else if ok {
 			continue
 		}
 
 		switch d.Val() {
-		case "handle_response":
-			// delegate the parsing of handle_response to the caller,
-			// since we need the httpcaddyfile.Helper to parse subroutes.
-			// See h.FinalizeUnmarshalCaddyfile
-			i.handleResponseSegments = append(i.handleResponseSegments, d.NewFromNextSegment())
-
-		case "replace_status":
-			args := d.RemainingArgs()
-			if len(args) != 1 && len(args) != 2 {
-				return d.Errf("must have one or two arguments: an optional response matcher, and a status code")
-			}
-
-			responseHandler := caddyhttp.ResponseHandler{}
-
-			if len(args) == 2 {
-				if !strings.HasPrefix(args[0], matcherPrefix) {
-					return d.Errf("must use a named response matcher, starting with '@'")
-				}
-				foundMatcher, ok := i.responseMatchers[args[0]]
-				if !ok {
-					return d.Errf("no named response matcher defined with name '%s'", args[0][1:])
-				}
-				responseHandler.Match = &foundMatcher
-				responseHandler.StatusCode = caddyhttp.WeakString(args[1])
-			} else if len(args) == 1 {
-				responseHandler.StatusCode = caddyhttp.WeakString(args[0])
-			}
-
-			// make sure there's no block, cause it doesn't make sense
-			if nesting := d.Nesting(); d.NextBlock(nesting) {
-				return d.Errf("cannot define routes for 'replace_status', use 'handle_response' instead.")
-			}
-
-			i.HandleResponse = append(
-				i.HandleResponse,
-				responseHandler,
-			)
-
 		default:
 			return d.Errf("unrecognized subdirective %s", d.Val())
 		}
@@ -489,70 +275,8 @@ func (i *Intercept) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //
 // EXPERIMENTAL: Subject to change or removal.
 func (i *Intercept) FinalizeUnmarshalCaddyfile(helper httpcaddyfile.Helper) error {
-	for _, d := range i.handleResponseSegments {
-		// consume the "handle_response" token
-		d.Next()
-		args := d.RemainingArgs()
-
-		if len(args) > 1 {
-			return d.Errf("too many arguments for 'handle_response': only a single response matcher name is allowed, but got: %s", args)
-		}
-
-		var matcher *caddyhttp.ResponseMatcher
-		if len(args) == 1 {
-			// the first arg should always be a matcher.
-			if !strings.HasPrefix(args[0], matcherPrefix) {
-				return d.Errf("must use a named response matcher, starting with '@'")
-			}
-
-			foundMatcher, ok := i.responseMatchers[args[0]]
-			if !ok {
-				return d.Errf("no named response matcher defined with name '%s'", args[0][1:])
-			}
-			matcher = &foundMatcher
-		}
-
-		// parse the block as routes
-		handler, err := httpcaddyfile.ParseSegmentAsSubroute(helper.WithDispenser(d.NewFromNextSegment()))
-		if err != nil {
-			return err
-		}
-		subroute, ok := handler.(*caddyhttp.Subroute)
-		if !ok {
-			return helper.Errf("segment was not parsed as a subroute")
-		}
-		i.HandleResponse = append(
-			i.HandleResponse,
-			caddyhttp.ResponseHandler{
-				Match:  matcher,
-				Routes: subroute.Routes,
-			},
-		)
-	}
-
-	// move the handle_response entries without a matcher to the end.
-	// we can't use sort.SliceStable because it will reorder the rest of the
-	// entries which may be undesirable because we don't have a good
-	// heuristic to use for sorting.
-	withoutMatchers := []caddyhttp.ResponseHandler{}
-	withMatchers := []caddyhttp.ResponseHandler{}
-	for _, hr := range i.HandleResponse {
-		if hr.Match == nil {
-			withoutMatchers = append(withoutMatchers, hr)
-		} else {
-			withMatchers = append(withMatchers, hr)
-		}
-	}
-	i.HandleResponse = append(withMatchers, withoutMatchers...)
-
-	// clean up the bits we only needed for adapting
-	i.handleResponseSegments = nil
-	i.responseMatchers = nil
-
-	return nil
+	return i.responseParser.Finalize(helper, &i.HandleResponse)
 }
-
-const matcherPrefix = "@"
 
 func parseCaddyfile(helper httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	var ir Intercept

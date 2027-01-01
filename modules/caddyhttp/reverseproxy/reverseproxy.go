@@ -48,11 +48,11 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/rewrite"
+	"github.com/caddyserver/caddy/v2/modules/internal/handleresponse"
 )
 
 // inFlightRequests uses sync.Map with atomic.Int64 for lock-free updates on the hot path
@@ -278,11 +278,8 @@ type Handler struct {
 	// Holds the parsed CIDR ranges from TrustedProxies
 	trustedProxies []netip.Prefix
 
-	// Holds the named response matchers from the Caddyfile while adapting
-	responseMatchers map[string]caddyhttp.ResponseMatcher
-
-	// Holds the handle_response Caddyfile tokens while adapting
-	handleResponseSegments []*caddyfile.Dispenser
+	// Parses handle_response and replace_status while adapting a Caddyfile
+	responseParser handleresponse.Parser
 
 	// Tracks hijacked/upgraded connections (WebSocket etc.) so they can be
 	// closed when their upstream is removed from the config.
@@ -1468,30 +1465,33 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// we use the original request here, so that any routes from 'next'
 		// see the original request rather than the proxy cloned request.
 		isFinalized := false
-		copyContext := &caddyhttp.ResponseCopyContext{
-			Header:     res.Header,
+		original := &handleresponse.Response{
 			StatusCode: res.StatusCode,
-			CopyResponse: func(w http.ResponseWriter, r *http.Request, status int) error {
+			Header: func() http.Header {
+				// hop-by-hop headers belong to the upstream connection
+				h := res.Header.Clone()
+				stripHopByHopHeaders(h)
+				return h
+			},
+			Write: func(w http.ResponseWriter, r *http.Request, status int) error {
 				res.StatusCode = status
 				isFinalized = true
 				return h.finalizeResponse(w, r, res, repl, start, logger, di.Upstream.String())
 			},
 		}
-		ctx := context.WithValue(origReq.Context(), caddyhttp.ResponseCopyCtxKey, copyContext)
 
-		// restore any outer ResponseCopyContext (or clear this proxy's)
-		// when falling through to handlers past this proxy (e.g.
-		// forward_auth's 2xx response flow)
-		outerCopyContext := origReq.Context().Value(caddyhttp.ResponseCopyCtxKey)
+		// handlers past this proxy (e.g. in forward_auth's 2xx response
+		// flow) get the response of the enclosing route again, if any
 		routeNext := next
 		if next != nil {
+			outer := handleresponse.FromRequest(origReq)
 			routeNext = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-				return next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), caddyhttp.ResponseCopyCtxKey, outerCopyContext)))
+				return next.ServeHTTP(w, handleresponse.WithResponse(r, outer))
 			})
 		}
 
 		// pass the request through the response handler routes
-		routeErr := rh.Routes.Compile(routeNext).ServeHTTP(rw, origReq.WithContext(ctx))
+		routeErr := rh.Routes.Compile(routeNext).ServeHTTP(rw, handleresponse.WithResponse(origReq, original))
 
 		// close the response body afterwards, since we don't need it anymore;
 		// either a route had 'copy_response' which already consumed the body,
