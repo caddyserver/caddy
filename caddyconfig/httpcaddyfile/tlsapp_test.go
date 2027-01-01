@@ -895,6 +895,68 @@ example.com:8443 {
 	}
 }
 
+func TestSiteBlockECHSkipsNamesECHCannotProtect(t *testing.T) {
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	output, warnings, err := adapter.Adapt([]byte(`{
+	dns test
+	ech global-public.example.net {
+		profile main public.example.net
+	}
+}
+
+default.example.com, 192.168.1.10, machine.tailnet.ts.net, {env.SITE_HOST} {
+	tls internal
+}
+
+10.0.0.1 {
+	tls {
+		ech main
+	}
+}
+
+site.example.com {
+	tls {
+		ech main
+	}
+}`), nil)
+	if err != nil {
+		t.Fatalf("adapting Caddyfile: %v", err)
+	}
+	var config struct {
+		Apps struct {
+			TLS *caddytls.TLS `json:"tls"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(output, &config); err != nil {
+		t.Fatalf("unmarshaling adapted config: %v", err)
+	}
+	ech := config.Apps.TLS.EncryptedClientHello
+	if len(ech.Publication) != 2 {
+		t.Fatalf("unexpected ECH publication count: got %d, want 2: %+v", len(ech.Publication), ech.Publication)
+	}
+	if diff := compareECHPublication(
+		ech.Publication[0],
+		[]string{"global-public.example.net"},
+		[]string{"default.example.com"},
+	); diff != "" {
+		t.Fatal(diff)
+	}
+	// the IP-only site must not turn the profile into a catch-all
+	if diff := compareECHPublication(
+		ech.Publication[1],
+		[]string{"public.example.net"},
+		[]string{"site.example.com"},
+	); diff != "" {
+		t.Fatal(diff)
+	}
+	for _, warning := range warnings {
+		if strings.Contains(warning.Message, "10.0.0.1") {
+			return
+		}
+	}
+	t.Fatalf("expected a warning about the IP-only site, got %v", warnings)
+}
+
 func TestSiteBlockECHOffOnEveryNamedSitePublishesNothing(t *testing.T) {
 	ech := adaptECH(t, `{
 	dns test

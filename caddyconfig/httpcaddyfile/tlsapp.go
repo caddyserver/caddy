@@ -138,10 +138,11 @@ func (st ServerType) buildTLSApp(
 			if len(sblockHosts) == 0 && catchAllAP != nil {
 				ap = catchAllAP
 			}
+			echNames := echInnerNames(sblockHosts)
 			if globalECHConfigured {
 				if _, ok := sblock.pile["tls.ech"]; !ok {
-					for _, host := range sblockHosts {
-						globalECHDomains[host] = struct{}{}
+					for _, name := range echNames {
+						globalECHDomains[name] = struct{}{}
 					}
 				}
 			}
@@ -151,8 +152,8 @@ func (st ServerType) buildTLSApp(
 				for _, echVal := range echVals {
 					profileName := echVal.Value.(string)
 					if profileName == echOff {
-						for _, host := range sblockHosts {
-							echOffHosts[host] = struct{}{}
+						for _, name := range echNames {
+							echOffHosts[name] = struct{}{}
 						}
 						continue
 					}
@@ -162,6 +163,14 @@ func (st ServerType) buildTLSApp(
 					}
 					if siteECH == nil {
 						return nil, warnings, fmt.Errorf("ech: unknown profile '%s'; define it with profile in the global ech option", profileName)
+					}
+					// a site without hosts is a catch-all; one whose hosts are all
+					// IP addresses or Tailscale names has nothing ECH can protect
+					if len(sblockHosts) > 0 && len(echNames) == 0 {
+						warnings = append(warnings, caddyconfig.Warning{
+							Message: fmt.Sprintf("ech: profile '%s' is not applied to %v, which has no hostname ECH can protect", profileName, slices.Sorted(slices.Values(sblockHosts))),
+						})
+						continue
 					}
 					if tlsApp.EncryptedClientHello == nil {
 						tlsApp.EncryptedClientHello = new(caddytls.ECH)
@@ -176,7 +185,7 @@ func (st ServerType) buildTLSApp(
 							tlsApp.EncryptedClientHello.Publication,
 							newECHPublication(
 								echPublicNames(siteECH.Configs),
-								slices.Clone(sblockHosts),
+								slices.Clone(echNames),
 								options["dns"],
 								&warnings,
 							),
@@ -186,7 +195,7 @@ func (st ServerType) buildTLSApp(
 					for _, publication := range siteECH.Publication {
 						publicationCopy := *publication
 						publicationCopy.Configs = slices.Clone(publication.Configs)
-						publicationCopy.Domains = slices.Clone(sblockHosts)
+						publicationCopy.Domains = slices.Clone(echNames)
 						tlsApp.EncryptedClientHello.Publication = append(
 							tlsApp.EncryptedClientHello.Publication,
 							&publicationCopy,
@@ -718,6 +727,22 @@ func echPublicNames(configs []caddytls.ECHConfiguration) []string {
 		publicNames = append(publicNames, config.PublicName)
 	}
 	return publicNames
+}
+
+// echInnerNames returns the hosts that ECH can protect. Like the names the
+// TLS app publishes by default, it leaves out IP addresses, which cannot
+// be used with ECH, and Tailscale names. It also leaves out hosts with a
+// placeholder, because publication domains are not expanded at runtime.
+func echInnerNames(hosts []string) []string {
+	names := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if host == "" || certmagic.SubjectIsIP(host) ||
+			strings.HasSuffix(host, ".ts.net") || strings.Contains(host, "{") {
+			continue
+		}
+		names = append(names, host)
+	}
+	return names
 }
 
 // cloneECH copies ech, so that adapting the site blocks does not modify
