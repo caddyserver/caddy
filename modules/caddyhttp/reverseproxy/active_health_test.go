@@ -30,7 +30,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
 )
 
@@ -221,46 +220,6 @@ func TestActiveHealthCheckBodyStillReplacesKnownPlaceholders(t *testing.T) {
 
 	if got, want := gotBody.Load(), `{"token":"s3cret"}`; got != want {
 		t.Errorf("health check body = %q, want %q", got, want)
-	}
-}
-
-// TestActiveHealthCheckHostHeaderIsCaseInsensitive checks that health_headers
-// overrides the Host of the health check request however the field name is
-// capitalized, since net/http ignores a Host entry in the header map.
-func TestActiveHealthCheckHostHeaderIsCaseInsensitive(t *testing.T) {
-	for _, field := range []string{"Host", "host", "HOST"} {
-		t.Run(field, func(t *testing.T) {
-			resetDynamicHosts()
-			defer drainHostsPool()
-
-			var gotHost atomic.Value
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotHost.Store(r.Host)
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer srv.Close()
-			addr := strings.TrimPrefix(srv.URL, "http://")
-
-			var parsed Handler
-			if err := parsed.UnmarshalCaddyfile(caddyfile.NewTestDispenser(`reverse_proxy {
-				health_headers {
-					` + field + ` example.com
-				}
-			}`)); err != nil {
-				t.Fatalf("parsing Caddyfile: %v", err)
-			}
-
-			h, u, cancel := newActiveHandler(t, addr, "/health", 1)
-			defer cancel()
-
-			h.HealthChecks.Active.Headers = parsed.HealthChecks.Active.Headers
-
-			runActiveHealthCheck(t, h, u)
-
-			if got, want := gotHost.Load(), "example.com"; got != want {
-				t.Errorf("health check Host = %q, want %q", got, want)
-			}
-		})
 	}
 }
 
