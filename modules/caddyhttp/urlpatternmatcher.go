@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"cel.dev/cel-go/cel"
-	"cel.dev/cel-go/common/types/ref"
 	"github.com/dunglas/go-urlpattern"
 
 	"github.com/caddyserver/caddy/v2"
@@ -154,48 +153,13 @@ func setURLPatternGroups(repl *caddy.Replacer, component string, c urlpattern.UR
 //	expression url_pattern('/books/:id')
 //	expression url_pattern('/books/:id', 'https://example.com')
 func (MatchURLPattern) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	pattern, err := CELMatcherImpl(
-		"url_pattern",
-		"url_pattern_request_string",
-		[]*cel.Type{cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			pattern, ok := data.Value().(string)
-			if !ok {
-				return nil, fmt.Errorf("url_pattern expects a string argument")
-			}
-
-			matcher := MatchURLPattern{Pattern: pattern}
-			err := matcher.Provision(ctx)
-
-			return &matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	patternWithBase, err := CELMatcherImpl(
-		"url_pattern",
-		"url_pattern_request_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			params, err := data.ConvertToNative(stringSliceType)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			matcher := MatchURLPattern{Pattern: strParams[0], BaseURL: strParams[1]}
-			err = matcher.Provision(ctx)
-			return &matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	envOpts := append(pattern.CompileOptions(), patternWithBase.CompileOptions()...)
-	prgOpts := append(pattern.ProgramOptions(), patternWithBase.ProgramOptions()...)
-	return NewMatcherCELLibrary(envOpts, prgOpts), nil
+	return celStringsFunction("url_pattern", 1, 2, func(args []string) (RequestMatcherWithError, error) {
+		matcher := &MatchURLPattern{Pattern: args[0]}
+		if len(args) == 2 {
+			matcher.BaseURL = args[1]
+		}
+		return matcher, matcher.Provision(ctx)
+	})
 }
 
 // UnmarshalCaddyfile implements caddyfile.Unmarshaler. Syntax:

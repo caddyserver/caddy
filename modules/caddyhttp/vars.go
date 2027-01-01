@@ -19,17 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
 
 	"cel.dev/cel-go/cel"
-	"cel.dev/cel-go/common/types/ref"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
-
-var stringSliceType = reflect.TypeFor[[]string]()
 
 func init() {
 	caddy.RegisterModule(VarsMiddleware{})
@@ -247,18 +243,9 @@ func (m VarsMatcher) MatchWithError(r *http.Request) (bool, error) {
 //	expression vars({'{magic_number}': ['3', '5']})
 //	expression vars({'{foo}': 'single_value'})
 func (VarsMatcher) CELLibrary(_ caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"vars",
-		"vars_matcher_request_map",
-		[]*cel.Type{CELTypeJSON},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			mapStrListStr, err := CELValueToMapStrList(data)
-			if err != nil {
-				return nil, err
-			}
-			return VarsMatcher(mapStrListStr), nil
-		},
-	)
+	return celMapFunction("vars", "vars_matcher_request_map", func(vars map[string][]string) (RequestMatcherWithError, error) {
+		return VarsMatcher(vars), nil
+	})
 }
 
 // MatchVarsRE matches the value of the context variables by a given regular expression.
@@ -389,59 +376,10 @@ func (m MatchVarsRE) MatchWithError(r *http.Request) (bool, error) {
 //	expression vars_regexp('foo', '{magic_number}', '[0-9]+')
 //	expression vars_regexp('{magic_number}', '[0-9]+')
 func (MatchVarsRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	unnamedPattern, err := CELMatcherImpl(
-		"vars_regexp",
-		"vars_regexp_request_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			matcher := MatchVarsRE{}
-			matcher[strParams[0]] = &MatchRegexp{
-				Pattern: strParams[1],
-				Name:    ctx.Value(MatcherNameCtxKey).(string),
-			}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	namedPattern, err := CELMatcherImpl(
-		"vars_regexp",
-		"vars_regexp_request_string_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			name := strParams[0]
-			if name == "" {
-				name = ctx.Value(MatcherNameCtxKey).(string)
-			}
-			matcher := MatchVarsRE{}
-			matcher[strParams[1]] = &MatchRegexp{
-				Pattern: strParams[2],
-				Name:    name,
-			}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	envOpts := append(unnamedPattern.CompileOptions(), namedPattern.CompileOptions()...)
-	prgOpts := append(unnamedPattern.ProgramOptions(), namedPattern.ProgramOptions()...)
-	return NewMatcherCELLibrary(envOpts, prgOpts), nil
+	return celRegexpFunction(ctx, "vars_regexp", 2, func(name string, args []string) (RequestMatcherWithError, error) {
+		matcher := MatchVarsRE{args[0]: {Name: name, Pattern: args[1]}}
+		return matcher, matcher.Provision(ctx)
+	})
 }
 
 // Validate validates m's regular expressions.

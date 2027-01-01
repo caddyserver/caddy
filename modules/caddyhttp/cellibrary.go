@@ -43,6 +43,97 @@ type CELLibraryProducer interface {
 	CELLibrary(caddy.Context) (cel.Library, error)
 }
 
+// celListFunction returns a library with a function that takes one or more
+// strings, like path('/a', '/b'). Parameter funcName is the name of the
+// generated function.
+func celListFunction(name, funcName string, newMatcher func(args []string) (RequestMatcherWithError, error)) (cel.Library, error) {
+	return CELMatcherImpl(name, funcName, []*cel.Type{cel.ListType(cel.StringType)}, celListFactory(newMatcher))
+}
+
+// celEscapedListFunction is like celListFunction, but for matchers which expand
+// placeholders in their strings when they are provisioned. Strings with runtime
+// data are escaped to prevent that.
+func celEscapedListFunction(name, funcName string, newMatcher func(args []string) (RequestMatcherWithError, error)) (cel.Library, error) {
+	return CELMatcherImpl(name, funcName, []*cel.Type{cel.ListType(cel.StringType)}, CELMatcherLiteralFactory(func(data ref.Val) (RequestMatcherWithError, error) {
+		args, err := celMatcherEscapedStrings(data)
+		if err != nil {
+			return nil, err
+		}
+		return newMatcher(args)
+	}))
+}
+
+// celMapFunction returns a library with a function that takes a map, like
+// header({'Field': 'value', 'Other-Field': ['a', 'b']}). Parameter funcName is
+// the name of the generated function.
+func celMapFunction(name, funcName string, newMatcher func(args map[string][]string) (RequestMatcherWithError, error)) (cel.Library, error) {
+	return CELMatcherImpl(name, funcName, []*cel.Type{CELTypeJSON}, func(data ref.Val) (RequestMatcherWithError, error) {
+		args, err := CELValueToMapStrList(data)
+		if err != nil {
+			return nil, err
+		}
+		return newMatcher(args)
+	})
+}
+
+// celStringsFunction returns a library with a function that takes at least
+// minArgs and at most maxArgs strings, like protocol('https'). There is a
+// generated function for each number of arguments: <name>_request_string,
+// <name>_request_string_string, and so on.
+func celStringsFunction(name string, minArgs, maxArgs int, newMatcher func(args []string) (RequestMatcherWithError, error)) (cel.Library, error) {
+	var envOptions []cel.EnvOption
+	var programOptions []cel.ProgramOption
+	for n := minArgs; n <= maxArgs; n++ {
+		factory := celListFactory(newMatcher)
+		if n == 1 {
+			// CEL passes a single argument as it is, not in a list
+			factory = func(data ref.Val) (RequestMatcherWithError, error) {
+				arg, ok := data.(types.String)
+				if !ok { // the value of a placeholder can be a list
+					return nil, fmt.Errorf("%s argument was not a string", name)
+				}
+				return newMatcher([]string{string(arg)})
+			}
+		}
+		lib, err := CELMatcherImpl(name, name+"_request"+strings.Repeat("_string", n),
+			slices.Repeat([]*cel.Type{cel.StringType}, n), factory)
+		if err != nil {
+			return nil, err
+		}
+		envOptions = append(envOptions, lib.CompileOptions()...)
+		programOptions = append(programOptions, lib.ProgramOptions()...)
+	}
+	return NewMatcherCELLibrary(envOptions, programOptions), nil
+}
+
+// celRegexpFunction returns a library with a function for a regexp matcher. It
+// takes numArgs strings after an optional name for the capture groups, which
+// is the name of the expression matcher by default.
+func celRegexpFunction(ctx caddy.Context, name string, numArgs int, newMatcher func(regexpName string, args []string) (RequestMatcherWithError, error)) (cel.Library, error) {
+	return celStringsFunction(name, numArgs, numArgs+1, func(args []string) (RequestMatcherWithError, error) {
+		var regexpName string
+		if len(args) > numArgs {
+			regexpName, args = args[0], args[1:]
+		}
+		if regexpName == "" {
+			regexpName = ctx.Value(MatcherNameCtxKey).(string)
+		}
+		return newMatcher(regexpName, args)
+	})
+}
+
+// celListFactory returns a factory for matchers that are made from a CEL list
+// of strings.
+func celListFactory(newMatcher func(args []string) (RequestMatcherWithError, error)) CELMatcherWithErrorFactory {
+	return func(data ref.Val) (RequestMatcherWithError, error) {
+		args, err := data.ConvertToNative(reflect.TypeFor[[]string]())
+		if err != nil {
+			return nil, err
+		}
+		return newMatcher(args.([]string))
+	}
+}
+
 // CELMatcherImpl creates a new cel.Library based on the following pieces of
 // data:
 //

@@ -197,6 +197,9 @@ func TestCELMatcherLiteralErrors(t *testing.T) {
 		{`path_regexp({input})`, "["},
 		{`remote_ip({input})`, "{env.CADDY_CEL_RANGE}"},
 		{`client_ip({input})`, "{env.CADDY_CEL_RANGE}"},
+		{`path_regexp({input})`, []string{"^/"}},
+		{`protocol({input})`, []string{"http"}},
+		{`url_pattern({input})`, []string{"/*"}},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
 			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})

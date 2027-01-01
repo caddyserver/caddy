@@ -31,6 +31,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
+	"reflect"
 )
 
 // celMatcherRuntimeString is a string argument with runtime data. Its native
@@ -417,7 +418,7 @@ var celMatcherEscapeBraces = strings.NewReplacer("{", `\{`, "}", `\}`)
 // celMatcherEscapedStrings converts a list of arguments for a matcher that expands
 // placeholders in its strings. Strings with runtime data are escaped to prevent that.
 func celMatcherEscapedStrings(data ref.Val) ([]string, error) {
-	native, err := celMatcherUntag(data).ConvertToNative(stringSliceType)
+	native, err := celMatcherUntag(data).ConvertToNative(reflect.TypeFor[[]string]())
 	if err != nil {
 		return nil, err
 	}
