@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.uber.org/zap"
@@ -201,13 +202,20 @@ func (p *parser) begin() error {
 		if p.definedSnippets == nil {
 			p.definedSnippets = map[string][]Token{}
 		}
-		if _, found := p.definedSnippets[name]; found {
-			return p.Errf("redeclaration of previously declared snippet %s", name)
-		}
+		// create the error before consuming the body, so it points to the declaration
+		errRedeclared := p.Errf("redeclaration of previously declared snippet %s", name)
 		// consume all tokens til matched close brace
 		tokens, err := p.blockTokens(false)
 		if err != nil {
 			return err
+		}
+		if existing, found := p.definedSnippets[name]; found {
+			// identical copies are fine, e.g. when a file is imported twice
+			if !sameSnippet(existing, tokens) {
+				return errRedeclared
+			}
+			p.block.Keys = nil
+			return nil
 		}
 		// Just as we need to track which file the token comes from, we need to
 		// keep track of which snippet the token comes from. This is helpful
@@ -386,6 +394,8 @@ func (p *parser) directives(braced bool) (bool, error) {
 // other words, call Next() to access the first token that was
 // imported.
 func (p *parser) doImport(nesting int) error {
+	start := p.cursor
+
 	// syntax checks
 	if !p.NextArg() {
 		return p.ArgErr()
@@ -432,9 +442,8 @@ func (p *parser) doImport(nesting int) error {
 		}
 	}
 
-	// splice out the import directive and its arguments
-	// (2 tokens, plus the length of args)
-	tokensBefore := p.tokens[:p.cursor-1-len(args)-len(blockTokens)]
+	// splice out the import directive, its arguments and its block
+	tokensBefore := p.tokens[:start]
 	tokensAfter := p.tokens[p.cursor+1:]
 	var importedTokens []Token
 	var nodes []string
@@ -504,7 +513,7 @@ func (p *parser) doImport(nesting int) error {
 	// run the argument replacer on the tokens
 	// golang for range slice return a copy of value
 	// similarly, append also copy value
-	for _, token := range importedTokens {
+	for i, token := range importedTokens {
 		if p.importObserver != nil && p.definedSnippets[importPattern] != nil {
 			// A snippet executes in its caller's ancestry, not the ancestry
 			// of the file expansion where it was originally declared.
@@ -512,9 +521,9 @@ func (p *parser) doImport(nesting int) error {
 		}
 		// update the token's imports to refer to import directive filename, line number and snippet name if there is one
 		if token.snippetName != "" {
-			token.imports = append(token.imports, fmt.Sprintf("%s:%d (import %s)", p.File(), p.Line(), token.snippetName))
+			token.imports = append(slices.Concat(p.Token().imports, token.imports), fmt.Sprintf("%s:%d (import %s)", p.File(), p.Line(), token.snippetName))
 		} else {
-			token.imports = append(token.imports, fmt.Sprintf("%s:%d (import)", p.File(), p.Line()))
+			token.imports = append(slices.Concat(p.Token().imports, token.imports), fmt.Sprintf("%s:%d (import)", p.File(), p.Line()))
 		}
 
 		// naive way of determine snippets, as snippets definition can only follow name + block
@@ -567,12 +576,20 @@ func (p *parser) doImport(nesting int) error {
 			if maybeSnippet {
 				tokensCopy = append(tokensCopy, token)
 			} else {
-				start := len(tokensCopy)
-				tokensCopy = append(tokensCopy, tokensToAdd...)
-				if p.importObserver != nil {
-					for i := range tokensToAdd {
-						tokensCopy[start+i].importAncestry = token.importAncestry
+				if i > 0 && importedTokens[i-1].Text == token.Text && !isNextOnNewLine(importedTokens[i-1], importedTokens[i]) {
+					return fmt.Errorf("%s is used more than once on the same line, at %s:%d", token.Text, token.File, token.Line)
+				}
+
+				// Every copy of a block has the same line numbers, so tell them
+				// apart by import chain, or a repeated {block} would be parsed
+				// as a continuation of the previous one.
+				placeholder := fmt.Sprintf("%s:%d (import %s)", token.File, token.Line, token.Text)
+				for _, blockToken := range tokensToAdd {
+					blockToken.imports = append(slices.Clip(blockToken.imports), placeholder)
+					if p.importObserver != nil {
+						blockToken.importAncestry = token.importAncestry
 					}
+					tokensCopy = append(tokensCopy, blockToken)
 				}
 			}
 			continue
@@ -598,7 +615,7 @@ func (p *parser) doImport(nesting int) error {
 	// splice the imported tokens in the place of the import statement
 	// and rewind cursor so Next() will land on first imported token
 	p.tokens = append(tokensBefore, append(tokensCopy, tokensAfter...)...)
-	p.cursor -= len(args) + len(blockTokens) + 1
+	p.cursor = start
 
 	return nil
 }
@@ -812,6 +829,27 @@ func (p *parser) isSnippet() (bool, string) {
 		return true, strings.TrimSuffix(keys[0].Text[1:], ")")
 	}
 	return false, ""
+}
+
+// sameSnippet reports whether two snippet bodies have the same meaning:
+// the same tokens, split into lines the same way, with any relative
+// imports resolving from the same directory.
+func sameSnippet(a, b []Token) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Text != b[i].Text || a[i].wasQuoted != b[i].wasQuoted {
+			return false
+		}
+		if i > 0 && isNextOnNewLine(a[i-1], a[i]) != isNextOnNewLine(b[i-1], b[i]) {
+			return false
+		}
+		if a[i].Text == "import" && filepath.Dir(a[i].File) != filepath.Dir(b[i].File) {
+			return false
+		}
+	}
+	return true
 }
 
 // read and store everything in a block for later replay.

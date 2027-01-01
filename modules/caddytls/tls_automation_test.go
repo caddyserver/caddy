@@ -1,10 +1,16 @@
 package caddytls
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/caddyserver/certmagic"
 	"go.uber.org/zap"
+
+	"github.com/caddyserver/caddy/v2"
 )
 
 func TestAutomationPolicyIDNIssuerSelection(t *testing.T) {
@@ -136,6 +142,135 @@ func TestAutomationPolicyInvalidSubject(t *testing.T) {
 	if err := ap.Provision(new(TLS)); err == nil {
 		t.Fatal("invalid policy A-label must still be rejected during provisioning")
 	}
+}
+
+// Cache maintenance must always use the TLS app of a config that is running.
+func TestCacheUsesRunningApp(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := caddy.Run(&caddy.Config{
+		Admin:   &caddy.AdminConfig{Disabled: true},
+		AppsRaw: caddy.ModuleMap{"tls": []byte(`{"disable_storage_clean": true, "cache": {"capacity": 1}}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer caddy.Stop()
+	app, err := caddy.ActiveContext().App("tls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := app.(*TLS)
+	var calls int
+	running.cacheOpts.GetConfigForCert = func(certmagic.Certificate) (*certmagic.Config, error) {
+		calls++
+		return nil, errors.New("expected by the test")
+	}
+	certCache.SetOptions(running.cacheOpts)
+
+	// maintenance only needs a config if there is a managed certificate
+	cfg := certmagic.New(certCache, certmagic.Config{
+		Storage: &certmagic.FileStorage{Path: t.TempDir()},
+		Issuers: []certmagic.Issuer{newAutomationTestIssuer(t, "test")},
+		OCSP:    certmagic.OCSPConfig{DisableStapling: true},
+	})
+	if err := cfg.ManageSync(t.Context(), []string{"example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	expectCalls := func(when string, expected int) {
+		t.Helper()
+		calls = 0
+		_ = certCache.RenewManagedCertificates(t.Context())
+		if calls != expected {
+			t.Errorf("%s: expected %d calls to the running app, got %d", when, expected, calls)
+		}
+	}
+
+	ctx, err := caddy.ProvisionContext(&caddy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := &TLS{DisableStorageClean: true, Automation: &AutomationConfig{}, Cache: &CertCacheOptions{Capacity: 2}}
+	if err := next.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expectCalls("next app provisioned", 1)
+
+	// other apps may load certificates before the next app is started
+	if err := cfg.ManageSync(t.Context(), []string{"example.net"}); err != nil {
+		t.Fatal(err)
+	}
+	expectCalls("next app has more capacity", 2)
+	if err := next.Start(); err != nil {
+		t.Fatal(err)
+	}
+	expectCalls("next app started", 0)
+
+	// this is what happens if another app then fails to start
+	if err := errors.Join(next.Stop(), next.Cleanup()); err != nil {
+		t.Fatal(err)
+	}
+	expectCalls("next config failed", 2)
+}
+
+// testEventHandler counts events by the test they are for.
+type testEventHandler struct {
+	Name string `json:"name"`
+}
+
+var testEvents = make(map[string][]string)
+
+func init() { caddy.RegisterModule(testEventHandler{}) }
+
+func (testEventHandler) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{ID: "events.handlers.test", New: func() caddy.Module { return new(testEventHandler) }}
+}
+
+func (h testEventHandler) Handle(ctx context.Context, e caddy.Event) error {
+	testEvents[h.Name] = append(testEvents[h.Name], fmt.Sprintf("%s from %s", e.Name(), e.Origin().CaddyModule().ID))
+	return ctx.Err()
+}
+
+// Certificate operations can outlive the config that started them.
+func TestEventsAfterConfigReload(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	defer caddy.Stop()
+	load := func(name string) *TLS {
+		if err := caddy.Run(&caddy.Config{
+			Admin: &caddy.AdminConfig{Disabled: true},
+			AppsRaw: caddy.ModuleMap{
+				"tls":    []byte(`{"disable_storage_clean": true}`),
+				"events": fmt.Appendf(nil, `{"subscriptions": [{"events": ["cert_obtained"], "modules": ["tls"], "handlers": [{"handler": "test", "name": %q}]}]}`, name),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		app, err := caddy.ActiveContext().App("tls")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return app.(*TLS)
+	}
+	emit := func(app *TLS, handler string) {
+		t.Helper()
+		clear(testEvents)
+		if !app.shouldEmit("cert_obtained") {
+			t.Error("event is not emitted")
+		}
+		if err := app.onEvent(t.Context(), "cert_obtained", nil); err != nil {
+			t.Error(err)
+		}
+		expected := map[string][]string{handler: {"cert_obtained from tls"}}
+		if !reflect.DeepEqual(testEvents, expected) {
+			t.Errorf("expected events %v, got %v", expected, testEvents)
+		}
+	}
+
+	first := load("first")
+	emit(first, "first")
+	second := load("second")
+	emit(first, "second")
+	emit(second, "second")
 }
 
 func automationTestTLS(t *testing.T, policies ...*AutomationPolicy) *TLS {

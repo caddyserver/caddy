@@ -200,10 +200,12 @@ func (f *ReplaceFilter) Filter(in zapcore.Field) zapcore.Field {
 // list of IP addresses, where all of the values
 // will be masked.
 type IPMaskFilter struct {
-	// The IPv4 mask, as a subnet size CIDR.
+	// The IPv4 mask, as a subnet size CIDR. If unset (0),
+	// IPv4 addresses are masked entirely (0.0.0.0).
 	IPv4MaskRaw int `json:"ipv4_cidr,omitempty"`
 
-	// The IPv6 mask, as a subnet size CIDR.
+	// The IPv6 mask, as a subnet size CIDR. If unset (0),
+	// IPv6 addresses are masked entirely (::).
 	IPv6MaskRaw int `json:"ipv6_cidr,omitempty"`
 
 	v4Mask net.IPMask
@@ -221,6 +223,10 @@ func (IPMaskFilter) CaddyModule() caddy.ModuleInfo {
 // UnmarshalCaddyfile sets up the module from Caddyfile tokens.
 func (m *IPMaskFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // consume filter name
+
+	// these are only the defaults of the Caddyfile, because
+	// in JSON, an unset size can't be distinguished from 0
+	m.IPv4MaskRaw, m.IPv6MaskRaw = 16, 32
 
 	args := d.RemainingArgs()
 	if len(args) > 2 {
@@ -280,19 +286,9 @@ func (m *IPMaskFilter) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("invalid IPv6 mask: %d (must be between 0 and 128)", m.IPv6MaskRaw)
 	}
 
-	parseRawToMask := func(rawField int, bitLen int) net.IPMask {
-		if rawField == 0 {
-			return nil
-		}
-
-		// we assume the int is a subnet size CIDR
-		// e.g. "16" being equivalent to masking the last
-		// two bytes of an ipv4 address, like "255.255.0.0"
-		return net.CIDRMask(rawField, bitLen)
-	}
-
-	m.v4Mask = parseRawToMask(m.IPv4MaskRaw, 32)
-	m.v6Mask = parseRawToMask(m.IPv6MaskRaw, 128)
+	// an unset size is a /0, which masks the whole address
+	m.v4Mask = net.CIDRMask(m.IPv4MaskRaw, 32)
+	m.v6Mask = net.CIDRMask(m.IPv6MaskRaw, 128)
 
 	return nil
 }

@@ -140,10 +140,10 @@ type TLS struct {
 	bgCtx              context.Context
 	bgCancel           context.CancelFunc
 	bgWg               *sync.WaitGroup
-	storageCleanTicker *time.Ticker
 	echRotateInterval  time.Duration
 	logger             *zap.Logger
 	events             *caddyevents.App
+	cacheOpts          certmagic.CacheOptions
 
 	serverNames   map[string]serverNameRegistration
 	serverNamesMu *sync.Mutex
@@ -197,7 +197,9 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		t.dns = dnsMod
 	}
 
-	// set up a new certificate cache; this (re)loads all certificates
+	// set up the certificate cache; if one already exists, it keeps using the
+	// running TLS app until this one is started, because its maintenance must
+	// not use a config that is still being provisioned, or fails to load
 	cacheOpts := certmagic.CacheOptions{
 		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
 			return t.getConfigForName(cert.Names[0]), nil
@@ -215,11 +217,17 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		cacheOpts.Capacity = 10000
 	}
 
+	t.cacheOpts = cacheOpts
+
 	certCacheMu.Lock()
 	if certCache == nil {
 		certCache = certmagic.NewCache(cacheOpts)
-	} else {
-		certCache.SetOptions(cacheOpts)
+	} else if running, err := caddy.ActiveContext().AppIfConfigured("tls"); err == nil && running != nil {
+		// but make room for this config's certificates, because
+		// they may be loaded before this app is started
+		opts := running.(*TLS).cacheOpts
+		opts.Capacity = max(opts.Capacity, cacheOpts.Capacity)
+		certCache.SetOptions(opts)
 	}
 	certCacheMu.Unlock()
 
@@ -258,7 +266,7 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		Storage:        ctx.Storage(),
 		Logger:         t.logger,
 		OnEvent:        t.onEvent,
-		ShouldEmitFunc: t.events.ShouldEmit,
+		ShouldEmitFunc: t.shouldEmit,
 		OCSP: certmagic.OCSPConfig{
 			DisableStapling: t.DisableOCSPStapling,
 		},
@@ -416,6 +424,13 @@ func (t *TLS) Start() error {
 		}
 	}
 
+	// now that this config is becoming active, let the cache use it
+	if t.cacheOpts.GetConfigForCert != nil {
+		certCacheMu.RLock()
+		certCache.SetOptions(t.cacheOpts)
+		certCacheMu.RUnlock()
+	}
+
 	if t.bgCtx == nil {
 		parentCtx := t.ctx.Context
 		if parentCtx == nil {
@@ -507,9 +522,6 @@ func (t *TLS) Stop() error {
 	if t.bgCancel != nil {
 		t.bgCancel()
 	}
-	if t.storageCleanTicker != nil {
-		t.storageCleanTicker.Stop()
-	}
 	// wait for all background goroutines to finish before returning,
 	// ensuring no background storage users are active when module Cleanup() runs
 	if t.bgWg != nil {
@@ -564,8 +576,10 @@ func (t *TLS) Cleanup() error {
 			}
 		}
 
-		// remove the certs
+		// remove the certs; and if this config failed to start,
+		// let the cache use the running app again
 		certCacheMu.RLock()
+		certCache.SetOptions(nextTLSApp.cacheOpts)
 		certCache.RemoveManaged(noLongerManaged)
 		certCache.Remove(noLongerLoaded)
 		certCacheMu.RUnlock()
@@ -953,7 +967,7 @@ func (t *TLS) HasCertificateForSubject(subject string) bool {
 
 // keepStorageClean starts a goroutine that immediately cleans up all
 // known storage units if it was not recently done, and then runs the
-// operation at every tick from t.storageCleanTicker.
+// operation at every storage clean interval.
 func (t *TLS) keepStorageClean() {
 	if t.bgCtx == nil {
 		parentCtx := t.ctx.Context
@@ -965,7 +979,6 @@ func (t *TLS) keepStorageClean() {
 	if t.bgWg == nil {
 		t.bgWg = new(sync.WaitGroup)
 	}
-	t.storageCleanTicker = time.NewTicker(t.storageCleanInterval())
 	t.bgWg.Add(1)
 	go func(ctx context.Context) {
 		defer t.bgWg.Done()
@@ -974,12 +987,14 @@ func (t *TLS) keepStorageClean() {
 				log.Printf("[PANIC] storage cleaner: %v\n%s", err, debug.Stack())
 			}
 		}()
+		ticker := time.NewTicker(t.storageCleanInterval())
+		defer ticker.Stop()
 		t.cleanStorageUnits(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.storageCleanTicker.C:
+			case <-ticker.C:
 				t.cleanStorageUnits(ctx)
 			}
 		}
@@ -1087,10 +1102,30 @@ func (t *TLS) caddyContext(ctx context.Context) caddy.Context {
 	return caddyCtx
 }
 
+// eventsApp returns the events app to emit to and the context to emit with.
+// Certificate operations can outlive the config that started them, so once
+// t is unloaded, its events go to the active config instead.
+func (t *TLS) eventsApp() (*caddyevents.App, caddy.Context) {
+	if t.ctx.Err() == nil {
+		return t.events, t.ctx
+	}
+	activeCtx := caddy.ActiveContext()
+	app, err := activeCtx.AppIfConfigured("events")
+	if err != nil {
+		return t.events, t.ctx
+	}
+	return app.(*caddyevents.App), t.caddyContext(activeCtx.Context)
+}
+
+func (t *TLS) shouldEmit(eventName string) bool {
+	app, _ := t.eventsApp()
+	return app.ShouldEmit(eventName)
+}
+
 // onEvent translates CertMagic events into Caddy events then dispatches them.
-func (t *TLS) onEvent(ctx context.Context, eventName string, data map[string]any) error {
-	evt := t.events.Emit(t.ctx, eventName, data)
-	return evt.Aborted
+func (t *TLS) onEvent(_ context.Context, eventName string, data map[string]any) error {
+	app, ctx := t.eventsApp()
+	return app.Emit(ctx, eventName, data).Aborted
 }
 
 // CertificateLoader is a type that can load certificates.

@@ -590,6 +590,9 @@ func (s *Server) isHyphenatedVariant(key string) bool {
 
 var defaultProtocols = []string{"h1", "h2", "h3"}
 
+// errRejected marks a request whose method or host the server refused.
+var errRejected = errors.New("request rejected")
+
 var (
 	ServerHeader = "Caddy"
 	serverHeader = []string{ServerHeader}
@@ -607,18 +610,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An absolute-form target without a path means "/" (RFC 9110 section 4.2.3),
+	// and is forwarded as such, so match it as such. CONNECT targets have no path.
+	if r.URL.Path == "" && r.Method != http.MethodConnect {
+		r.URL.Path = "/"
+	}
+
 	// Count HTTP/3 requests on connections ServeQUICConn owns. http3.Server
 	// does not track those, so shutdown uses this to tell an idle keepalive
 	// from work that still has to drain.
 	if finish := s.trackRawHTTP3Request(r); finish != nil {
 		defer finish()
-	}
-
-	// If there are listener wrappers that process tls connections but don't return a *tls.Conn, this field will be nil.
-	if r.TLS == nil {
-		if tlsConnStateFunc, ok := r.Context().Value(tlsConnectionStateFuncCtxKey).(func() *tls.ConnectionState); ok {
-			r.TLS = tlsConnStateFunc()
-		}
 	}
 
 	// enable full-duplex for HTTP/1, ensuring the entire
@@ -669,7 +671,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer idleReader.HandlerDone()
 		r.Body = idleReader
-		w = &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: w}, reader: idleReader}
+		w = idleReader.WrapResponseWriter(w)
 	}
 	if s.WriteIdleTimeout > 0 {
 		idleWriter = &IdleTimeoutWriter{
@@ -805,7 +807,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = s.Errors.WithError(r, err)
 
 	var fields []zapcore.Field
-	if s.Errors != nil && len(s.Errors.Routes) > 0 {
+	// error routes may use the host, or rely on the root that normal routes set,
+	// so don't run them for a request that was rejected before routing
+	if s.Errors != nil && len(s.Errors.Routes) > 0 && !errors.Is(err, errRejected) {
 		// execute user-defined error handling route
 		if err2 := s.errorHandlerChain.ServeHTTP(w, r); err2 == nil {
 			// user's error route handled the error response successfully, so now just log the error
@@ -945,26 +949,38 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) error {
 				)
 			}
 		}
-		return HandlerError{StatusCode: http.StatusMethodNotAllowed}
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method too long", errRejected),
+			StatusCode: http.StatusMethodNotAllowed,
+		}
+	}
+
+	// Methods are case-sensitive, so matchers don't treat "post" as POST, but
+	// many apps do. No common method has lowercase letters, so refuse them.
+	if strings.ToUpper(r.Method) != r.Method {
+		return HandlerError{
+			Err:        fmt.Errorf("%w: method %q must be uppercase", errRejected, r.Method),
+			StatusCode: http.StatusBadRequest,
+		}
 	}
 
 	// RFC 9112 section 3.2 requires rejecting HTTP/1.1 requests without Host.
 	if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
 		return HandlerError{
-			Err:        errors.New("rfc9112 forbids empty Host"),
+			Err:        fmt.Errorf("%w: rfc9112 forbids empty Host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
 
 	// The host may be used in a file path. HTTP/2 and HTTP/3 don't validate
 	// :authority, and Windows trims trailing dots, so "..." can act like "..".
-	host, _, err := net.SplitHostPort(r.Host)
+	host, _, err := splitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
 	}
 	if !httpguts.ValidHostHeader(r.Host) || (host != "" && strings.Trim(host, ".") == "") {
 		return HandlerError{
-			Err:        errors.New("invalid host"),
+			Err:        fmt.Errorf("%w: invalid host", errRejected),
 			StatusCode: http.StatusBadRequest,
 		}
 	}
@@ -990,7 +1006,7 @@ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next
 	// with servers that do not; if not enforced, client could
 	// bypass by sending benign SNI then restricted Host header
 	if s.StrictSNIHost != nil && *s.StrictSNIHost && r.TLS != nil {
-		hostname, _, err := net.SplitHostPort(r.Host)
+		hostname, _, err := splitHostPort(r.Host)
 		if err != nil {
 			hostname = r.Host // OK; probably lacked port
 		}
@@ -1408,9 +1424,17 @@ func (s *Server) shouldLogRequest(r *http.Request) bool {
 	}
 
 	// strip off the port if any, logger names are host only
-	hostWithoutPort, _, err := net.SplitHostPort(r.Host)
+	hostWithoutPort, _, err := splitHostPort(r.Host)
 	if err != nil {
 		hostWithoutPort = r.Host
+	}
+
+	// an exact match is more specific than any wildcard
+	if _, ok := s.Logs.LoggerNames[strings.ToLower(hostWithoutPort)]; ok {
+		return true
+	}
+	if slices.ContainsFunc(s.Logs.SkipHosts, func(h string) bool { return strings.EqualFold(h, hostWithoutPort) }) {
+		return false
 	}
 
 	for loggerName := range s.Logs.LoggerNames {
@@ -1927,6 +1951,7 @@ func determineTrustedProxy(r *http.Request, s *Server) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
+	ipAddr = ipAddr.Unmap()
 
 	// Check if the client is a trusted proxy
 	if s.trustedProxies == nil {
@@ -1978,7 +2003,7 @@ func trustedRealClientIP(r *http.Request, headers []string, clientIP string) str
 		if err != nil {
 			continue
 		}
-		return ipAddr.String()
+		return ipAddr.Unmap().String()
 	}
 
 	// We didn't find a valid IP
@@ -2013,6 +2038,7 @@ func strictUntrustedClientIp(r *http.Request, headers []string, trusted []netip.
 			if err != nil {
 				continue
 			}
+			ipAddr = ipAddr.Unmap()
 			if !isTrustedClientIP(ipAddr, trusted) {
 				return ipAddr.String()
 			}
@@ -2066,9 +2092,6 @@ const (
 	// To refer to the underlying connection, implement a middleware plugin
 	// that RegisterConnContext during provisioning.
 	ConnCtxKey caddy.CtxKey = "conn"
-
-	// used to get the tls connection state in the context, if available
-	tlsConnectionStateFuncCtxKey caddy.CtxKey = "tls_connection_state_func"
 
 	// For tracking whether the client is a trusted proxy
 	TrustedProxyVarKey string = "trusted_proxy"

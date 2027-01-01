@@ -4,8 +4,15 @@
 	}
 }
 
+(wrap) {
+	{block}
+}
+
 &(foo) {
 	import common
+	import wrap {
+		header X-A 1
+	}
 }
 
 localhost:9080 {
@@ -53,6 +60,20 @@ localhost:9080 {
 								{
 									"handler": "subroute",
 									"routes": [
+										{
+											"handle": [
+												{
+													"handler": "headers",
+													"response": {
+														"set": {
+															"X-A": [
+																"1"
+															]
+														}
+													}
+												}
+											]
+										},
 										{
 											"handle": [
 												{

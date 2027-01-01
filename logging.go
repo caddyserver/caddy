@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -79,6 +80,10 @@ type Logging struct {
 	// can be closed when cleaning up
 	writerKeys []string
 
+	// reopens the writers shared with the previous config,
+	// by key, once this config is running
+	reopeners map[string]func() error
+
 	owner *loggingOwner
 }
 
@@ -112,8 +117,11 @@ func (logging *Logging) openLogs(ctx Context) error {
 		return err
 	}
 
-	// then set up any other custom logs
-	for name, l := range logging.Logs {
+	// then set up any other custom logs; the order matters because
+	// the first log that opens a writer decides on its options
+	for _, name := range slices.Sorted(maps.Keys(logging.Logs)) {
+		l := logging.Logs[name]
+
 		// the default log is already set up
 		if name == DefaultLoggerName {
 			continue
@@ -331,8 +339,36 @@ func (logging *Logging) openWriter(opener WriterOpener) (io.WriteCloser, bool, e
 	if err != nil {
 		return nil, false, err
 	}
+	pooled := writer.(writerDestructor)
+	reused := loaded && !slices.Contains(logging.writerKeys, key)
+	if r, ok := pooled.WriteCloser.(writerReopener); ok && reused {
+		if logging.reopeners == nil {
+			logging.reopeners = make(map[string]func() error)
+		}
+		logging.reopeners[key] = func() error { return r.Reopen(opener) }
+	}
 	logging.writerKeys = append(logging.writerKeys, key)
-	return writer.(io.WriteCloser), !loaded, nil
+	return pooled, !loaded, nil
+}
+
+// reopenWriters lets reused writers pick up changed options and a
+// destination that was moved, e.g. by logrotate. If that fails, they
+// stay as they were.
+func (logging *Logging) reopenWriters() {
+	for key, reopen := range logging.reopeners {
+		if err := reopen(); err != nil {
+			Log().Error("reopening log writer", zap.String("writer", key), zap.Error(err))
+		}
+	}
+	logging.reopeners = nil
+}
+
+// writerReopener is a log writer that can reopen its destination if
+// it was moved, or if the options changed. The opener has the same key
+// as the one that opened the writer. If it fails, the writer must keep
+// working.
+type writerReopener interface {
+	Reopen(opener WriterOpener) error
 }
 
 // WriterOpener is a module that can open a log writer.

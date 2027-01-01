@@ -59,3 +59,46 @@ func TestServerRequestTargetForms(t *testing.T) {
 		})
 	}
 }
+
+func TestServerEmptyRequestPath(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		path, uri      string
+		matches        bool
+	}{
+		{http.MethodGet, "http://public.example", "/", "/", true},
+		{http.MethodPost, "http://public.example?a=b", "/", "/?a=b", true},
+		{http.MethodGet, "http://public.example/", "/", "/", true},
+		{http.MethodGet, "http://public.example/a%2Fb", "/a/b", "/a%2Fb", true},
+		{http.MethodGet, "/?a=b", "/", "/?a=b", true},
+		{http.MethodOptions, "*", "*", "*", false},
+		{http.MethodConnect, "public.example:443", "", "/", false},
+	} {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			raw := tc.method + " " + tc.target + " HTTP/1.1\r\nHost: public.example\r\n\r\n"
+			req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer req.Body.Close()
+			routed := false
+			server := &Server{
+				logger: zap.NewNop(), errorLogger: zap.NewNop(), accessLogger: zap.NewNop(),
+				primaryHandlerChain: HandlerFunc(func(_ http.ResponseWriter, req *http.Request) error {
+					routed = true
+					if req.URL.Path != tc.path || req.URL.RequestURI() != tc.uri {
+						t.Errorf("got path %q and URI %q, want %q and %q", req.URL.Path, req.URL.RequestURI(), tc.path, tc.uri)
+					}
+					if matches := (MatchPath{"/*"}).Match(req); matches != tc.matches {
+						t.Errorf("got path match %v, want %v", matches, tc.matches)
+					}
+					return nil
+				}),
+			}
+			server.ServeHTTP(httptest.NewRecorder(), req)
+			if !routed {
+				t.Error("request was not routed")
+			}
+		})
+	}
+}

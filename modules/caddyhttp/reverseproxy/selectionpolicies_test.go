@@ -16,9 +16,13 @@ package reverseproxy
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -657,6 +661,22 @@ func TestQueryHashPolicy(t *testing.T) {
 	}
 }
 
+func TestHeaderHashPolicyHostIsCaseInsensitive(t *testing.T) {
+	pool := testPool()
+	want := HeaderHashSelection{Field: "Host", fallback: FirstSelection{}}
+
+	for _, field := range []string{"host", "HOST"} {
+		policy := HeaderHashSelection{Field: field, fallback: FirstSelection{}}
+		for i := range 20 {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			request.Host = fmt.Sprintf("site%d.example.com", i)
+			if got, want := policy.Select(pool, request, nil), want.Select(pool, request, nil); got != want {
+				t.Errorf("field %q with host %s: got upstream %s, want %s", field, request.Host, got.Dial, want.Dial)
+			}
+		}
+	}
+}
+
 func TestURIHashPolicy(t *testing.T) {
 	pool := testPool()
 	uriPolicy := URIHashSelection{}
@@ -1186,6 +1206,16 @@ func TestCookieHashPolicyMaxAge(t *testing.T) {
 		policy.Select(testPool(), httptest.NewRequest(http.MethodGet, "/", nil), w)
 		if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge != tc.expect {
 			t.Errorf("Test %d: expected one cookie with Max-Age=%d, got %v", i, tc.expect, cookies)
+		}
+	}
+}
+
+// Clients would be sent to different upstreams if this changes.
+func TestHashIsStable(t *testing.T) {
+	const upstream = "10.0.0.1:8080"
+	for _, key := range []string{"", "192.168.1.100", strings.Repeat("/long/key", 50)} {
+		if got, want := hash(xxhash.New(), upstream, key), xxhash.Sum64String(upstream+key); got != want {
+			t.Errorf("hash of %q and %q = %d, want %d", upstream, key, got, want)
 		}
 	}
 }

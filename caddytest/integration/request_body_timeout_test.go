@@ -54,6 +54,7 @@ func TestReverseProxyRequestBodyTimeout(t *testing.T) {
                             "tls_connection_policies": [{}],
                             %s,
                             "routes": [{"handle": [%s{"handler": "reverse_proxy",
+                                "health_checks": {"passive": {"fail_duration": "30s"}},
                                 "upstreams": [{"dial": %q}]
                             }]}]
                         }}}
@@ -115,8 +116,8 @@ func TestReverseProxyRequestBodyTimeout(t *testing.T) {
 					t.Fatalf("got HTTP/%d, want HTTP/%d", resp.ProtoMajor, proto)
 				}
 				// A read timeout can also cancel the request context, so the proxy
-				// can classify it as a canceled request rather than a gateway error.
-				if resp.StatusCode != 499 && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusGatewayTimeout {
+				// can classify it as a canceled request.
+				if resp.StatusCode != 499 && resp.StatusCode != http.StatusRequestTimeout {
 					t.Errorf("unexpected timeout response status: %d", resp.StatusCode)
 				}
 				select {
@@ -127,6 +128,9 @@ func TestReverseProxyRequestBodyTimeout(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("upstream upload was not interrupted")
 				}
+
+				// the upstream must still be available
+				tester.AssertGetResponse("https://a.caddy.localhost:9443", http.StatusNoContent, "")
 			})
 		}
 	}

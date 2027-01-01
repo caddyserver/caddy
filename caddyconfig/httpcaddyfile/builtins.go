@@ -91,7 +91,7 @@ func parseBind(h Helper) ([]ConfigValue, error) {
 //	    ciphers   <cipher_suites...>
 //	    curves    <curves...>
 //	    client_auth {
-//	        mode                   [request|require|verify_if_given|require_and_verify]
+//	        mode                   [off|request|require|verify_if_given|require_and_verify]
 //	        trust_pool             <module_name> [...]
 //	        trusted_leaf_cert      <base64_der>
 //	        trusted_leaf_cert_file <filename>
@@ -242,9 +242,17 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 			}
 
 		case "client_auth":
-			cp.ClientAuthentication = &caddytls.ClientAuthentication{}
-			if err := cp.ClientAuthentication.UnmarshalCaddyfile(h.NewFromNextSegment()); err != nil {
+			segment := h.NewFromNextSegment()
+			cp.ClientAuthentication = new(caddytls.ClientAuthentication)
+			if err := cp.ClientAuthentication.UnmarshalCaddyfile(segment); err != nil {
 				return nil, err
+			}
+			if cp.ClientAuthentication.Mode == "off" {
+				// leave it empty but non-nil, to tell "off" from unspecified
+				cp.ClientAuthentication.Mode = ""
+				if cp.ClientAuthentication.Active() {
+					return nil, segment.Err("client_auth mode off cannot be combined with other client authentication options")
+				}
 			}
 		case "alpn":
 			args := h.RemainingArgs()
@@ -711,7 +719,7 @@ func parseVars(h Helper) (caddyhttp.MiddlewareHandler, error) {
 func parseRedir(h Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next() // consume directive name
 	if !h.NextArg() {
-		return nil, h.ArgErr()
+		return nil, h.Err("redir needs a target; a path as the first argument is a matcher, so to redirect to a path, use: redir * /path")
 	}
 	to := h.Val()
 

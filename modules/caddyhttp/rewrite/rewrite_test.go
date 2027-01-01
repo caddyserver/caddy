@@ -380,6 +380,86 @@ func TestRewrite(t *testing.T) {
 			expect: newRequest(t, "GET", "/foo/bar/suffix"),
 		},
 		{
+			rule:   Rewrite{StripPathPrefix: "/café"},
+			input:  newRequest(t, "GET", "/caf%C3%A9/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/café"},
+			input:  newRequest(t, "GET", "/café/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/café"},
+			input:  newRequest(t, "GET", "/CAF%C3%89/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/한"},
+			input:  newRequest(t, "GET", "/%ED%95%9C/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/k"},
+			input:  newRequest(t, "GET", "/%E2%84%AA/foo"), // Kelvin sign lowercases to k
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/café"},
+			input:  newRequest(t, "GET", "/caf%C3%A8/foo"),
+			expect: newRequest(t, "GET", "/caf%C3%A8/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathSuffix: "/café"},
+			input:  newRequest(t, "GET", "/foo/CAF%C3%89"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/%C3%A9"},
+			input:  newRequest(t, "GET", "/%c3%a9/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/raw%2F/café"},
+			input:  newRequest(t, "GET", "/raw%2F/CAF%C3%89/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathSuffix: "/raw%2F/café"},
+			input:  newRequest(t, "GET", "/foo/raw%2F/CAF%C3%89"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/%café"},
+			input:  newRequest(t, "GET", "/%25CAF%C3%89/foo"),
+			expect: newRequest(t, "GET", "/%25CAF%C3%89/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathSuffix: "/%café"},
+			input:  newRequest(t, "GET", "/foo/%25CAF%C3%89"),
+			expect: newRequest(t, "GET", "/foo/%25CAF%C3%89"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/%zcafé"},
+			input:  newRequest(t, "GET", "/%25zCAF%C3%89/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathSuffix: "/%zcafé"},
+			input:  newRequest(t, "GET", "/foo/%25zCAF%C3%89"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathPrefix: "/%zz%2F/café"},
+			input:  newRequest(t, "GET", "/%25zz%2F/CAF%C3%89/foo"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
+			rule:   Rewrite{StripPathSuffix: "/%zz%2F/café"},
+			input:  newRequest(t, "GET", "/foo/%25zz%2F/CAF%C3%89"),
+			expect: newRequest(t, "GET", "/foo"),
+		},
+		{
 			// the suffix pattern's own '%' must be compared literally: here the
 			// path's "%25" decodes to a literal '%', which is not the escape
 			// introducer the pattern asks for, so nothing may be stripped
@@ -931,6 +1011,40 @@ func TestPathReplacementsCanonicalizeRemainder(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestUnicodePathMatcherAndRewriteAgree(t *testing.T) {
+	repl := caddy.NewReplacer()
+	req := newRequest(t, http.MethodGet, "/CAF%C3%89/foo")
+	req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+
+	matcher := caddyhttp.MatchPath{"/café/*"}
+	if err := matcher.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	if !matcher.Match(req) {
+		t.Fatal("path matcher rejected Unicode case variant")
+	}
+
+	Rewrite{StripPathPrefix: "/café"}.Rewrite(req, repl)
+	if req.URL.EscapedPath() != "/foo" {
+		t.Fatalf("matched prefix was not stripped: %q", req.URL.EscapedPath())
+	}
+}
+
+func TestTrimPathInvalidUTF8(t *testing.T) {
+	if got := trimPathPrefix("/%E9/foo", "/\xe9"); got != "/foo" {
+		t.Errorf("matching prefix: got %q", got)
+	}
+	if got := trimPathPrefix("/%E8/foo", "/\xe9"); got != "/%E8/foo" {
+		t.Errorf("different prefix: got %q", got)
+	}
+	if got := trimPathSuffix("/foo/%E9", "/\xe9"); got != "/foo" {
+		t.Errorf("matching suffix: got %q", got)
+	}
+	if got := trimPathSuffix("/foo/%E8", "/\xe9"); got != "/foo/%E8" {
+		t.Errorf("different suffix: got %q", got)
 	}
 }
 

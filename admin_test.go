@@ -1426,3 +1426,40 @@ func TestUnsyncedConfigAccessCanonicalArrayIndices(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnIfAdminAddress(t *testing.T) {
+	for i, tc := range []struct {
+		admin    AdminConfig
+		listener string
+		expected int
+	}{
+		{AdminConfig{Listen: "localhost:2019"}, "localhost:2019", 1},
+		{AdminConfig{Listen: "localhost:2019"}, ":2019", 1},
+		{AdminConfig{}, "0.0.0.0:2019", 1}, // default address
+		{AdminConfig{Listen: ":2019"}, "127.0.0.1:2019", 1},
+		{AdminConfig{Listen: "localhost:2019"}, ":2020", 0},
+		{AdminConfig{Listen: "localhost:2019"}, "udp/:2019", 0},
+		{AdminConfig{Listen: "127.0.0.1:2019"}, "127.0.0.2:2019", 0},
+		{AdminConfig{Listen: "unix//run/admin.sock"}, ":2019", 0},
+		{AdminConfig{Disabled: true}, ":2019", 0},
+	} {
+		core, logs := observer.New(zap.WarnLevel)
+		defaultLoggerMu.Lock()
+		oldLogger := defaultLogger
+		defaultLogger = &defaultCustomLog{logger: zap.New(core)}
+		defaultLoggerMu.Unlock()
+
+		addr, err := ParseNetworkAddress(tc.listener)
+		if err != nil {
+			t.Fatal(err)
+		}
+		Context{cfg: &Config{Admin: &tc.admin}}.warnIfAdminAddress(addr)
+		if logs.Len() != tc.expected {
+			t.Errorf("Test %d: expected %d warnings, got %d", i, tc.expected, logs.Len())
+		}
+
+		defaultLoggerMu.Lock()
+		defaultLogger = oldLogger
+		defaultLoggerMu.Unlock()
+	}
+}

@@ -148,13 +148,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 			// evaluate regular expression if configured
 			if m.re != nil {
-				var result []byte
 				matches := m.re.FindStringSubmatchIndex(input)
 				if matches == nil {
 					continue
 				}
-				result = m.re.ExpandString(result, outputStr, input, matches)
-				return string(result), true
+				return expandRegexpOutput(repl, m.re, outputStr, input, matches), true
 			}
 
 			// otherwise simple string comparison
@@ -172,6 +170,29 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 	})
 
 	return next.ServeHTTP(w, r)
+}
+
+// outputTokens matches escaped braces, placeholders and regexp capture references.
+var outputTokens = regexp.MustCompile(`\\[{}]|\{[^}]*\}|\$(?:\$|[\pL\p{Nd}_]+|\{[\pL\p{Nd}_]+\})`)
+
+// expandRegexpOutput expands the placeholders and capture references in output.
+// Each is expanded separately so that neither can inject syntax into the other.
+func expandRegexpOutput(repl *caddy.Replacer, re *regexp.Regexp, output, input string, matches []int) string {
+	if !strings.Contains(output, "{") {
+		return string(re.ExpandString(nil, output, input, matches))
+	}
+	var result []byte
+	last := 0
+	for _, loc := range outputTokens.FindAllStringIndex(output, -1) {
+		if output[loc[0]] != '$' {
+			continue
+		}
+		result = append(result, repl.ReplaceAll(output[last:loc[0]], "")...)
+		result = re.ExpandString(result, output[loc[0]:loc[1]], input, matches)
+		last = loc[1]
+	}
+	result = append(result, repl.ReplaceAll(output[last:], "")...)
+	return string(result)
 }
 
 // Mapping describes a mapping from input to outputs.

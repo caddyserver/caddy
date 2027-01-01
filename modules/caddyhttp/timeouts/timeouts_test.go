@@ -348,3 +348,91 @@ func TestTimeoutsRearmReadDeadlineHTTP2(t *testing.T) {
 	require.Equal(t, 2, resp.ProtoMajor)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	read, write time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error  { d.read = t; return nil }
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error { d.write = t; return nil }
+
+func TestTimeoutsNegativeDisablesServerWide(t *testing.T) {
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	ctrl := http.NewResponseController(rec)
+	server := caddyhttp.IdleDeadline{Start: time.Now(), Timeout: time.Minute}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+	reader := &caddyhttp.IdleTimeoutReader{ReadCloser: req.Body, Ctrl: ctrl, Deadline: server, Logger: zap.NewNop()}
+	writer := &caddyhttp.IdleTimeoutWriter{
+		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: rec}, Ctrl: ctrl, Deadline: server, Logger: zap.NewNop(),
+	}
+	req.Body = reader
+	req = req.WithContext(caddyhttp.ContextWithIdleTimeouts(req.Context(), reader, writer))
+
+	transfer := func() (read, write time.Duration) {
+		_, err := reader.Read(make([]byte, 1))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("a"))
+		require.NoError(t, err)
+		return time.Until(rec.read), time.Until(rec.write)
+	}
+	assertServerWide := func() {
+		read, write := transfer()
+		assert.LessOrEqual(t, read, time.Minute)
+		assert.LessOrEqual(t, write, time.Minute)
+	}
+
+	assertServerWide()
+	tm := Timeouts{ReadTimeout: -1, WriteTimeout: -1, logger: zap.NewNop()}
+	err := tm.ServeHTTP(writer, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		read, write := transfer()
+		assert.Greater(t, read, 365*24*time.Hour)
+		assert.Greater(t, write, 365*24*time.Hour)
+		return nil
+	}))
+	require.NoError(t, err)
+	assertServerWide()
+}
+
+// TestTimeoutsHandlerReadDeadlineCapsIdleReset checks that a read
+// deadline set by a handler through http.ResponseController caps the
+// idle deadline the timeouts handler installs before reads, like it
+// does for the server-wide idle timeout (see #8284). The timeouts
+// handler created the IdleTimeoutReader itself here (no server-wide
+// read idle timeout), so the handler's deadline must still reach it.
+func TestTimeoutsHandlerReadDeadlineCapsIdleReset(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler time.Duration // deadline the handler sets, relative to now
+		wantCap bool          // whether it must cap the idle deadline
+	}{
+		{name: "earlier handler deadline caps the idle reset", handler: time.Minute, wantCap: true},
+		{name: "later handler deadline does not loosen the idle timeout", handler: 2 * time.Hour, wantCap: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+			tm := Timeouts{ReadTimeout: time.Hour, logger: zap.NewNop()}
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+
+			var handlerDeadline time.Time
+			err := tm.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				handlerDeadline = time.Now().Add(tc.handler)
+				require.NoError(t, http.NewResponseController(w).SetReadDeadline(handlerDeadline))
+				_, err := r.Body.Read(make([]byte, 1))
+				require.NoError(t, err)
+				return nil
+			}))
+			require.NoError(t, err)
+			require.NotEmpty(t, rec.deadlines)
+
+			installed := rec.deadlines[len(rec.deadlines)-1]
+			if tc.wantCap {
+				assert.Equal(t, handlerDeadline, installed,
+					"the deadline installed for the read must be capped by the handler's deadline")
+			} else {
+				assert.True(t, installed.Before(handlerDeadline),
+					"the idle deadline must not be loosened by the handler's later deadline")
+			}
+		})
+	}
+}

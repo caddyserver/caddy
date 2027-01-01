@@ -16,9 +16,48 @@ package caddypki
 
 import (
 	"crypto/x509"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/caddyserver/certmagic"
+	"go.uber.org/zap"
+
+	"github.com/caddyserver/caddy/v2"
 )
+
+// Only useful with the race detector.
+func TestCA_accessDuringRenewal(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: t.Context()})
+	defer cancel()
+	ca := &CA{
+		RenewalWindowRatio: 1, // always renew
+		storage:            &certmagic.FileStorage{Path: t.TempDir()},
+	}
+	if err := ca.Provision(ctx, "local", zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 20 {
+			if err := (&PKI{log: zap.NewNop()}).renewCertsForCA(ca); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 20 {
+			ca.RootCertificate()
+			ca.IntermediateCertificateChain()
+			ca.IntermediateKey()
+			if _, err := ca.RootKey(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Wait()
+}
 
 func TestCA_needsRenewal(t *testing.T) {
 	now := time.Now()

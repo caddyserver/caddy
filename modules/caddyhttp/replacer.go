@@ -38,8 +38,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
@@ -117,13 +117,13 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				}
 				return req.Proto, true
 			case "http.request.host":
-				host, _, err := net.SplitHostPort(req.Host)
+				host, _, err := splitHostPort(req.Host)
 				if err != nil {
 					return req.Host, true // OK; there probably was no port
 				}
 				return host, true
 			case "http.request.port":
-				_, port, _ := net.SplitHostPort(req.Host)
+				_, port, _ := splitHostPort(req.Host)
 				if portNum, err := strconv.Atoi(port); err == nil {
 					return portNum, true
 				}
@@ -325,7 +325,7 @@ func addHTTPVarsToReplacer(repl *caddy.Replacer, req *http.Request, w http.Respo
 				if err != nil || idx < 0 {
 					return "", false
 				}
-				reqHost, _, err := net.SplitHostPort(req.Host)
+				reqHost, _, err := splitHostPort(req.Host)
 				if err != nil {
 					reqHost = req.Host // OK; assume there was no port
 				}
@@ -507,6 +507,12 @@ func getTLSReplacement(state *tls.ConnectionState, key string) (any, bool) {
 	if strings.HasPrefix(field, "client.") {
 		cert := getTLSPeerCert(state)
 		if cert == nil {
+			// these are computed, so an empty certificate would give them a value
+			switch field {
+			case "client.fingerprint", "client.serial", "client.certificate_pem":
+				return "", true
+			}
+
 			// Instead of returning (nil, false) here, we set it to a dummy
 			// value to fix #7530. This way, even if there is no client cert,
 			// evaluating placeholders with ReplaceKnown() will still remove
@@ -667,9 +673,7 @@ type requestID struct {
 // Lazy generates UUID string or return cached value if present
 func (rid *requestID) String() string {
 	if rid.value == "" {
-		if id, err := uuid.NewRandom(); err == nil {
-			rid.value = id.String()
-		}
+		rid.value = uuid.New().String()
 	}
 	return rid.value
 }

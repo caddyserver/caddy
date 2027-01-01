@@ -16,6 +16,9 @@ package caddy
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -24,6 +27,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,6 +137,10 @@ func (na NetworkAddress) ListenAll(ctx context.Context, config net.ListenConfig)
 // Listen synchronizes binds to unix domain sockets to avoid race conditions
 // while an existing socket is unlinked.
 func (na NetworkAddress) Listen(ctx context.Context, portOffset uint, config net.ListenConfig) (any, error) {
+	if cctx, ok := ctx.(Context); ok {
+		cctx.warnIfAdminAddress(na.At(portOffset))
+	}
+
 	if na.IsUnixNetwork() {
 		unixSocketsMu.Lock()
 		defer unixSocketsMu.Unlock()
@@ -493,9 +501,18 @@ func (na NetworkAddress) ListenQUIC(ctx context.Context, portOffset uint, config
 		// Require clients to verify their source address when we're handling more than 1000 handshakes per second.
 		// TODO: make tunable?
 		limiter := rate.NewLimiter(1000, 1000)
+		// Without a key, quic-go doesn't tell clients that their connection is gone, so they stall.
+		// Listeners must not share a key, or one can be used to get valid reset tokens for
+		// another's live connections (RFC 9000, section 21.11).
+		mac := hmac.New(sha256.New, quicResetSecret())
+		mac.Write([]byte(lnKey))
+		resetKey := quic.StatelessResetKey(mac.Sum(nil))
 		tr := &quic.Transport{
 			Conn:                h3ln,
 			VerifySourceAddress: func(addr net.Addr) bool { return !limiter.Allow() },
+			StatelessResetKey:   &resetKey,
+			// the default of 4 bytes is short enough to collect the reset tokens of all IDs
+			ConnectionIDLength: 8,
 		}
 		allow0rtt := true
 		if opts.Allow0RTT != nil {
@@ -553,6 +570,34 @@ func ListenerUsage(network, addr string) int {
 type contextAndCancelFunc struct {
 	context.Context
 	context.CancelCauseFunc
+}
+
+// quicResetSecret returns the secret that the stateless reset keys of the QUIC
+// listeners are derived from. It is stored in the local data directory, like the
+// instance ID, so that clients which didn't notice a restart, such as a laptop
+// that was asleep, are also told that their connection is gone.
+var quicResetSecret = sync.OnceValue(func() []byte {
+	secret, err := loadQUICResetSecret(filepath.Join(AppDataDir(), "quic_reset.key"))
+	if err != nil {
+		// it still works until the next restart
+		Log().Warn("unable to store QUIC stateless reset secret", zap.Error(err))
+	}
+	return secret
+})
+
+// loadQUICResetSecret returns the secret in the file at path,
+// which is created if it doesn't have a valid one.
+func loadQUICResetSecret(path string) ([]byte, error) {
+	secret, err := os.ReadFile(path)
+	if err == nil && len(secret) == sha256.Size {
+		return secret, nil
+	}
+	secret = make([]byte, sha256.Size)
+	_, _ = rand.Read(secret) // never returns an error
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return secret, err
+	}
+	return secret, os.WriteFile(path, secret, 0o600)
 }
 
 // sharedQUICState manages GetConfigForClient

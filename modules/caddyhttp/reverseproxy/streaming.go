@@ -503,9 +503,8 @@ func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *za
 	for {
 		logger.Debug("waiting to read from upstream")
 		nr, rerr := src.Read(buf)
-		logger := logger.With(zap.Int("read", nr))
 		if c := logger.Check(zapcore.DebugLevel, "read from upstream"); c != nil {
-			c.Write(zap.Error(rerr))
+			c.Write(zap.Int("read", nr), zap.Error(rerr))
 		}
 		if rerr != nil && rerr != io.EOF && rerr != context.Canceled {
 			// TODO: this could be useful to know (indeed, it revealed an error in our
@@ -516,17 +515,20 @@ func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *za
 			// end for sure. so we need to decide what we want.)
 			// p.logf("copyBuffer: ReverseProxy read error during body copy: %v", rerr)
 			if c := logger.Check(zapcore.ErrorLevel, "reading from backend"); c != nil {
-				c.Write(zap.Error(rerr))
+				c.Write(zap.Int("read", nr), zap.Error(rerr))
 			}
 		}
 		if nr > 0 {
-			logger.Debug("writing to downstream")
+			if c := logger.Check(zapcore.DebugLevel, "writing to downstream"); c != nil {
+				c.Write(zap.Int("read", nr))
+			}
 			nw, werr := dst.Write(buf[:nr])
 			if nw > 0 {
 				written += int64(nw)
 			}
 			if c := logger.Check(zapcore.DebugLevel, "wrote to downstream"); c != nil {
 				c.Write(
+					zap.Int("read", nr),
 					zap.Int("written", nw),
 					zap.Int64("written_total", written),
 					zap.Error(werr),

@@ -19,7 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"sort"
@@ -266,7 +266,7 @@ func (st ServerType) Setup(
 			customLogs = append(customLogs, namedCustomLog{
 				name: caddy.DefaultLoggerName,
 				log: &caddy.CustomLog{
-					BaseLog: caddy.BaseLog{Level: zap.DebugLevel.CapitalString()},
+					Level: zap.DebugLevel.CapitalString(),
 				},
 			})
 		}
@@ -328,6 +328,7 @@ func (st ServerType) Setup(
 		}
 		cfg.Admin.Config.Persist = new(bool)
 	}
+	warnIfAdminAddress(cfg.Admin, servers, &warnings)
 
 	if len(customLogs) > 0 {
 		if cfg.Logging == nil {
@@ -734,7 +735,7 @@ func (st *ServerType) serversFromPairings(
 		})
 
 		var hasCatchAllTLSConnPolicy, addressQualifiesForTLS bool
-		var emptyConnPolicies caddytls.ConnectionPolicies
+		var clientAuthOffPolicies caddytls.ConnectionPolicies
 		autoHTTPSWillAddConnPolicy := srv.AutoHTTPS == nil || !srv.AutoHTTPS.Disabled
 
 		// if needed, the ServerLogConfig is initialized beforehand so
@@ -835,6 +836,11 @@ func (st *ServerType) serversFromPairings(
 						cp.FallbackSNI = fallbackSNI
 					}
 
+					clientAuthOff := cp.ClientAuthentication != nil && !cp.ClientAuthentication.Active()
+					if clientAuthOff {
+						cp.ClientAuthentication = nil
+					}
+
 					// only append this policy if it actually changes something,
 					// or if the configuration explicitly automates certs for
 					// these names (this is necessary to hoist a connection policy
@@ -845,25 +851,10 @@ func (st *ServerType) serversFromPairings(
 					if !cp.SettingsEmpty() || mapContains(forceAutomatedNames, hosts) {
 						srv.TLSConnPolicies = append(srv.TLSConnPolicies, cp)
 						hasCatchAllTLSConnPolicy = len(hosts) == 0
-					} else if len(hosts) > 0 {
-						emptyConnPolicies = append(emptyConnPolicies, cp)
+					} else if clientAuthOff && len(hosts) > 0 {
+						clientAuthOffPolicies = append(clientAuthOffPolicies, cp)
 					}
 				}
-			} else if specificHosts := slices.DeleteFunc(
-				slices.Clone(hosts),
-				func(h string) bool { return h == "" || strings.Contains(h, "*") },
-			); len(specificHosts) > 0 {
-				// site blocks with no TLS connection policy of their own may
-				// still need an empty policy hoisted above a wildcard policy
-				// that requires client authentication, or that requirement
-				// would apply to their more specific hostnames too - see the
-				// hoisting loop below and issue #7860
-				slices.Sort(specificHosts)
-				emptyConnPolicies = append(emptyConnPolicies, &caddytls.ConnectionPolicy{
-					MatchersRaw: caddy.ModuleMap{
-						"sni": caddyconfig.JSON(specificHosts, warnings),
-					},
-				})
 			}
 
 			for _, addr := range sblock.parsedKeys {
@@ -989,12 +980,7 @@ func (st *ServerType) serversFromPairings(
 					}
 				} else {
 					// otherwise, map each host to the logger name
-					for _, h := range sblockLogHosts {
-						// strip the port from the host, if any
-						host, _, err := net.SplitHostPort(h)
-						if err != nil {
-							host = h
-						}
+					for _, host := range sblockLogHosts {
 						if srv.Logs.LoggerNames == nil {
 							srv.Logs.LoggerNames = make(map[string]caddyhttp.StringArray)
 						}
@@ -1027,8 +1013,8 @@ func (st *ServerType) serversFromPairings(
 			return nil, err
 		}
 
-		// hostnames whose site blocks configure no TLS settings of their own
-		// still need shielding if a policy matching a wildcard hostname would
+		// hostnames whose site blocks turn client auth off, but have no other
+		// connection settings, need shielding if a wildcard policy would
 		// otherwise impose CLIENT AUTHENTICATION on them. Because connection
 		// policies are first-match, the shield hoisted above the wildcard
 		// policy must be a COPY of that policy with only client_authentication
@@ -1059,7 +1045,7 @@ func (st *ServerType) serversFromPairings(
 		// policy must not match the hostnames belonging to another, or it
 		// would lift their client-auth requirement too
 		shieldedHosts := make([][]string, len(srv.TLSConnPolicies))
-		for _, ecp := range emptyConnPolicies {
+		for _, ecp := range clientAuthOffPolicies {
 			hosts, ok := sniNames(ecp, "", warnings)
 			if !ok {
 				continue // no SNI matcher to reason about
@@ -1863,6 +1849,41 @@ func listenersUseAnyPortOtherThan(addresses []string, otherPort string) bool {
 		}
 	}
 	return false
+}
+
+// warnIfAdminAddress adds a warning for each server listener that uses
+// the address of the admin endpoint, because both can bind to it.
+func warnIfAdminAddress(admin *caddy.AdminConfig, servers map[string]*caddyhttp.Server, warnings *[]caddyconfig.Warning) {
+	adminListen := caddy.DefaultAdminListen
+	if admin != nil {
+		if admin.Disabled {
+			return
+		}
+		adminListen = cmp.Or(admin.Listen, adminListen)
+	}
+	adminAddr, err := caddy.ParseNetworkAddress(adminListen)
+	if err != nil {
+		return // may contain a runtime placeholder
+	}
+	isWildcard := func(host string) bool {
+		ip, err := netip.ParseAddr(host)
+		return host == "" || (err == nil && ip.IsUnspecified())
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(servers)) {
+		for _, listen := range servers[name].Listen {
+			addr, err := caddy.ParseNetworkAddress(listen)
+			if err != nil || addr.Network != adminAddr.Network ||
+				adminAddr.StartPort < addr.StartPort || adminAddr.StartPort > addr.EndPort {
+				continue
+			}
+			if addr.Host == adminAddr.Host || isWildcard(addr.Host) || isWildcard(adminAddr.Host) {
+				*warnings = append(*warnings, caddyconfig.Warning{
+					Message: fmt.Sprintf("a site listens on %s, which is also used by the admin endpoint (%s); requests may go to either of them", listen, adminAddr),
+				})
+			}
+		}
+	}
 }
 
 func mapContains[K comparable, V any](m map[K]V, keys []K) bool {

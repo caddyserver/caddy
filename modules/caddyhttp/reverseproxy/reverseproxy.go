@@ -41,17 +41,18 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/contrib/propagators/autoprop"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/rewrite"
+	"github.com/caddyserver/caddy/v2/modules/internal/handleresponse"
 )
 
 // inFlightRequests uses sync.Map with atomic.Int64 for lock-free updates on the hot path
@@ -277,11 +278,8 @@ type Handler struct {
 	// Holds the parsed CIDR ranges from TrustedProxies
 	trustedProxies []netip.Prefix
 
-	// Holds the named response matchers from the Caddyfile while adapting
-	responseMatchers map[string]caddyhttp.ResponseMatcher
-
-	// Holds the handle_response Caddyfile tokens while adapting
-	handleResponseSegments []*caddyfile.Dispenser
+	// Parses handle_response and replace_status while adapting a Caddyfile
+	responseParser handleresponse.Parser
 
 	// Tracks hijacked/upgraded connections (WebSocket etc.) so they can be
 	// closed when their upstream is removed from the config.
@@ -606,6 +604,7 @@ type bodyNopCloserIfNotRead struct {
 	consumed  bool // data, a read error, or an interrupted read was observed
 	empty     bool // EOF was reached without consuming any data
 	closed    bool
+	readErr   error // first error reading from the client, other than EOF
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -627,6 +626,9 @@ func (b *bodyNopCloserIfNotRead) Read(p []byte) (int, error) {
 
 	b.mu.Lock()
 	b.reading--
+	if err != nil && err != io.EOF && !b.closed && b.readErr == nil {
+		b.readErr = err
+	}
 	if n > 0 || (err != nil && err != io.EOF) {
 		b.consumed = true
 	} else if err == io.EOF && !b.consumed {
@@ -659,6 +661,14 @@ func (b *bodyNopCloserIfNotRead) didRead() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.consumed
+}
+
+// clientError returns the error that interrupted reading the body from the
+// client, if any. Reads interrupted by closing the body don't count.
+func (b *bodyNopCloserIfNotRead) clientError() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.readErr
 }
 
 // isEmpty reports whether the stream ended without yielding any data.
@@ -928,6 +938,20 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 		return true, term.error
 	}
 
+	// if the client's request body couldn't be read, that's not the upstream's
+	// fault either; not all transports return the error, so get it from the body
+	if body, ok := r.Body.(*bodyNopCloserIfNotRead); ok {
+		if err := body.clientError(); err != nil {
+			return true, clientBodyError(err)
+		}
+	}
+
+	// a 4xx from the transport means the request itself can't be proxied,
+	// so don't retry it or count it against the upstream
+	if herr, ok := errors.AsType[caddyhttp.HandlerError](proxyErr); ok && herr.StatusCode >= 400 && herr.StatusCode < 500 {
+		return true, proxyErr
+	}
+
 	// remember this failure (if enabled); response-based retries
 	// are not counted as failures since the upstream did respond
 	// successfully - only the response content triggered a retry
@@ -975,6 +999,9 @@ func normalizeWebsocketHeaders(header http.Header) {
 // proxying) regardless of proxy retries. This assumes that no mutations
 // of the cloned request are performed by h during or after proxying.
 func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.Request, error) {
+	// before cloning, so that a later handler also gets the whole body
+	normalizeEmptyHTTP3Body(req)
+
 	origReq := req
 	req = cloneRequest(req)
 
@@ -994,10 +1021,12 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 		// EOF. Keep an independent map, but update it in that same Read before
 		// the transport writes the trailers. Install this before buffering,
 		// which may itself consume the body to EOF before the round trip.
+		filter := h.newRequestTrailerFilter(req, repl)
 		if req.Trailer == nil {
 			req.Trailer = make(http.Header)
 		}
-		req.Body = &requestBodyWithTrailers{ReadCloser: req.Body, original: origReq, trailer: req.Trailer}
+		maps.DeleteFunc(req.Trailer, filter.drop)
+		req.Body = &requestBodyWithTrailers{ReadCloser: req.Body, original: origReq, trailer: req.Trailer, filter: filter}
 	}
 
 	// Fully buffering the request is incompatible with incremental forwarding.
@@ -1096,10 +1125,7 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 	addrPort, err := netip.ParseAddrPort(address)
 	if err != nil {
 		// OK; probably didn't have a port
-		addr, err := netip.ParseAddr(address)
-		if err != nil {
-			// Doesn't seem like a valid ip address at all
-		} else {
+		if addr, err := netip.ParseAddr(address); err == nil {
 			// Ok, only the port was missing
 			addrPort = netip.AddrPortFrom(addr, 0)
 		}
@@ -1275,6 +1301,13 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	)
 	trace := &httptrace.ClientTrace{
 		Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+			// Except for HTTP/3, our own server sends 100 Continue once we read
+			// the request body, so relaying the upstream's would duplicate it.
+			// That makes some clients hang, such as Mono's HttpClient.
+			if code == http.StatusContinue && origReq.ProtoMajor != 3 {
+				return nil
+			}
+
 			roundTripMutex.Lock()
 			defer roundTripMutex.Unlock()
 			if roundTripDone {
@@ -1283,7 +1316,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 				return nil
 			}
 			h := rw.Header()
-			ownHeaders := h.Clone()
+			ownHeaders := maps.Clone(h)
 			upstreamHeaders := http.Header(header).Clone()
 			stripHopByHopHeaders(upstreamHeaders)
 			copyHeader(h, upstreamHeaders)
@@ -1318,7 +1351,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// do the round-trip
 	start := time.Now()
-	res, err := h.roundTrip(req)
+	res, err := h.roundTrip(req) //nolint:bodyclose // closed after the handle_response routes, or by finalizeResponse
 	duration := time.Since(start)
 
 	// record that the round trip is done for the 1xx response handler
@@ -1328,7 +1361,9 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// emit debug log with values we know are safe,
 	// or if there is no error, emit fuller log entry
-	logger := h.logger.With(
+	// (req is only encoded once something is logged; that is safe since it's
+	// our own clone, and http.RoundTripper forbids changing it from here on)
+	logger := h.logger.WithLazy(
 		zap.String("upstream", di.Upstream.String()),
 		zap.Duration("duration", duration),
 		zap.Object("request", caddyhttp.LoggableHTTPRequest{
@@ -1429,18 +1464,34 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// handler, and be able to copy the response.
 		// we use the original request here, so that any routes from 'next'
 		// see the original request rather than the proxy cloned request.
-		hrc := &handleResponseContext{
-			handler:      h,
-			response:     res,
-			start:        start,
-			logger:       logger,
-			upstreamAddr: di.Upstream.String(),
+		isFinalized := false
+		original := &handleresponse.Response{
+			StatusCode: res.StatusCode,
+			Header: func() http.Header {
+				// hop-by-hop headers belong to the upstream connection
+				h := res.Header.Clone()
+				stripHopByHopHeaders(h)
+				return h
+			},
+			Write: func(w http.ResponseWriter, r *http.Request, status int) error {
+				res.StatusCode = status
+				isFinalized = true
+				return h.finalizeResponse(w, r, res, repl, start, logger, di.Upstream.String())
+			},
 		}
-		ctx := origReq.Context()
-		ctx = context.WithValue(ctx, proxyHandleResponseContextCtxKey, hrc)
+
+		// if this proxy is in another handle_response route, handlers past
+		// this proxy (e.g. in forward_auth's 2xx response flow) get the
+		// response of that route again
+		routeNext := next
+		if outer := handleresponse.FromRequest(origReq); outer != nil {
+			routeNext = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				return next.ServeHTTP(w, handleresponse.WithResponse(r, outer))
+			})
+		}
 
 		// pass the request through the response handler routes
-		routeErr := rh.Routes.Compile(next).ServeHTTP(rw, origReq.WithContext(ctx))
+		routeErr := rh.Routes.Compile(routeNext).ServeHTTP(rw, handleresponse.WithResponse(origReq, original))
 
 		// close the response body afterwards, since we don't need it anymore;
 		// either a route had 'copy_response' which already consumed the body,
@@ -1448,7 +1499,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// body after that point (e.g. 'file_server' for X-Accel-Redirect flow),
 		// or we fell through to subsequent handlers past this proxy
 		// (e.g. forward auth's 2xx response flow).
-		if !hrc.isFinalized {
+		if !isFinalized {
 			res.Body.Close()
 		}
 
@@ -1524,6 +1575,7 @@ func (h *Handler) finalizeResponse(
 
 	// The "Trailer" header isn't included in the Transport's response,
 	// at least for *http.Transport. Build it up from Trailer.
+	maps.DeleteFunc(res.Trailer, dropTrailer)
 	announcedTrailers := len(res.Trailer)
 	if announcedTrailers > 0 {
 		trailerKeys := make([]string, 0, len(res.Trailer))
@@ -1567,6 +1619,9 @@ func (h *Handler) finalizeResponse(
 		// no extra logging from stdlib
 		panic(http.ErrAbortHandler)
 	}
+
+	// more trailers than announced may have been received
+	maps.DeleteFunc(res.Trailer, dropTrailer)
 
 	if len(res.Trailer) > 0 {
 		// Force chunking if we saw a response trailer.
@@ -1703,7 +1758,24 @@ func (lb LoadBalancing) tryAgain(ctx caddy.Context, start time.Time, retries int
 func newTracedTransport(rt http.RoundTripper) http.RoundTripper {
 	return otelhttp.NewTransport(rt,
 		otelhttp.WithPropagators(autoprop.NewTextMapPropagator()),
+		otelhttp.WithClientTrace(tracePeer),
 	)
+}
+
+// tracePeer records the address of the upstream in the client span of ctx.
+// The span's server.address doesn't show it, since that is the Host header.
+func tracePeer(ctx context.Context) *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			span := oteltrace.SpanFromContext(ctx)
+			addr := info.Conn.RemoteAddr().String()
+			if ip, err := netip.ParseAddrPort(addr); err == nil {
+				addr = ip.Addr().String()
+				span.SetAttributes(semconv.NetworkPeerPort(int(ip.Port())))
+			}
+			span.SetAttributes(semconv.NetworkPeerAddress(addr))
+		},
+	}
 }
 
 // roundTrip sends req to the upstream. If req carries a valid span context,
@@ -1832,6 +1904,7 @@ type requestBodyWithTrailers struct {
 	io.ReadCloser
 	original *http.Request
 	trailer  http.Header
+	filter   trailerFilter
 }
 
 func (b *requestBodyWithTrailers) Read(p []byte) (int, error) {
@@ -1839,7 +1912,9 @@ func (b *requestBodyWithTrailers) Read(p []byte) (int, error) {
 	if err == io.EOF && b.original != nil {
 		clear(b.trailer)
 		for k, vv := range b.original.Trailer {
-			b.trailer[k] = slices.Clone(vv)
+			if !b.filter.drop(k, vv) {
+				b.trailer[k] = slices.Clone(vv)
+			}
 		}
 		b.original = nil // repeated EOF reads must not recopy or append values
 	}
@@ -2016,6 +2091,15 @@ func statusError(err error) error {
 	return caddyhttp.Error(statusCode, err)
 }
 
+// clientBodyError maps an error reading the client's request body to a 4xx
+// status, unless it already has one (such as 413 from request_body).
+func clientBodyError(err error) error {
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return caddyhttp.Error(http.StatusRequestTimeout, err)
+	}
+	return caddyhttp.Error(http.StatusBadRequest, err)
+}
+
 // LoadBalancing has parameters related to load balancing.
 type LoadBalancing struct {
 	// A selection policy is how to choose an available backend.
@@ -2116,6 +2200,9 @@ var hopHeaders = []string{
 // DialError is an error that specifically occurs
 // in a call to Dial or DialContext.
 type DialError struct{ error }
+
+// Unwrap returns the underlying dial error.
+func (e DialError) Unwrap() error { return e.error }
 
 // NewDialError wraps err as a DialError for transports outside this package.
 func NewDialError(err error) DialError {
@@ -2271,6 +2358,29 @@ func normalizeIncrementalRequest(req *http.Request) {
 		req.ContentLength = 0
 		req.Body = nil
 	}
+}
+
+// normalizeEmptyHTTP3Body sets the length of an empty HTTP/3 request body to 0.
+// HTTP/3 bodies have an unknown length even if there is none, and forwarding
+// that over HTTP/2 sends an empty DATA frame, which some upstreams reject. Only
+// methods that usually lack a body are checked, because it blocks until the
+// client sends data or ends the stream. See issue #7835.
+func normalizeEmptyHTTP3Body(req *http.Request) {
+	if req.ProtoMajor != 3 || req.ContentLength >= 0 || req.Body == nil ||
+		req.Method == http.MethodConnect || requestHasContent(req) || caddyhttp.IsIncremental(req.Header) {
+		return
+	}
+	first := make([]byte, 1)
+	n, err := io.ReadFull(req.Body, first)
+	if err == io.EOF {
+		req.ContentLength = 0
+		return
+	}
+	// put back what was read; a read error is returned again by the next read
+	req.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(first[:n]), req.Body), req.Body}
 }
 
 // incrementalRequestConflicts reports whether honouring an incremental request
@@ -2481,41 +2591,6 @@ var bufPool = sync.Pool{
 		return new(bytes.Buffer)
 	},
 }
-
-// handleResponseContext carries some contextual information about the
-// current proxy handling.
-type handleResponseContext struct {
-	// handler is the active proxy handler instance, so that
-	// routes like copy_response may inherit some config
-	// options and have access to handler methods.
-	handler *Handler
-
-	// response is the actual response received from the proxy
-	// roundtrip, to potentially be copied if a copy_response
-	// handler is in the handle_response routes.
-	response *http.Response
-
-	// start is the time just before the proxy roundtrip was
-	// performed, used for logging.
-	start time.Time
-
-	// logger is the prepared logger which is used to write logs
-	// with the request, duration, and selected upstream attached.
-	logger *zap.Logger
-
-	// isFinalized is whether the response has been finalized,
-	// i.e. copied and closed, to make sure that it doesn't
-	// happen twice.
-	isFinalized bool
-
-	// upstreamAddr is the selected upstream address for this request.
-	upstreamAddr string
-}
-
-// proxyHandleResponseContextCtxKey is the context key for the active proxy handler
-// so that handle_response routes can inherit some config options
-// from the proxy handler.
-const proxyHandleResponseContextCtxKey caddy.CtxKey = "reverse_proxy_handle_response_context"
 
 // errNoUpstream occurs when there are no upstream available.
 var errNoUpstream = fmt.Errorf("no upstreams available")

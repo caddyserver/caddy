@@ -217,15 +217,13 @@ func (iss *ACMEIssuer) Provision(ctx caddy.Context) error {
 			return fmt.Errorf("DNS challenge enabled, but no DNS provider configured")
 		}
 		iss.Challenges.DNS.solver = &certmagic.DNS01Solver{
-			DNSManager: certmagic.DNSManager{
-				DNSProvider:        prov,
-				TTL:                time.Duration(iss.Challenges.DNS.TTL),
-				PropagationDelay:   time.Duration(iss.Challenges.DNS.PropagationDelay),
-				PropagationTimeout: time.Duration(iss.Challenges.DNS.PropagationTimeout),
-				Resolvers:          iss.Challenges.DNS.Resolvers,
-				OverrideDomain:     iss.Challenges.DNS.OverrideDomain,
-				Logger:             iss.logger.Named("dns_manager"),
-			},
+			DNSProvider:        prov,
+			TTL:                time.Duration(iss.Challenges.DNS.TTL),
+			PropagationDelay:   time.Duration(iss.Challenges.DNS.PropagationDelay),
+			PropagationTimeout: time.Duration(iss.Challenges.DNS.PropagationTimeout),
+			Resolvers:          iss.Challenges.DNS.Resolvers,
+			OverrideDomain:     iss.Challenges.DNS.OverrideDomain,
+			Logger:             iss.logger.Named("dns_manager"),
 		}
 	}
 

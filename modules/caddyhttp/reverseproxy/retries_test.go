@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"go.uber.org/zap"
@@ -1033,4 +1034,56 @@ func TestForwardProxyDialErrorRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNormalizeEmptyHTTP3Body(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		method     string
+		body       io.Reader
+		wantLength int64
+		wantBody   string
+		wantErr    error
+	}{
+		{"empty GET", http.MethodGet, strings.NewReader(""), 0, "", nil},
+		{"GET with body", http.MethodGet, strings.NewReader("hello"), -1, "hello", nil},
+		{"canceled GET", http.MethodGet, iotest.ErrReader(context.Canceled), -1, "", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "https://example.com/", io.NopCloser(tc.body))
+			req.ProtoMajor = 3
+			req.ContentLength = -1
+			normalizeEmptyHTTP3Body(req)
+			if req.ContentLength != tc.wantLength {
+				t.Errorf("ContentLength = %d, want %d", req.ContentLength, tc.wantLength)
+			}
+			body, err := io.ReadAll(req.Body)
+			if string(body) != tc.wantBody || !errors.Is(err, tc.wantErr) {
+				t.Errorf("body = %q, %v; want %q, %v", body, err, tc.wantBody, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("later handlers get the whole body", func(t *testing.T) {
+		req := prepareTestRequest(httptest.NewRequest(http.MethodGet, "https://example.com/", io.NopCloser(strings.NewReader("hello"))))
+		req.ProtoMajor = 3
+		req.ContentLength = -1
+		if _, err := (Handler{}).prepareRequest(req, caddy.NewReplacer()); err != nil {
+			t.Fatal(err)
+		}
+		if body, err := io.ReadAll(req.Body); string(body) != "hello" || err != nil {
+			t.Errorf("body = %q, %v; want %q", body, err, "hello")
+		}
+	})
+
+	t.Run("POST is not read", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/", iotest.ErrReader(errors.New("read")))
+		req.ProtoMajor = 3
+		req.ContentLength = -1
+		body := req.Body
+		normalizeEmptyHTTP3Body(req)
+		if req.Body != body {
+			t.Error("body was replaced")
+		}
+	})
 }

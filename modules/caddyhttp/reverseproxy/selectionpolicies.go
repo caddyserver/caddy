@@ -582,7 +582,7 @@ func (s *HeaderHashSelection) Provision(ctx caddy.Context) error {
 func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
 	// The Host header should be obtained from the req.Host field
 	// since net/http removes it from the header map.
-	if s.Field == "Host" && req.Host != "" {
+	if strings.EqualFold(s.Field, "Host") && req.Host != "" {
 		return hostByHashing(pool, req.Host)
 	}
 
@@ -854,11 +854,12 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 	// and https://en.wikipedia.org/wiki/Rendezvous_hashing.
 	var highestHash uint64
 	var upstream *Upstream
+	digest := xxhash.New()
 	for _, up := range pool {
 		if !up.Available() {
 			continue
 		}
-		h := hash(up.String() + s) // important to hash key and server together
+		h := hash(digest, up.String(), s) // important to hash key and server together
 		if h > highestHash {
 			highestHash = h
 			upstream = up
@@ -867,9 +868,14 @@ func hostByHashing(pool []*Upstream, s string) *Upstream {
 	return upstream
 }
 
-// hash calculates a fast hash based on s.
-func hash(s string) uint64 {
-	return xxhash.Sum64String(s)
+// hash calculates a fast hash of s1 and s2 as if they were
+// one string, without allocating memory to join them.
+// It resets d first, so d can be reused.
+func hash(d *xxhash.Digest, s1, s2 string) uint64 {
+	d.Reset()
+	_, _ = d.WriteString(s1)
+	_, _ = d.WriteString(s2)
+	return d.Sum64()
 }
 
 func loadFallbackPolicy(d *caddyfile.Dispenser) (json.RawMessage, error) {

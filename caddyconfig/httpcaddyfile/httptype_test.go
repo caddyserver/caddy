@@ -405,6 +405,121 @@ func TestTLSConnectionPoliciesAreIsolatedAcrossListeners(t *testing.T) {
 	}
 }
 
+func TestWildcardClientAuthenticationInheritance(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		exactTLS        string
+		wantFirstSNI    string
+		wantClientAuth  bool
+		wantPolicyCount int
+	}{
+		{
+			name:            "implicit TLS inherits wildcard client authentication",
+			wantFirstSNI:    "*.example.com",
+			wantClientAuth:  true,
+			wantPolicyCount: 2,
+		},
+		{
+			name:            "TLS without connection settings inherits wildcard client authentication",
+			exactTLS:        "tls internal",
+			wantFirstSNI:    "*.example.com",
+			wantClientAuth:  true,
+			wantPolicyCount: 2,
+		},
+		{
+			name:            "mode off clears wildcard client authentication",
+			exactTLS:        "tls {\n\t\t\t\t\t\tclient_auth {\n\t\t\t\t\t\t\tmode off\n\t\t\t\t\t\t}\n\t\t\t\t\t}",
+			wantFirstSNI:    "test.example.com",
+			wantPolicyCount: 3,
+		},
+		{
+			name:            "explicit connection settings keep their own policy",
+			exactTLS:        "tls {\n\t\t\t\t\t\tprotocols tls1.2 tls1.3\n\t\t\t\t\t}",
+			wantFirstSNI:    "test.example.com",
+			wantPolicyCount: 3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := fmt.Sprintf(`
+				*.example.com {
+					tls {
+						client_auth {
+							mode require
+						}
+					}
+				}
+				test.example.com {
+					%s
+				}
+			`, tc.exactTLS)
+
+			adapter := caddyfile.Adapter{ServerType: ServerType{}}
+			result, _, err := adapter.Adapt([]byte(input), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var config struct {
+				Apps struct {
+					HTTP struct {
+						Servers map[string]*caddyhttp.Server `json:"servers"`
+					} `json:"http"`
+				} `json:"apps"`
+			}
+			if err := json.Unmarshal(result, &config); err != nil {
+				t.Fatal(err)
+			}
+
+			server := config.Apps.HTTP.Servers["srv0"]
+			if server == nil {
+				t.Fatal("server srv0 was not created")
+			}
+			if len(server.TLSConnPolicies) != tc.wantPolicyCount {
+				t.Fatalf("got %d TLS connection policies, want %d\n%s", len(server.TLSConnPolicies), tc.wantPolicyCount, result)
+			}
+			firstPolicy := server.TLSConnPolicies[0]
+			var names []string
+			if err := json.Unmarshal(firstPolicy.MatchersRaw["sni"], &names); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(names, []string{tc.wantFirstSNI}) {
+				t.Fatalf("first policy SNI = %v, want %q\n%s", names, tc.wantFirstSNI, result)
+			}
+			if got := firstPolicy.ClientAuthentication != nil; got != tc.wantClientAuth {
+				t.Fatalf("client authentication = %t, want %t\n%s", got, tc.wantClientAuth, result)
+			}
+		})
+	}
+}
+
+func TestClientAuthOffValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{
+			name:    "naked tls",
+			input:   "example.com {\n\ttls\n}",
+			wantErr: "wrong argument count",
+		},
+		{
+			name:    "off with authentication options",
+			input:   "example.com {\n\ttls {\n\t\tclient_auth {\n\t\t\tmode off\n\t\t\ttrusted_leaf_cert AA==\n\t\t}\n\t}\n}",
+			wantErr: "client_auth mode off cannot be combined with other client authentication options",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := caddyfile.Adapter{ServerType: ServerType{}}
+			if _, _, err := adapter.Adapt([]byte(tc.input), nil); err == nil {
+				t.Fatal("expected adaptation to fail")
+			} else if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestClientAuthConsolidation(t *testing.T) {
 	const requestAuth = `client_auth {
 				mode request
@@ -461,5 +576,37 @@ func TestClientAuthConsolidation(t *testing.T) {
 				t.Fatalf("expected adapt to succeed, got: %v", err)
 			}
 		})
+	}
+}
+
+func TestWarnIfAdminAddress(t *testing.T) {
+	for i, tc := range []struct {
+		input    string
+		expected int
+	}{
+		{"http://localhost:2019", 1},
+		{"{\n admin localhost:2020\n}\n:2020", 1},
+		{"{\n admin :2020\n}\n:2020 {\n bind 127.0.0.1\n}", 1},
+		{"{\n persist_config off\n}\n:2019", 1},
+		{"http://localhost:2020", 0},
+		{"{\n admin off\n}\n:2019", 0},
+		{"{\n admin 127.0.0.1:2020\n}\n:2020 {\n bind 127.0.0.2\n}", 0},
+		{"{\n admin unix//run/admin.sock\n}\n:2019", 0},
+		{"{\n admin {env.ADMIN}\n}\n:2019", 0},
+	} {
+		adapter := caddyfile.Adapter{ServerType: ServerType{}}
+		_, warnings, err := adapter.Adapt([]byte(tc.input), nil)
+		if err != nil {
+			t.Fatalf("Test %d: %v", i, err)
+		}
+		actual := 0
+		for _, w := range warnings {
+			if strings.Contains(w.Message, "admin endpoint") {
+				actual++
+			}
+		}
+		if actual != tc.expected {
+			t.Errorf("Test %d: expected %d warnings, got %d: %v", i, tc.expected, actual, warnings)
+		}
 	}
 }

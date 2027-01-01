@@ -216,19 +216,77 @@ func (w *lifecycleLogWriter) Write(p []byte) (int, error) {
 	}
 	return w.buffer.Write(p)
 }
+
 func (w *lifecycleLogWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
 	return nil
 }
+
 func (w *lifecycleLogWriter) contents() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buffer.String()
 }
+
 func (w *lifecycleLogWriter) isClosed() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.closed
+}
+
+func TestLoggingReopenSharedWriters(t *testing.T) {
+	prepareLoggingLifecycle(t)
+	first := &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: t.Name() + "/first"}}
+	second := &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: t.Name() + "/second"}}
+	sharing := func(w *lifecycleReopener) WriterOpener {
+		return &lifecycleReopener{lifecycleLogWriter: lifecycleLogWriter{key: w.key}}
+	}
+	config := func() *Config {
+		return &Config{Admin: &AdminConfig{Disabled: true}, Logging: &Logging{Logs: map[string]*CustomLog{
+			DefaultLoggerName: {BaseLog: BaseLog{writerOpener: first}},
+			"log1":            {BaseLog: BaseLog{writerOpener: sharing(first)}},
+			"log2":            {BaseLog: BaseLog{writerOpener: second}},
+			"log3":            {BaseLog: BaseLog{writerOpener: sharing(second)}},
+			"log4":            {BaseLog: BaseLog{writerOpener: sharing(second)}},
+		}}}
+	}
+	provisionLifecycleLogging(t, config().Logging)
+	if err := Validate(config()); err != nil {
+		t.Fatal(err)
+	}
+	broken := config()
+	broken.Admin.Config = &ConfigSettings{LoadRaw: json.RawMessage(`{"module":"nonexistent"}`)}
+	if _, err := run(broken, true); err == nil {
+		t.Fatal("expected missing config loader to fail")
+	}
+	for _, w := range []*lifecycleReopener{first, second} {
+		if len(w.reopened) != 0 {
+			t.Errorf("%s reopened by validation or a failed reload", w.key)
+		}
+	}
+	ctx, err := run(config(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.cfg.cancelFunc(nil)
+	for _, w := range []*lifecycleReopener{first, second} {
+		// only with the options of the first log that uses it
+		if len(w.reopened) != 1 || w.reopened[0] != w {
+			t.Errorf("%s reopened with %v, want only itself", w.key, w.reopened)
+		}
+	}
+}
+
+type lifecycleReopener struct {
+	lifecycleLogWriter
+	reopened []WriterOpener
+}
+
+func (w *lifecycleReopener) OpenWriter() (io.WriteCloser, error) { return w, nil }
+
+func (w *lifecycleReopener) Reopen(opener WriterOpener) error {
+	w.reopened = append(w.reopened, opener)
+	return nil
 }

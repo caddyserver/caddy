@@ -1262,8 +1262,10 @@ func TestIdleTimeoutReaderPausedHandlerHTTP2(t *testing.T) {
 		}
 		// Override re-arms the short deadline if the first read failed to release it.
 		restore := reader.Override(idle, 0)
-		defer restore()
 		time.Sleep(pause)
+		// The short deadline only matters for the pause. Slow machines
+		// may need longer than that for the next data to arrive.
+		restore()
 		n, err := io.Copy(io.Discard, reader)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusRequestTimeout)
@@ -1458,7 +1460,7 @@ func TestIdleTimeoutReader_HandlerDeadline(t *testing.T) {
 		}
 
 		// handlers usually reach the reader through other wrappers
-		w := &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: rec}, reader: r}
+		w := &readDeadlineWriter{ResponseWriter: rec, reader: r}
 		ctrl := http.NewResponseController(&ResponseWriterWrapper{ResponseWriter: w})
 		for _, d := range tc.deadlines {
 			require.NoError(t, ctrl.SetReadDeadline(d))
@@ -1703,4 +1705,162 @@ func TestIdleDeadlineMinRateLargeTransfer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIdleTimeoutReaderExtendedByResponse checks that a request body without
+// any data for longer than the idle timeout is not aborted while the client
+// receives the response, but still is once the response stalls as well.
+func TestIdleTimeoutReaderExtendedByResponse(t *testing.T) {
+	const idle = 400 * time.Millisecond
+
+	for _, tc := range []struct {
+		name    string
+		http2   bool
+		minRate int64
+		aborted bool
+	}{
+		{name: "HTTP/1", http2: false},
+		{name: "HTTP/2", http2: true},
+		{name: "HTTP/2 with minimum rate", http2: true, minRate: 1000, aborted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readErr := make(chan error, 1)
+			responded := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reader := &IdleTimeoutReader{
+					ReadCloser:        r.Body,
+					Ctrl:              http.NewResponseController(w),
+					Deadline:          IdleDeadline{Start: time.Now(), Timeout: idle, MinRate: tc.minRate},
+					Logger:            zap.NewNop(),
+					ClearBetweenReads: r.ProtoMajor == 2,
+				}
+				defer reader.HandlerDone()
+				w = &readDeadlineWriter{ResponseWriter: w, reader: reader}
+				ctrl := http.NewResponseController(w)
+				_ = ctrl.EnableFullDuplex()
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, err := io.Copy(io.Discard, reader)
+					readErr <- err
+				}()
+				for start := time.Now(); time.Since(start) < 3*idle; time.Sleep(idle / 20) {
+					_, _ = io.WriteString(w, "data")
+					_ = ctrl.Flush()
+				}
+				close(responded)
+				<-done
+			}))
+			srv.EnableHTTP2 = tc.http2
+			srv.StartTLS()
+			defer srv.Close()
+
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			go func() {
+				resp, err := srv.Client().Post(srv.URL, "application/octet-stream", pr)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}()
+			_, _ = pw.Write(make([]byte, 8)) // then send nothing
+
+			select {
+			case err := <-readErr:
+				if !tc.aborted {
+					t.Fatalf("body was aborted during the response: %v", err)
+				}
+				assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				return
+			case <-responded:
+				if tc.aborted {
+					t.Fatal("body was not aborted during the response")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("no response was sent")
+			}
+
+			select {
+			case err := <-readErr:
+				assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			case <-time.After(10 * time.Second):
+				t.Fatal("body was not aborted after the response stalled")
+			}
+		})
+	}
+}
+
+func TestIdleTimeoutReaderExtendKeepsCeilings(t *testing.T) {
+	hard := time.Now().Add(time.Second)
+	for i, tc := range []struct {
+		hard     time.Time
+		handler  time.Time
+		inFlight bool
+	}{
+		{hard: hard, inFlight: true},
+		{handler: hard, inFlight: true},
+		{inFlight: false},
+	} {
+		rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		body := &blockingReadCloser{started: make(chan struct{}), release: make(chan struct{})}
+		r := &IdleTimeoutReader{
+			ReadCloser: body,
+			Ctrl:       http.NewResponseController(rec),
+			Deadline:   IdleDeadline{Timeout: time.Hour, HardDeadline: tc.hard},
+			Logger:     zap.NewNop(),
+		}
+		if !tc.handler.IsZero() {
+			require.NoError(t, r.SetReadDeadline(tc.handler))
+		}
+		readDone := make(chan struct{})
+		if tc.inFlight {
+			go func() {
+				defer close(readDone)
+				_, _ = r.Read(make([]byte, 1))
+			}()
+			<-body.started
+		}
+		before := len(rec.snapshot())
+
+		w := &readDeadlineWriter{ResponseWriter: rec, reader: r}
+		_, err := io.WriteString(w, "data")
+		require.NoError(t, err)
+
+		for _, d := range rec.snapshot()[before:] {
+			assert.True(t, tc.inFlight && d.Equal(hard), "Test %d: unexpected deadline %v", i, d)
+		}
+		if tc.inFlight {
+			close(body.release)
+			<-readDone
+		}
+	}
+}
+
+// An expired deadline must stay expired: the read is about to fail with
+// it, and HTTP/1 relies on it to bound the drain of the body.
+func TestIdleTimeoutReaderExtendKeepsExpiredDeadline(t *testing.T) {
+	rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	body := &blockingReadCloser{started: make(chan struct{}), release: make(chan struct{})}
+	r := &IdleTimeoutReader{
+		ReadCloser: body,
+		Ctrl:       http.NewResponseController(rec),
+		Deadline:   IdleDeadline{Timeout: time.Millisecond},
+		Logger:     zap.NewNop(),
+	}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = r.Read(make([]byte, 1))
+	}()
+	<-body.started
+	time.Sleep(10 * time.Millisecond)
+
+	_, err := io.WriteString(r.WrapResponseWriter(rec), "data")
+	require.NoError(t, err)
+	assert.Len(t, rec.snapshot(), 1)
+
+	close(body.release)
+	<-readDone
 }

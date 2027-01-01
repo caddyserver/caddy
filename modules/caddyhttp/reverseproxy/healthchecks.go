@@ -468,11 +468,21 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		}
 	}
 
+	// lazy, because usually nothing is logged as long as the upstream is healthy
+	logger := h.HealthChecks.Active.logger.WithLazy(
+		zap.String("upstream", networkAddr),
+		zap.Dict("request",
+			zap.String("method", req.Method),
+			zap.String("url", u.String()),
+			zap.String("host", req.Host),
+		),
+	)
+
 	markUnhealthy := func() {
 		// increment failures and then check if it has reached the threshold to mark unhealthy
 		err := upstream.countHealthFail(1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count active health failure"); c != nil {
+			if c := logger.Check(zapcore.ErrorLevel, "could not count active health failure"); c != nil {
 				c.Write(
 					zap.String("host", upstream.Dial),
 					zap.Error(err),
@@ -493,7 +503,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		// increment passes and then check if it has reached the threshold to be healthy
 		err := upstream.countHealthPass(1)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.ErrorLevel, "could not count active health pass"); c != nil {
+			if c := logger.Check(zapcore.ErrorLevel, "could not count active health pass"); c != nil {
 				c.Write(
 					zap.String("host", upstream.Dial),
 					zap.Error(err),
@@ -503,7 +513,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		}
 		if upstream.activeHealthPasses() >= h.HealthChecks.Active.Passes {
 			if upstream.setHealthy(true) {
-				if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "host is up"); c != nil {
+				if c := logger.Check(zapcore.InfoLevel, "host is up"); c != nil {
 					c.Write(zap.String("host", hostAddr))
 				}
 				h.events.Emit(h.ctx, "healthy", map[string]any{"host": hostAddr, "addr": networkAddr})
@@ -515,7 +525,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// do the request, being careful to tame the response body
 	resp, err := h.HealthChecks.Active.httpClient.Do(req) //nolint:gosec // no SSRF
 	if err != nil {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "HTTP request failed"); c != nil {
+		if c := logger.Check(zapcore.InfoLevel, "HTTP request failed"); c != nil {
 			c.Write(
 				zap.String("host", hostAddr),
 				zap.Error(err),
@@ -537,7 +547,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// if status code is outside criteria, mark down
 	if h.HealthChecks.Active.ExpectStatus > 0 {
 		if !caddyhttp.StatusCodeMatches(resp.StatusCode, h.HealthChecks.Active.ExpectStatus) {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "unexpected status code"); c != nil {
+			if c := logger.Check(zapcore.InfoLevel, "unexpected status code"); c != nil {
 				c.Write(
 					zap.Int("status_code", resp.StatusCode),
 					zap.String("host", hostAddr),
@@ -547,7 +557,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 			return nil
 		}
 	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "status code out of tolerances"); c != nil {
+		if c := logger.Check(zapcore.InfoLevel, "status code out of tolerances"); c != nil {
 			c.Write(
 				zap.Int("status_code", resp.StatusCode),
 				zap.String("host", hostAddr),
@@ -561,7 +571,7 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	if h.HealthChecks.Active.bodyRegexp != nil {
 		bodyBytes, err := io.ReadAll(body)
 		if err != nil {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "failed to read response body"); c != nil {
+			if c := logger.Check(zapcore.InfoLevel, "failed to read response body"); c != nil {
 				c.Write(
 					zap.String("host", hostAddr),
 					zap.Error(err),
@@ -571,9 +581,11 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 			return nil
 		}
 		if !h.HealthChecks.Active.bodyRegexp.Match(bodyBytes) {
-			if c := h.HealthChecks.Active.logger.Check(zapcore.InfoLevel, "response body failed expectations"); c != nil {
+			if c := logger.Check(zapcore.InfoLevel, "response body failed expectations"); c != nil {
 				c.Write(
 					zap.String("host", hostAddr),
+					zap.Int("body_length", len(bodyBytes)),
+					zap.ByteString("body", bodyBytes[:min(len(bodyBytes), 256)]), // it could be a long error page
 				)
 			}
 			markUnhealthy()

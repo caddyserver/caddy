@@ -17,14 +17,21 @@
 package logging
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/DeRuina/timberjack"
+
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
 
@@ -734,5 +741,141 @@ func TestCaddyfile_RollInterval(t *testing.T) {
 				t.Errorf("got %v seconds, want %v", gotSecs, tt.wantSecs)
 			}
 		})
+	}
+}
+
+func TestReopenFile(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "access.log")
+	off := false
+	plain := FileWriter{Filename: filename, Roll: &off}
+	opened, err := plain.OpenWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := opened.(*reopenableFile)
+	defer w.Close()
+
+	out := w.out
+	same := FileWriter{Filename: filename, Roll: new(bool)}
+	if err := w.Reopen(&same); err != nil || w.out != out {
+		t.Errorf("nothing changed, so the file must not be reopened (error: %v)", err)
+	}
+
+	// if it can't be opened, keep the old one
+	if err := os.Rename(filename, filename+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filename, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Reopen(&plain); err == nil || w.out != out {
+		t.Errorf("expected an error and the old file to be kept (error: %v)", err)
+	}
+	if err := os.Remove(filename); err != nil {
+		t.Fatal(err)
+	}
+
+	// no entry may be lost or written twice, whatever changes
+	entry := append(bytes.Repeat([]byte("x"), 20_000), '\n')
+	expected := 0
+	for _, next := range []FileWriter{
+		plain, // the file was moved
+		{Filename: filename, Mode: 0o640, Roll: &off},
+		{Filename: filename, RollSizeMB: 1, RollCompression: "none"},
+		{Filename: filename, RollSizeMB: 2, RollCompression: "none"},
+		plain,
+	} {
+		var wg sync.WaitGroup
+		for range 100 {
+			wg.Go(func() {
+				if _, err := w.Write(entry); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		if err := w.Reopen(&next); err != nil {
+			t.Error(err)
+		}
+		wg.Wait()
+		expected += 100
+		if roller, ok := w.out.(*timberjack.Logger); ok && roller.MaxSize != next.RollSizeMB {
+			t.Errorf("roll size wasn't changed to %d: %d", next.RollSizeMB, roller.MaxSize)
+		}
+		if info, err := os.Stat(filename); err != nil {
+			t.Error(err)
+		} else if next.Mode != 0 && info.Mode().Perm() != os.FileMode(next.Mode) {
+			t.Errorf("mode wasn't changed to %o: %o", next.Mode, info.Mode())
+		}
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(filename), "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := 0
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logged += bytes.Count(data, entry)
+	}
+	if logged != expected {
+		t.Errorf("expected %d entries, got %d in %v", expected, logged, files)
+	}
+}
+
+// Writing to a pipe that nobody reads must not prevent closing it.
+func TestCloseFileDuringStalledWrite(t *testing.T) {
+	r, pipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := &reopenableFile{out: pipe}
+	go func() { _, _ = w.Write(make([]byte, 1<<20)) }() // more than a pipe holds
+	if _, err := r.Read(make([]byte, 1)); err != nil {  // the write has started
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- w.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("closing waited for the stalled write")
+	}
+}
+
+func TestFileWriterReloadUpdatesRollOptions(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "access.log")
+	run := func(options string) {
+		t.Helper()
+		var cfg caddy.Config
+		if err := json.Unmarshal(fmt.Appendf(nil, `{
+			"admin": {"disabled": true},
+			"logging": {"logs": {"default": {"writer": {"output": "file", "filename": %q, %s}}}}
+		}`, filename, options), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := caddy.Run(&cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = caddy.Stop() })
+
+	run(`"roll": false`)
+	run(`"roll_size_mb": 1, "roll_compression": "none"`)
+
+	payload := strings.Repeat("x", 600*1024)
+	caddy.Log().Info(payload)
+	caddy.Log().Info(payload)
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(filename), "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 {
+		t.Errorf("expected the file to be rolled once, got %v", files)
 	}
 }

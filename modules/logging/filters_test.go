@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/internal"
 )
 
@@ -52,6 +53,45 @@ func TestIPMaskInvalidCIDR(t *testing.T) {
 	out := f.Filter(zapcore.Field{String: "1.2.3.4, 2001:db8::1"})
 	if out.String != "1.2.3.4, 2001:db8::1" {
 		t.Fatalf("field changed with full masks: %s", out.String)
+	}
+}
+
+// An address family whose CIDR is not set must be masked entirely,
+// not logged as "<nil>" (see net.IP.Mask with a nil mask).
+func TestIPMaskUnsetFamily(t *testing.T) {
+	v4Only := IPMaskFilter{IPv4MaskRaw: 16}
+	if err := v4Only.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := v4Only.Filter(zapcore.Field{String: "1.2.3.4, 2001:db8::1, [2001:db8::1]:8080"})
+	if expected := "1.2.0.0, ::, [::]:8080"; out.String != expected {
+		t.Errorf("ipv4-only: expected %q, got %q", expected, out.String)
+	}
+
+	v6Only := IPMaskFilter{IPv6MaskRaw: 32}
+	if err := v6Only.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out = v6Only.Filter(zapcore.Field{String: "1.2.3.4, 1.2.3.4:80, 2001:db8::1"})
+	if expected := "0.0.0.0, 0.0.0.0:80, 2001:db8::"; out.String != expected {
+		t.Errorf("ipv6-only: expected %q, got %q", expected, out.String)
+	}
+}
+
+func TestIPMaskCaddyfile(t *testing.T) {
+	for input, expected := range map[string]IPMaskFilter{
+		"ip_mask":                {IPv4MaskRaw: 16, IPv6MaskRaw: 32},
+		"ip_mask 24":             {IPv4MaskRaw: 24, IPv6MaskRaw: 32},
+		"ip_mask 0 0":            {},
+		"ip_mask {\n ipv6 48\n}": {IPv4MaskRaw: 16, IPv6MaskRaw: 48},
+	} {
+		var actual IPMaskFilter
+		if err := actual.UnmarshalCaddyfile(caddyfile.NewTestDispenser(input)); err != nil {
+			t.Errorf("%s: %v", input, err)
+		}
+		if !reflect.DeepEqual(actual, expected) {
+			t.Errorf("%s: expected %+v, got %+v", input, expected, actual)
+		}
 	}
 }
 

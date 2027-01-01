@@ -34,7 +34,7 @@ import (
 func init() {
 	caddycmd.RegisterCommand(caddycmd.Command{
 		Name:  "trust",
-		Usage: "[--ca <id>] [--address <listen>] [--config <path> [--adapter <name>]]",
+		Usage: "[--cert <path>] | [[--ca <id>] [--address <listen>] [--config <path> [--adapter <name>]]]",
 		Short: "Installs a CA certificate into local trust stores",
 		Long: `
 Adds a root certificate into the local trust stores.
@@ -53,8 +53,16 @@ with the --ca flag.
 This command will attempt to connect to Caddy's admin API running at
 '` + caddy.DefaultAdminListen + `' to fetch the root certificate. You may
 explicitly specify the --address, or use the --config flag to load
-the admin address from your config, if not using the default.`,
+the admin address from your config, if not using the default.
+
+If Caddy isn't running or can't be reached, you can use --cert to
+install the certificate from a file instead. Make sure that the file
+belongs to the CA that Caddy uses. By default, Caddy keeps it in the
+home folder of the user it runs as, so when it runs as a service, it
+uses a different CA than when you run it yourself. If the file contains
+more than one certificate, only the first one is installed.`,
 		CobraFunc: func(cmd *cobra.Command) {
+			cmd.Flags().StringP("cert", "p", "", "The path to the CA certificate to trust")
 			cmd.Flags().StringP("ca", "", "", "The ID of the CA to trust (defaults to 'local')")
 			cmd.Flags().StringP("address", "", "", "Address of the administration API listener (if --config is not used)")
 			cmd.Flags().StringP("config", "c", "", "Configuration file (if --address is not used)")
@@ -100,10 +108,35 @@ to load the admin address from your config, if not using the default.`,
 }
 
 func cmdTrust(fl caddycmd.Flags) (int, error) {
+	certFile := fl.String("cert")
 	caID := fl.String("ca")
 	addrFlag := fl.String("address")
 	configFlag := fl.String("config")
 	configAdapterFlag := fl.String("adapter")
+
+	if certFile != "" && (caID != "" || addrFlag != "" || configFlag != "") {
+		return caddy.ExitCodeFailedStartup, fmt.Errorf("conflicting command line arguments, cannot use --cert with other flags")
+	}
+
+	// If a file was specified, install that cert without using the admin API
+	if certFile != "" {
+		rootCert, err := truststore.ReadCertificate(certFile)
+		if err != nil {
+			return caddy.ExitCodeFailedStartup, fmt.Errorf("reading certificate file: %v", err)
+		}
+
+		ca := CA{
+			log:          caddy.Log(),
+			root:         rootCert,
+			rootCertPath: certFile,
+		}
+		err = ca.installRoot()
+		if err != nil {
+			return caddy.ExitCodeFailedStartup, err
+		}
+
+		return caddy.ExitCodeSuccess, nil
+	}
 
 	// Prepare the URI to the admin endpoint
 	if caID == "" {
