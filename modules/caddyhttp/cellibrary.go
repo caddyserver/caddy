@@ -17,7 +17,10 @@ package caddyhttp
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
+	"slices"
+	"strings"
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common"
@@ -60,44 +63,36 @@ type CELLibraryProducer interface {
 // to provide a custom macro which does a more detailed analysis of the CEL
 // literal provided to the macro as an argument.
 func CELMatcherImpl(macroName, funcName string, matcherDataTypes []*cel.Type, fac any) (cel.Library, error) {
-	requestType := cel.ObjectType("http.Request")
-	var macro parser.Macro
-	switch len(matcherDataTypes) {
-	case 1:
-		matcherDataType := matcherDataTypes[0]
-		switch matcherDataType.String() {
-		case "list(string)":
-			macro = parser.NewGlobalVarArgMacro(macroName, celMatcherStringListMacroExpander(funcName))
-		case cel.StringType.String():
-			macro = parser.NewGlobalMacro(macroName, 1, celMatcherStringMacroExpander(funcName))
-		case CELTypeJSON.String():
-			macro = parser.NewGlobalMacro(macroName, 1, celMatcherJSONMacroExpander(funcName))
-		default:
-			return nil, fmt.Errorf("unsupported matcher data type: %s", matcherDataType)
-		}
-	case 2:
-		// nolint:gosec // false positive, impossible to be out of bounds; see: https://github.com/securego/gosec/issues/1525
-		if matcherDataTypes[0] == cel.StringType && matcherDataTypes[1] == cel.StringType {
-			macro = parser.NewGlobalMacro(macroName, 2, celMatcherStringListMacroExpander(funcName))
-			matcherDataTypes = []*cel.Type{cel.ListType(cel.StringType)}
-		} else {
-			// nolint:gosec // false positive, impossible to be out of bounds; see: https://github.com/securego/gosec/issues/1525
-			return nil, fmt.Errorf("unsupported matcher data type: %s, %s", matcherDataTypes[0], matcherDataTypes[1])
-		}
-	case 3:
-		// nolint:gosec // false positive, impossible to be out of bounds; see: https://github.com/securego/gosec/issues/1525
-		if matcherDataTypes[0] == cel.StringType && matcherDataTypes[1] == cel.StringType && matcherDataTypes[2] == cel.StringType {
-			macro = parser.NewGlobalMacro(macroName, 3, celMatcherStringListMacroExpander(funcName))
-			matcherDataTypes = []*cel.Type{cel.ListType(cel.StringType)}
-		} else {
-			// nolint:gosec // false positive, impossible to be out of bounds; see: https://github.com/securego/gosec/issues/1525
-			return nil, fmt.Errorf("unsupported matcher data type: %s, %s, %s", matcherDataTypes[0], matcherDataTypes[1], matcherDataTypes[2])
-		}
+	typeNames := make([]string, len(matcherDataTypes))
+	onlyStrings := true
+	for i, dataType := range matcherDataTypes {
+		typeNames[i] = dataType.String()
+		onlyStrings = onlyStrings && typeNames[i] == "string"
 	}
+
+	var macro cel.Macro
+	var argType *cel.Type
+	switch signature := strings.Join(typeNames, ", "); {
+	case signature == "list(string)":
+		macro = parser.NewGlobalVarArgMacro(macroName, celMatcherStringListMacroExpander(funcName))
+		argType = cel.ListType(cel.StringType)
+	case signature == "string":
+		macro = parser.NewGlobalMacro(macroName, 1, celMatcherStringMacroExpander(funcName))
+		argType = cel.StringType
+	case onlyStrings && len(matcherDataTypes) > 1:
+		macro = parser.NewGlobalMacro(macroName, len(matcherDataTypes), celMatcherStringListMacroExpander(funcName))
+		argType = cel.ListType(cel.StringType)
+	case signature == CELTypeJSON.String():
+		macro = parser.NewGlobalMacro(macroName, 1, celMatcherJSONMacroExpander(funcName))
+		argType = CELTypeJSON
+	default:
+		return nil, fmt.Errorf("unsupported matcher data type: %s", signature)
+	}
+
 	envOptions := []cel.EnvOption{
 		cel.Macros(macro),
 		cel.Function(funcName,
-			cel.Overload(funcName, append([]*cel.Type{requestType}, matcherDataTypes...), cel.BoolType),
+			cel.Overload(funcName, []*cel.Type{httpRequestObjectType, argType}, cel.BoolType),
 			cel.SingletonBinaryBinding(CELMatcherRuntimeFunction(funcName, fac))),
 	}
 	programOptions := []cel.ProgramOption{
@@ -117,6 +112,36 @@ type CELMatcherWithErrorFactory = func(data ref.Val) (RequestMatcherWithError, e
 // itself. Use CELMatcherTemplate to inspect strings before native conversion.
 // Other factories continue to receive ordinary CEL strings.
 type CELMatcherLiteralFactory func(data ref.Val) (RequestMatcherWithError, error)
+
+// celMatcherFactory converts fac, which can have any of the factory types, to
+// a CELMatcherWithErrorFactory. It returns nil if fac is not a factory.
+func celMatcherFactory(fac any) CELMatcherWithErrorFactory {
+	switch factory := fac.(type) {
+	case CELMatcherWithErrorFactory:
+		return factory
+	case CELMatcherLiteralFactory:
+		return CELMatcherWithErrorFactory(factory)
+	case CELMatcherFactory:
+		return func(data ref.Val) (RequestMatcherWithError, error) {
+			matcher, err := factory(data)
+			if err != nil {
+				return nil, err
+			}
+			if m, ok := matcher.(RequestMatcherWithError); ok {
+				return m, nil
+			}
+			return celMatcherWithoutError{matcher}, nil
+		}
+	}
+	return nil
+}
+
+// celMatcherWithoutError is a matcher which only has the deprecated interface.
+type celMatcherWithoutError struct{ RequestMatcher }
+
+func (m celMatcherWithoutError) MatchWithError(r *http.Request) (bool, error) {
+	return m.Match(r), nil
+}
 
 // matcherCELLibrary is a simplistic configurable cel.Library implementation.
 type matcherCELLibrary struct {
@@ -145,15 +170,10 @@ func (lib *matcherCELLibrary) ProgramOptions() []cel.ProgramOption {
 // the matcher and return a function that references the precompiled and
 // provisioned matcher.
 func CELMatcherDecorator(funcName string, fac any) interpreter.InterpretableDecorator {
-	if factory, ok := fac.(CELMatcherLiteralFactory); ok {
-		fac = CELMatcherWithErrorFactory(factory)
-	}
+	factory := celMatcherFactory(fac)
 	return func(i interpreter.Interpretable) (interpreter.Interpretable, error) {
 		call, ok := i.(interpreter.InterpretableCall)
-		if !ok {
-			return i, nil
-		}
-		if call.OverloadID() != funcName {
+		if !ok || call.OverloadID() != funcName {
 			return i, nil
 		}
 		callArgs := call.Args()
@@ -162,11 +182,7 @@ func CELMatcherDecorator(funcName string, fac any) interpreter.InterpretableDeco
 			return nil, errors.New("missing 'req' argument")
 		}
 		nsAttr, ok := reqAttr.Attr().(interpreter.NamespacedAttribute)
-		if !ok {
-			return nil, errors.New("missing 'req' argument")
-		}
-		varNames := nsAttr.CandidateVariableNames()
-		if len(varNames) != 1 || len(varNames) == 1 && varNames[0] != CELRequestVarName {
+		if !ok || !slices.Equal(nsAttr.CandidateVariableNames(), []string{CELRequestVarName}) {
 			return nil, errors.New("missing 'req' argument")
 		}
 		matcherData, ok := callArgs[1].(interpreter.InterpretableConst)
@@ -177,113 +193,63 @@ func CELMatcherDecorator(funcName string, fac any) interpreter.InterpretableDeco
 			return i, nil
 		}
 
-		if factory, ok := fac.(CELMatcherWithErrorFactory); ok {
-			matcher, err := factory(matcherData.Value())
-			if err != nil {
-				return nil, err
-			}
-			return interpreter.NewCall(
-				i.ID(), funcName, funcName+"_opt",
-				[]interpreter.InterpretableV2{reqAttr},
-				func(args ...ref.Val) ref.Val {
-					// The request value, guaranteed to be of type celHTTPRequest
-					celReq := args[0]
-					// If needed this call could be changed to convert the value
-					// to a *http.Request using CEL's ConvertToNative method.
-					httpReq := celReq.Value().(celHTTPRequest)
-					match, err := matcher.MatchWithError(httpReq.Request)
-					if err != nil {
-						return types.WrapErr(err)
-					}
-					return types.Bool(match)
-				},
-			), nil
+		if factory == nil {
+			return nil, fmt.Errorf("invalid matcher factory, must be CELMatcherFactory or CELMatcherWithErrorFactory: %T", fac)
 		}
-
-		if factory, ok := fac.(CELMatcherFactory); ok {
-			matcher, err := factory(matcherData.Value())
-			if err != nil {
-				return nil, err
-			}
-			return interpreter.NewCall(
-				i.ID(), funcName, funcName+"_opt",
-				[]interpreter.InterpretableV2{reqAttr},
-				func(args ...ref.Val) ref.Val {
-					// The request value, guaranteed to be of type celHTTPRequest
-					celReq := args[0]
-					// If needed this call could be changed to convert the value
-					// to a *http.Request using CEL's ConvertToNative method.
-					httpReq := celReq.Value().(celHTTPRequest)
-					if m, ok := matcher.(RequestMatcherWithError); ok {
-						match, err := m.MatchWithError(httpReq.Request)
-						if err != nil {
-							return types.WrapErr(err)
-						}
-						return types.Bool(match)
-					}
-					return types.Bool(matcher.Match(httpReq.Request))
-				},
-			), nil
+		matcher, err := factory(matcherData.Value())
+		if err != nil {
+			return nil, err
 		}
-
-		return nil, fmt.Errorf("invalid matcher factory, must be CELMatcherFactory or CELMatcherWithErrorFactory: %T", fac)
+		return interpreter.NewCall(
+			i.ID(), funcName, funcName+"_opt",
+			[]interpreter.InterpretableV2{reqAttr},
+			func(args ...ref.Val) ref.Val {
+				return celMatcherResult(matcher.MatchWithError(celRequest(args[0])))
+			},
+		), nil
 	}
 }
 
 // CELMatcherRuntimeFunction creates a function binding for when the input to the matcher
 // is dynamically resolved rather than a set of static constant values.
 func CELMatcherRuntimeFunction(funcName string, fac any) functions.BinaryOp {
+	factory := celMatcherFactory(fac)
+	_, literalFactory := fac.(CELMatcherLiteralFactory)
 	return func(celReq, matcherData ref.Val) ref.Val {
 		factoryData := celMatcherUntag(matcherData)
 		if types.IsError(factoryData) {
 			return factoryData
 		}
-		factoryFunc := fac
-		if factory, ok := fac.(CELMatcherLiteralFactory); ok {
-			factoryFunc = CELMatcherWithErrorFactory(factory)
+		if literalFactory {
 			factoryData = matcherData
 		}
-		if factory, ok := factoryFunc.(CELMatcherWithErrorFactory); ok {
-			matcher, err := factory(factoryData)
-			if err != nil {
-				return types.WrapErr(err)
-			}
-			httpReq := celReq.Value().(celHTTPRequest)
-			if match, handled, err := celMatchLiteral(matcher, matcherData, httpReq.Request); handled {
-				if err != nil {
-					return types.WrapErr(err)
-				}
-				return types.Bool(match)
-			}
-			match, err := matcher.MatchWithError(httpReq.Request)
-			if err != nil {
-				return types.WrapErr(err)
-			}
-			return types.Bool(match)
+		if factory == nil {
+			return types.NewErr("CELMatcherRuntimeFunction invalid matcher factory: %T", fac)
 		}
-		if factory, ok := factoryFunc.(CELMatcherFactory); ok {
-			matcher, err := factory(factoryData)
-			if err != nil {
-				return types.WrapErr(err)
-			}
-			httpReq := celReq.Value().(celHTTPRequest)
-			if match, handled, err := celMatchLiteral(matcher, matcherData, httpReq.Request); handled {
-				if err != nil {
-					return types.WrapErr(err)
-				}
-				return types.Bool(match)
-			}
-			if m, ok := matcher.(RequestMatcherWithError); ok {
-				match, err := m.MatchWithError(httpReq.Request)
-				if err != nil {
-					return types.WrapErr(err)
-				}
-				return types.Bool(match)
-			}
-			return types.Bool(matcher.Match(httpReq.Request))
+		matcher, err := factory(factoryData)
+		if err != nil {
+			return types.WrapErr(err)
 		}
-		return types.NewErr("CELMatcherRuntimeFunction invalid matcher factory: %T", fac)
+		r := celRequest(celReq)
+		match, handled, err := celMatchLiteral(matcher, matcherData, r)
+		if !handled {
+			match, err = matcher.MatchWithError(r)
+		}
+		return celMatcherResult(match, err)
 	}
+}
+
+// celRequest returns the HTTP request in the first argument of a matcher function.
+func celRequest(v ref.Val) *http.Request {
+	return v.Value().(celHTTPRequest).Request
+}
+
+// celMatcherResult converts the result of a matcher to a CEL value.
+func celMatcherResult(match bool, err error) ref.Val {
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	return types.Bool(match)
 }
 
 // celMatcherStringListMacroExpander validates that the macro is called
