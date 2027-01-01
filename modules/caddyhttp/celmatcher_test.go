@@ -710,17 +710,21 @@ func BenchmarkMatchExpressionMatch(b *testing.B) {
 			continue
 		}
 		b.Run(tst.name, func(b *testing.B) {
-			tc.expression.Provision(caddy.Context{})
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+			if err := tc.expression.Provision(ctx); err != nil {
+				b.Fatal(err)
+			}
 			req := httptest.NewRequest(tc.httpMethod, tc.urlTarget, nil)
 			if tc.httpHeader != nil {
 				req.Header = *tc.httpHeader
 			}
 			repl := caddy.NewReplacer()
-			ctx := context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl)
-			ctx = context.WithValue(ctx, VarsCtxKey, map[string]any{
+			reqCtx := context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl)
+			reqCtx = context.WithValue(reqCtx, VarsCtxKey, map[string]any{
 				"foo": "bar",
 			})
-			req = req.WithContext(ctx)
+			req = req.WithContext(reqCtx)
 			addHTTPVarsToReplacer(repl, req, httptest.NewRecorder())
 			if tc.clientCertificate != nil {
 				block, _ := pem.Decode(clientCert)
@@ -748,6 +752,44 @@ func BenchmarkMatchExpressionMatch(b *testing.B) {
 				tc.expression.MatchWithError(req)
 			}
 		})
+	}
+}
+
+func TestCELRegexpMatcherNames(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	for _, tc := range []struct {
+		expr string
+		name string // of the capture groups
+	}{
+		{"path_regexp('^/(foo)')", "outer"},
+		{"path_regexp('', '^/(foo)')", "outer"},
+		{"path_regexp('inner', '^/(foo)')", "inner"},
+		{"header_regexp('Field', '^(foo)')", "outer"},
+		{"header_regexp('', 'Field', '^(foo)')", "outer"},
+		{"header_regexp('inner', 'Field', '^(foo)')", "inner"},
+		{"vars_regexp('key', '^(foo)')", "outer"},
+		{"vars_regexp('', 'key', '^(foo)')", "outer"},
+		{"vars_regexp('inner', 'key', '^(foo)')", "inner"},
+	} {
+		m := MatchExpression{Expr: tc.expr, Name: "outer"}
+		if err := m.Provision(ctx); err != nil {
+			t.Errorf("%s: provisioning: %v", tc.expr, err)
+			continue
+		}
+		repl := caddy.NewEmptyReplacer()
+		reqCtx := context.WithValue(context.Background(), caddy.ReplacerCtxKey, repl)
+		reqCtx = context.WithValue(reqCtx, VarsCtxKey, map[string]any{"key": "foo"})
+		req := httptest.NewRequest(http.MethodGet, "/foo", nil).WithContext(reqCtx)
+		req.Header.Set("Field", "foo")
+
+		if matched, err := m.MatchWithError(req); err != nil || !matched {
+			t.Errorf("%s: got match %t, error %v", tc.expr, matched, err)
+		}
+		if got, _ := repl.GetString("http.regexp." + tc.name + ".1"); got != "foo" {
+			t.Errorf("%s: capture group of %q is %q", tc.expr, tc.name, got)
+		}
 	}
 }
 
