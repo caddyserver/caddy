@@ -1063,8 +1063,7 @@ func newRequestWithHeader(t *testing.T, method, uri, headerKey, headerVal string
 	return req
 }
 
-// reqEqual if r1 and r2 are equal enough for our purposes.
-func TestRewritePreservesPathEncoding(t *testing.T) {
+func TestRewriteKeepsLiteralCharacters(t *testing.T) {
 	for i, tc := range []struct {
 		uri      string
 		rewrite  string
@@ -1075,10 +1074,15 @@ func TestRewritePreservesPathEncoding(t *testing.T) {
 		{uri: "/rw/scan(845)", rewrite: "/new{http.request.uri.path}", expected: "/new/rw/scan(845)"},
 		{uri: "/rw/scan%28845%29", rewrite: "/new{http.request.uri}", expected: "/new/rw/scan%28845%29"},
 		{uri: "/", rewrite: "/fill(FFF,true):format(jpg)", expected: "/fill(FFF,true):format(jpg)"},
-		// the default encoding is still used if it is needed or was used
-		{uri: "/", rewrite: "/a b(c)", expected: "/a%20b%28c%29"},
+		// everything else gets the default encoding
+		{uri: "/", rewrite: "/a b(c)", expected: "/a%20b(c)"},
 		{uri: "/a%20b", rewrite: "/new{http.request.uri}", expected: "/new/a%20b"},
-		{uri: "/a%2Fb(c)", rewrite: "/new{http.request.uri}", expected: "/new/a/b%28c%29"},
+		{uri: "/a%2Fb(c)", rewrite: "/new{http.request.uri}", expected: "/new/a/b(c)"},
+		// decoded placeholders get the default encoding, which keeps , and ;
+		{uri: "/a/b,c;d", rewrite: "/new/{http.request.uri.path.file}", expected: "/new/b,c;d"},
+		{uri: "/a/b,c(d)%3F%25", rewrite: "/new/{http.request.uri.path.file}", expected: "/new/b,c%28d%29%3F%25"},
+		// needless escapes could be used to bypass checks of the rewritten URI
+		{uri: "/%61dmin(1)", rewrite: "/new{http.request.uri}", expected: "/new/admin(1)"},
 		// dot segments don't survive in any encoding
 		{uri: "/a(b)/%2e%2e/c", rewrite: "/new{http.request.uri}", expected: "/new/c"},
 		{uri: "/a(b)/..%2f..%2f../c", rewrite: "/new{http.request.uri}", expected: "/c"},
@@ -1092,6 +1096,7 @@ func TestRewritePreservesPathEncoding(t *testing.T) {
 	}
 }
 
+// reqEqual if r1 and r2 are equal enough for our purposes.
 func reqEqual(r1, r2 *http.Request) bool {
 	if r1.Method != r2.Method {
 		return false

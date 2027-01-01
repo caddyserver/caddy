@@ -286,16 +286,11 @@ func (rewr Rewrite) Rewrite(r *http.Request, repl *caddy.Replacer) bool {
 			} else {
 				r.URL.Path = path
 			}
-			// keep the encoding of the new path if it is valid but isn't the
-			// default one, like when removing a prefix; otherwise, characters
-			// which may be literal, such as parentheses, would get escaped
-			// (see #6964). an escaped slash becomes a separator in a rewrite,
-			// in which case the path is encoded anew.
-			r.URL.RawPath = newPath
-			if r.URL.EscapedPath() != newPath ||
-				newPath == defaultEscapedPath(r.URL.Path) ||
-				strings.Count(newPath, "/") != strings.Count(r.URL.Path, "/") {
-				r.URL.RawPath = "" // force recomputing when EscapedPath() is called
+			// some backends need characters like parentheses as they are (#6964),
+			// so use that instead of the default encoding if it's different
+			r.URL.RawPath = escapePathKeepingLiterals(newPath)
+			if r.URL.RawPath == defaultEscapedPath(r.URL.Path) {
+				r.URL.RawPath = ""
 			}
 
 			// a rewritten path can be relative or contain dot segments (often
@@ -695,6 +690,32 @@ func canonicalizePath(req *http.Request) {
 // the comparison net/url.URL.setPath uses to decide whether RawPath is needed.
 func defaultEscapedPath(p string) string {
 	return (&url.URL{Path: p}).EscapedPath()
+}
+
+// escapePathKeepingLiterals returns the default encoding of an escaped path, except
+// that the characters which the default encoding escapes, although they're allowed in
+// a path, stay literal where they are. Other encodings aren't kept: with a needless
+// escape like %61 for a, a client could bypass checks of the rewritten URI. It returns
+// an empty string if the path isn't validly escaped.
+func escapePathKeepingLiterals(escapedPath string) string {
+	var sb strings.Builder
+	for {
+		i := strings.IndexAny(escapedPath, "!'()*[]")
+		part := escapedPath
+		if i >= 0 {
+			part = escapedPath[:i]
+		}
+		decoded, err := url.PathUnescape(part)
+		if err != nil {
+			return ""
+		}
+		sb.WriteString(defaultEscapedPath(decoded))
+		if i < 0 {
+			return sb.String()
+		}
+		sb.WriteByte(escapedPath[i])
+		escapedPath = escapedPath[i+1:]
+	}
 }
 
 // queryOps describes the operations to perform on query keys: add, set, rename and delete.
