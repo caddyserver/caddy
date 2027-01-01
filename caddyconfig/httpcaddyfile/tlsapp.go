@@ -445,8 +445,11 @@ func (st ServerType) buildTLSApp(
 	// ECH outer server names need certificates, so include them in an
 	// automation policy that applies any global options.
 	if ech := tlsApp.EncryptedClientHello; ech != nil {
-		sort.Slice(ech.Configs, func(i, j int) bool {
-			return ech.Configs[i].PublicName < ech.Configs[j].PublicName
+		// keep the global configs in the order they were declared, and sort
+		// the ones added by site blocks so the output does not depend on them
+		siteConfigs := ech.Configs[len(globalECHConfigs):]
+		sort.Slice(siteConfigs, func(i, j int) bool {
+			return siteConfigs[i].PublicName < siteConfigs[j].PublicName
 		})
 		for _, publication := range ech.Publication {
 			slices.Sort(publication.Configs)
