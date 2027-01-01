@@ -321,12 +321,7 @@ func CELMatcherRuntimeFunction(funcName string, fac any) functions.BinaryOp {
 		if err != nil {
 			return types.WrapErr(err)
 		}
-		r := celRequest(celReq)
-		match, handled, err := celMatchLiteral(matcher, matcherData, r)
-		if !handled {
-			match, err = matcher.MatchWithError(r)
-		}
-		return celMatcherResult(match, err)
+		return celMatcherResult(celMatchRuntime(matcher, matcherData, celRequest(celReq)))
 	}
 }
 

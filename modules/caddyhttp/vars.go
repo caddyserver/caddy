@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common/types/ref"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -255,6 +256,31 @@ func (VarsMatcher) CELLibrary(_ caddy.Context) (cel.Library, error) {
 	})
 }
 
+// matchCELMap implements celMapMatcher.
+func (VarsMatcher) matchCELMap(r *http.Request, repl *caddy.Replacer, args []celMapArg) (bool, error) {
+	vars, _ := r.Context().Value(VarsCtxKey).(map[string]any)
+	for _, arg := range args {
+		var value any
+		if celMatcherIsRuntime(arg.key) {
+			// runtime keys name variables, never placeholders
+			value = vars[arg.name()]
+		} else {
+			value = varsMatcherValue(arg.name(), vars, repl)
+		}
+		equals := func(expected string) (bool, error) {
+			actual, err := varsMatcherString(value)
+			return err == nil && actual == expected, err
+		}
+		matched, err := celMatchAny(arg.values, repl, "", equals, func(template string) (bool, error) {
+			return equals(repl.ReplaceAll(template, ""))
+		})
+		if matched || err != nil {
+			return matched, err
+		}
+	}
+	return false, nil
+}
+
 // MatchVarsRE matches the value of the context variables by a given regular expression.
 //
 // Upon a match, it adds placeholders to the request: `{http.regexp.name.capture_group}`
@@ -353,6 +379,23 @@ func (MatchVarsRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 		matcher := MatchVarsRE{args[0]: {Name: name, Pattern: args[1]}}
 		return matcher, matcher.Provision(ctx)
 	})
+}
+
+// matchCELList implements celListMatcher.
+func (m MatchVarsRE) matchCELList(r *http.Request, repl *caddy.Replacer, args []ref.Val) (bool, error) {
+	// the last two arguments are the key and the pattern
+	if keyIndex := len(args) - 2; keyIndex >= 0 && celMatcherIsRuntime(args[keyIndex]) {
+		// runtime keys name variables, never placeholders
+		name := args[keyIndex].Value().(string)
+		if re, ok := m[name]; ok {
+			value, err := varsMatcherString(GetVar(r.Context(), name))
+			if err != nil {
+				return false, err
+			}
+			return re.Match(value, repl), nil
+		}
+	}
+	return m.MatchWithError(r)
 }
 
 // Validate validates m's regular expressions.

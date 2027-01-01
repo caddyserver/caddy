@@ -34,6 +34,7 @@ import (
 	"cel.dev/cel-go/common"
 	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/parser"
 	"golang.org/x/net/idna"
 
@@ -376,6 +377,24 @@ func (MatchHost) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 	return celListFunction("host", "host_match_request_list", func(hosts []string) (RequestMatcherWithError, error) {
 		matcher := MatchHost(hosts)
 		return matcher, matcher.Provision(ctx)
+	})
+}
+
+// matchCELList implements celListMatcher.
+func (MatchHost) matchCELList(r *http.Request, repl *caddy.Replacer, hosts []ref.Val) (bool, error) {
+	return celMatchAny(hosts, repl, "*", func(host string) (bool, error) {
+		reqHost, _, err := splitHostPort(r.Host)
+		if err != nil {
+			reqHost = r.Host
+		}
+		asciiHost, err := idna.ToASCII(host)
+		return err == nil && strings.EqualFold(strings.Trim(reqHost, "[]"), asciiHost), err
+	}, func(template string) (bool, error) {
+		m := MatchHost{template}
+		if err := m.Provision(caddy.Context{}); err != nil {
+			return false, err
+		}
+		return m.MatchWithError(r)
 	})
 }
 
@@ -929,6 +948,21 @@ func (MatchPath) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 	})
 }
 
+// matchCELList implements celListMatcher.
+func (MatchPath) matchCELList(r *http.Request, repl *caddy.Replacer, paths []ref.Val) (bool, error) {
+	return celMatchAny(paths, repl, `*?[\%`, func(path string) (bool, error) {
+		mergeSlashes := !strings.Contains(path, "//")
+		return CleanPath(normalizeWindowsPath(lowerPath(r.URL.Path)), mergeSlashes) ==
+			CleanPath(normalizeWindowsPath(lowerPath(path)), mergeSlashes), nil
+	}, func(template string) (bool, error) {
+		m := MatchPath{template}
+		if err := m.Provision(caddy.Context{}); err != nil {
+			return false, err
+		}
+		return m.MatchWithError(r)
+	})
+}
+
 // UnmarshalCaddyfile implements caddyfile.Unmarshaler.
 func (m *MatchPath) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	// iterate to merge multiple matchers into one
@@ -1138,6 +1172,34 @@ func (MatchQuery) CELLibrary(_ caddy.Context) (cel.Library, error) {
 	})
 }
 
+// matchCELMap implements celMapMatcher.
+func (MatchQuery) matchCELMap(r *http.Request, repl *caddy.Replacer, params []celMapArg) (bool, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return false, nil
+	}
+	if len(params) == 0 {
+		return len(query) == 0, nil
+	}
+	for _, param := range params {
+		name, literal := celMatcherResolve(param.key, repl, "")
+		if !literal {
+			name = repl.ReplaceAll(name, "")
+		}
+		actual := query[name]
+		matched, err := celMatchAny(param.values, repl, "*", func(value string) (bool, error) {
+			return slices.Contains(actual, value), nil
+		}, func(template string) (bool, error) {
+			value := repl.ReplaceAll(template, "")
+			return slices.Contains(actual, value) || value == "*" && len(actual) > 0, nil
+		})
+		if !matched || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // CaddyModule returns the Caddy module information.
 func (MatchHeader) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -1211,6 +1273,29 @@ func (MatchHeader) CELLibrary(_ caddy.Context) (cel.Library, error) {
 	return celMapFunction("header", "header_matcher_request_map", func(fields map[string][]string) (RequestMatcherWithError, error) {
 		return MatchHeader(fields), nil
 	})
+}
+
+// matchCELMap implements celMapMatcher.
+func (MatchHeader) matchCELMap(r *http.Request, repl *caddy.Replacer, fields []celMapArg) (bool, error) {
+	for _, field := range fields {
+		name := field.name()
+		var matched bool
+		var err error
+		if len(field.values) == 0 {
+			// an empty list matches if the field exists
+			matched, err = MatchHeader{name: {}}.MatchWithError(r)
+		} else {
+			matched, err = celMatchAny(field.values, repl, "*", func(value string) (bool, error) {
+				return slices.Contains(getHeaderFieldVals(r.Header, name, r.Host, r.TransferEncoding), value), nil
+			}, func(template string) (bool, error) {
+				return MatchHeader{name: {template}}.MatchWithError(r)
+			})
+		}
+		if !matched || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // getHeaderFieldVals returns the field values for the given fieldName from input.

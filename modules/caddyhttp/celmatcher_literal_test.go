@@ -184,6 +184,43 @@ func TestCELMatcherFactoryCompatibility(t *testing.T) {
 	}
 }
 
+// Plugins can return the matchers of this package for their own functions.
+func TestCELMatcherPluginRuntimeLiterals(t *testing.T) {
+	t.Setenv("CADDY_CEL_TEST", "secret")
+	library, err := CELMatcherImpl("custom", "custom_request_map", []*cel.Type{CELTypeJSON},
+		func(data ref.Val) (RequestMatcherWithError, error) {
+			fields, err := CELValueToMapStrList(data)
+			return MatchHeader(fields), err
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := cel.NewEnv(cel.Lib(library),
+		cel.Variable(CELRequestVarName, httpRequestCELType),
+		cel.Function(CELPlaceholderFuncName,
+			cel.Overload("ph_test", []*cel.Type{httpRequestCELType, cel.StringType}, cel.AnyType),
+			cel.SingletonBinaryBinding(MatchExpression{ta: celTypeAdapter{}}.caddyPlaceholderFunc)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, issues := env.Compile(`custom({'Field': ph(req, 'input')})`)
+	if err := issues.Err(); err != nil {
+		t.Fatal(err)
+	}
+	program, err := env.Program(checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for input, want := range map[string]types.Bool{"secret": true, "*": false, "{env.CADDY_CEL_TEST}": false} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("Field", "secret")
+		NewTestReplacer(req).Set("input", input)
+		if result, _, err := program.Eval(celHTTPRequest{req}); err != nil || result != want {
+			t.Errorf("%s: result=%v, error=%v; want %v", input, result, err, want)
+		}
+	}
+}
+
 func TestCELMatcherLiteralErrors(t *testing.T) {
 	t.Setenv("CADDY_CEL_RANGE", "192.0.2.0/24")
 	for _, tc := range []struct {

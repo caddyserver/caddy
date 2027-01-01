@@ -16,7 +16,6 @@ package caddyhttp
 
 import (
 	"net/http"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -27,7 +26,6 @@ import (
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
-	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
 )
@@ -235,180 +233,83 @@ func celMatcherUntag(v ref.Val) ref.Val {
 	return v
 }
 
-// celMatchLiteral implements the literal branches of the built-in template
-// matchers. Static leaves still go through their normal matcher implementation.
-// Other factories receive the same native strings as before.
-func celMatchLiteral(matcher any, data ref.Val, r *http.Request) (bool, bool, error) {
-	if m, ok := matcher.(MatchVarsRE); ok {
-		list, ok := data.(traits.Lister)
-		if !ok || list.Size().(types.Int) < 2 {
-			return false, false, nil
-		}
-		key := list.Get(list.Size().(types.Int) - 2)
-		if !celMatcherIsRuntime(key) {
-			return false, false, nil
-		}
-		name := key.Value().(string)
-		regexpMatcher, ok := m[name]
-		if !ok {
-			return false, false, nil
-		}
-		actual, err := varsMatcherString(GetVar(r.Context(), name))
-		if err != nil {
-			return false, true, err
-		}
-		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-		return regexpMatcher.Match(actual, repl), true, nil
-	}
+// celMatchRuntime returns whether r matches matcher, which was made from args.
+// Those have runtime data, which must not become matcher syntax. Matchers whose
+// strings have a syntax, like wildcards or placeholders, need to be in one of
+// the cases here. The cases also apply to plugins that return a matcher of
+// exactly these types, which then has to be made from args as they are.
+func celMatchRuntime(matcher RequestMatcherWithError, args ref.Val, r *http.Request) (bool, error) {
 	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer) // unset for some plugin matchers
 	switch matcher.(type) {
-	case MatchPath, MatchHost:
-		list, ok := data.(traits.Lister)
-		if !ok {
-			return false, false, nil
-		}
-		for i := types.Int(0); i < list.Size().(types.Int); i++ {
-			v := list.Get(i)
-			if _, ok := v.Value().(string); !ok {
-				return false, false, nil
-			}
-			var match bool
-			var err error
-			switch matcher.(type) {
-			case MatchPath:
-				s, literal := celMatcherResolve(v, repl, `*?[\%`)
-				if literal {
-					match = CleanPath(normalizeWindowsPath(lowerPath(r.URL.Path)), !strings.Contains(s, "//")) ==
-						CleanPath(normalizeWindowsPath(lowerPath(s)), !strings.Contains(s, "//"))
-				} else {
-					m := MatchPath{s}
-					if err = m.Provision(caddy.Context{}); err == nil {
-						match, err = m.MatchWithError(r)
-					}
-				}
-			case MatchHost:
-				s, literal := celMatcherResolve(v, repl, "*")
-				if literal {
-					host, _, splitErr := splitHostPort(r.Host)
-					if splitErr != nil {
-						host = r.Host
-					}
-					normalized, convErr := idna.ToASCII(s)
-					if convErr != nil {
-						return false, true, convErr
-					}
-					match = strings.EqualFold(strings.Trim(host, "[]"), normalized)
-				} else {
-					m := MatchHost{s}
-					if err = m.Provision(caddy.Context{}); err == nil {
-						match, err = m.MatchWithError(r)
-					}
-				}
-			}
-			if match || err != nil {
-				return match, true, err
+	case MatchHost, MatchPath, MatchVarsRE:
+		if list, ok := args.(traits.Lister); ok {
+			elems := celListElements(list)
+			if !slices.ContainsFunc(elems, func(elem ref.Val) bool { return elem.Type() != types.StringType }) {
+				return matcher.(celListMatcher).matchCELList(r, repl, elems)
 			}
 		}
-		return false, true, nil
 	case MatchHeader, MatchQuery, VarsMatcher:
-		mapping, ok := data.(traits.Mapper)
-		if !ok {
-			return false, false, nil
+		if mapping, ok := args.(traits.Mapper); ok {
+			var entries []celMapArg
+			for it := mapping.Iterator(); it.HasNext() == types.True; {
+				key := it.Next()
+				value := mapping.Get(key)
+				values := []ref.Val{value}
+				if list, ok := value.(traits.Lister); ok {
+					values = celListElements(list)
+				}
+				entries = append(entries, celMapArg{key, values})
+			}
+			return matcher.(celMapMatcher).matchCELMap(r, repl, entries)
 		}
-		var query url.Values
-		if _, ok := matcher.(MatchQuery); ok {
-			var err error
-			query, err = url.ParseQuery(r.URL.RawQuery)
-			if err != nil {
-				return false, true, nil
-			}
-			if mapping.Size() == types.Int(0) {
-				return len(query) == 0, true, nil
-			}
-		}
-		for it := mapping.Iterator(); it.HasNext() == types.True; {
-			key := it.Next()
-			name := key.Value().(string)
-			value := mapping.Get(key)
-			values := []ref.Val{value}
-			if list, ok := value.(traits.Lister); ok {
-				values = nil
-				for i := types.Int(0); i < list.Size().(types.Int); i++ {
-					values = append(values, list.Get(i))
-				}
-			}
-			var matched bool
-			if _, ok := matcher.(MatchHeader); ok && len(values) == 0 {
-				var err error
-				matched, err = (MatchHeader{name: []string{}}).MatchWithError(r)
-				if err != nil {
-					return false, true, err
-				}
-			}
-			for _, v := range values {
-				s, literal := celMatcherResolve(v, repl, "*")
-				var match bool
-				var err error
-				switch matcher.(type) {
-				case MatchHeader:
-					if literal {
-						for _, actual := range getHeaderFieldVals(r.Header, name, r.Host, r.TransferEncoding) {
-							match = match || actual == s
-						}
-					} else {
-						match, err = (MatchHeader{name: []string{s}}).MatchWithError(r)
-					}
-				case MatchQuery:
-					param, literalKey := celMatcherResolve(key, repl, "")
-					if !literalKey {
-						param = repl.ReplaceAll(param, "")
-					}
-					if literal {
-						for _, actual := range query[param] {
-							match = match || actual == s
-						}
-					} else {
-						for _, actual := range query[param] {
-							expanded := repl.ReplaceAll(s, "")
-							match = match || actual == expanded || expanded == "*"
-						}
-					}
-				case VarsMatcher:
-					// Runtime keys name variables, never placeholders.
-					if celMatcherIsRuntime(key) && strings.HasPrefix(name, "{") && strings.HasSuffix(name, "}") {
-						expected := s
-						if !literal {
-							expected = repl.ReplaceAll(s, "")
-						}
-						actualString, err := varsMatcherString(GetVar(r.Context(), name))
-						if err != nil {
-							return false, true, err
-						}
-						match = actualString == expected
-					} else {
-						if literal {
-							s = celMatcherEscapeBraces.Replace(s)
-						}
-						match, err = (VarsMatcher{name: []string{s}}).MatchWithError(r)
-					}
-				}
-				if err != nil {
-					return false, true, err
-				}
-				matched = matched || match
-			}
-			if _, ok := matcher.(VarsMatcher); ok {
-				if matched {
-					return true, true, nil
-				}
-			} else if !matched {
-				return false, true, nil
-			}
-		}
-		_, vars := matcher.(VarsMatcher)
-		return !vars, true, nil
 	}
-	return false, false, nil
+	return matcher.MatchWithError(r)
+}
+
+// celListMatcher is a matcher made from a list of strings.
+type celListMatcher interface {
+	// matchCELList is like MatchWithError, but for args, which tell whether
+	// they have runtime data, instead of the strings in the matcher.
+	matchCELList(r *http.Request, repl *caddy.Replacer, args []ref.Val) (bool, error)
+}
+
+// celMapMatcher is like celListMatcher, but for matchers made from a map.
+type celMapMatcher interface {
+	matchCELMap(r *http.Request, repl *caddy.Replacer, args []celMapArg) (bool, error)
+}
+
+// celMapArg is an entry of the map that a matcher is made from. In
+// header({'Field': 'value'}), the key is 'Field' and the only value is 'value'.
+type celMapArg struct {
+	key    ref.Val
+	values []ref.Val
+}
+
+func (a celMapArg) name() string { return a.key.Value().(string) }
+
+func celListElements(list traits.Lister) []ref.Val {
+	elems := make([]ref.Val, list.Size().(types.Int))
+	for i := range elems {
+		elems[i] = list.Get(types.Int(i))
+	}
+	return elems
+}
+
+// celMatchAny returns whether any of args matches. It calls matchTemplate for
+// those with syntax of the matcher, and matchLiteral for the others, whose text
+// must be compared as it is. See celMatcherResolve for the wildcards.
+func celMatchAny(args []ref.Val, repl *caddy.Replacer, wildcards string, matchLiteral, matchTemplate func(string) (bool, error)) (bool, error) {
+	for _, arg := range args {
+		text, literal := celMatcherResolve(arg, repl, wildcards)
+		match := matchTemplate
+		if literal {
+			match = matchLiteral
+		}
+		if matched, err := match(text); matched || err != nil {
+			return matched, err
+		}
+	}
+	return false, nil
 }
 
 var celMatcherEscapeBraces = strings.NewReplacer("{", `\{`, "}", `\}`)
@@ -428,6 +329,7 @@ func celMatcherEscapedStrings(data ref.Val) ([]string, error) {
 	}
 	return strs, nil
 }
+
 // CELMatcherStringArgs returns whether all of args are strings that a matcher
 // function accepts: literals, placeholders, or several of those joined with +.
 //
