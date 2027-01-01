@@ -42,14 +42,19 @@ type responseWriter struct {
 
 func (w *responseWriter) writeResponse(rw http.ResponseWriter, status int, buf *bytes.Buffer) error {
 	w.passthrough = true
+	return writeBuffered(rw, status, buf)
+}
+
+// writeBuffered writes the status and, if the status allows one, the body.
+func writeBuffered(w http.ResponseWriter, status int, buf *bytes.Buffer) error {
 	if status != 0 {
-		rw.WriteHeader(status)
+		w.WriteHeader(status)
 	}
 	if status == http.StatusNoContent || status == http.StatusNotModified || (status >= 100 && status <= 199) {
 		return nil
 	}
 	if buf.Len() > 0 {
-		_, err := io.Copy(rw, buf)
+		_, err := io.Copy(w, buf)
 		return err
 	}
 	return nil

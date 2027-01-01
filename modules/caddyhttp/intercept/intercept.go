@@ -17,7 +17,6 @@ package intercept
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"strconv"
@@ -153,6 +152,12 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	if err := next.ServeHTTP(rec, r); err != nil {
 		return err
 	}
+
+	// a handler that writes nothing results in an empty 200 response,
+	// so match it like any other response
+	if rec.Status() == 0 {
+		rec.WriteHeader(http.StatusOK)
+	}
 	if !rec.Buffered() {
 		return nil
 	}
@@ -170,19 +175,14 @@ func (ir Intercept) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 
 	// replace_status only: no routes to execute, just substitute status and write body
 	if rec.handler.Routes == nil {
-		if rec.statusCode == 0 {
-			w.WriteHeader(rec.Status())
-		} else {
-			w.WriteHeader(rec.statusCode)
+		status := rec.statusCode
+		if status == 0 {
+			status = rec.Status()
 		}
-
-		if buf.Len() > 0 {
-			_, err := io.Copy(w, buf)
-
-			return err
+		if status == http.StatusNoContent {
+			w.Header().Del("Content-Length")
 		}
-
-		return nil
+		return writeBuffered(w, status, buf)
 	}
 
 	interceptedHeaders := w.Header().Clone()

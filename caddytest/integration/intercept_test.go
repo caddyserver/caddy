@@ -259,3 +259,56 @@ func TestInterceptResponseOwnership(t *testing.T) {
 		})
 	}
 }
+
+// A route that writes nothing still results in an empty 200 response.
+func TestInterceptEmptyResponse(t *testing.T) {
+	tester := caddytest.NewTester(t)
+	tester.InitServer(`{
+		skip_install_trust
+		admin localhost:2999
+		http_port 9080
+		https_port 9443
+		grace_period 1ns
+	}
+
+	localhost:9080 {
+		handle /not-matched {
+			intercept {
+				@404 status 404
+				handle_response @404 {
+					respond "intercepted"
+				}
+			}
+		}
+		handle /matched {
+			intercept {
+				handle_response {
+					respond "intercepted" 201
+				}
+			}
+		}
+		handle /headers {
+			intercept {
+				handle_response {
+					header X-Added yes
+				}
+			}
+		}
+		handle /no-content {
+			intercept {
+				replace_status 204
+			}
+			header Content-Length 4
+			respond "body"
+		}
+	}`, "caddyfile")
+
+	tester.AssertGetResponse("http://localhost:9080/not-matched", 200, "")
+	tester.AssertGetResponse("http://localhost:9080/matched", 201, "intercepted")
+	if resp, _ := tester.AssertGetResponse("http://localhost:9080/headers", 200, ""); resp.Header.Get("X-Added") != "yes" {
+		t.Errorf("X-Added missing: %v", resp.Header)
+	}
+	if resp, _ := tester.AssertGetResponse("http://localhost:9080/no-content", 204, ""); resp.Header.Get("Content-Length") != "" {
+		t.Errorf("unexpected Content-Length: %v", resp.Header)
+	}
+}
