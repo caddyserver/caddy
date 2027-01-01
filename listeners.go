@@ -32,7 +32,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -578,7 +577,7 @@ type contextAndCancelFunc struct {
 // instance ID, so that clients which didn't notice a restart, such as a laptop
 // that was asleep, are also told that their connection is gone.
 var quicResetSecret = sync.OnceValue(func() []byte {
-	secret, err := loadQUICResetSecret(quicResetSecretPath())
+	secret, err := loadQUICResetSecret(filepath.Join(AppDataDir(), "quic_reset.key"))
 	if err != nil {
 		// it still works until the next restart
 		Log().Warn("unable to store QUIC stateless reset secret", zap.Error(err))
@@ -586,36 +585,19 @@ var quicResetSecret = sync.OnceValue(func() []byte {
 	return secret
 })
 
-func quicResetSecretPath() string {
-	return filepath.Join(AppDataDir(), "quic_reset.key")
-}
-
-// quicResetSecretMaxAge is for how long after Caddy was stopped the secret is
-// reused. By then, clients have given up their connections, unless they slept.
-const quicResetSecretMaxAge = 5 * time.Minute
-
+// loadQUICResetSecret returns the secret in the file at path,
+// which is created if it doesn't have a valid one.
 func loadQUICResetSecret(path string) ([]byte, error) {
-	var secret []byte
-	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) < quicResetSecretMaxAge {
-		secret, _ = os.ReadFile(path)
+	secret, err := os.ReadFile(path)
+	if err == nil && len(secret) == sha256.Size {
+		return secret, nil
 	}
-	if len(secret) != sha256.Size {
-		secret = make([]byte, sha256.Size)
-		_, _ = rand.Read(secret) // never returns an error
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return secret, err
-		}
-		if err := os.WriteFile(path, secret, 0o600); err != nil {
-			return secret, err
-		}
+	secret = make([]byte, sha256.Size)
+	_, _ = rand.Read(secret) // never returns an error
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return secret, err
 	}
-	// the modification time says when Caddy was stopped; until then, keep it
-	// in the future, so that the secret is also reused after a crash
-	return secret, setQUICResetSecretTime(path, time.Now().AddDate(1, 0, 0))
-}
-
-func setQUICResetSecretTime(path string, stopped time.Time) error {
-	return os.Chtimes(path, time.Time{}, stopped)
+	return secret, os.WriteFile(path, secret, 0o600)
 }
 
 // sharedQUICState manages GetConfigForClient

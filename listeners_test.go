@@ -901,28 +901,15 @@ func TestLoadQUICResetSecret(t *testing.T) {
 		}
 		return secret
 	}
-	stopped := func(ago time.Duration) {
-		t.Helper()
-		if err := setQUICResetSecretTime(path, time.Now().Add(-ago)); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	first := load()
 	if !bytes.Equal(load(), first) {
-		t.Error("the secret was not reused after a crash")
+		t.Error("the secret was not reused")
 	}
-	stopped(quicResetSecretMaxAge - time.Minute)
-	if !bytes.Equal(load(), first) {
-		t.Error("the secret was not reused after a restart")
-	}
-	stopped(quicResetSecretMaxAge + time.Minute)
-	second := load()
-	if bytes.Equal(second, first) {
-		t.Error("an old secret was reused")
-	}
-	if err := os.WriteFile(path, second[:5], 0o600); err != nil {
+	if err := os.WriteFile(path, first[:5], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	load() // a damaged file is replaced
+	if replaced := load(); !bytes.Equal(load(), replaced) {
+		t.Error("a damaged secret was not replaced")
+	}
 }

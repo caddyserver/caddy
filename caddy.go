@@ -776,10 +776,6 @@ func exitProcess(ctx context.Context, logger *zap.Logger) {
 	}
 	logger.Warn("exiting; byeee!! 👋")
 
-	// do this before stopping the apps, since that may take so
-	// long that the process is killed; it may not exist, though
-	_ = setQUICResetSecretTime(quicResetSecretPath(), time.Now())
-
 	exitCode := ExitCodeSuccess
 	lastContext := ActiveContext()
 
