@@ -21,6 +21,12 @@ import (
 
 func TestGetModules(t *testing.T) {
 	modulesMu.Lock()
+	originalModules := modules
+	t.Cleanup(func() {
+		modulesMu.Lock()
+		modules = originalModules
+		modulesMu.Unlock()
+	})
 	modules = map[string]ModuleInfo{
 		"a":      {ID: "a"},
 		"a.b":    {ID: "a.b"},

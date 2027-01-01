@@ -39,21 +39,10 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
+// testCfg only uses modules that exist without importing other packages
 var testCfg = []byte(`{
-			"apps": {
-				"http": {
-					"servers": {
-						"myserver": {
-							"listen": ["tcp/localhost:8080-8084"],
-							"read_timeout": "30s"
-						},
-						"yourserver": {
-							"listen": ["127.0.0.1:5000"],
-							"read_header_timeout": "15s"
-						}
-					}
-				}
-			}
+			"admin": {"disabled": true, "config": {"persist": false}},
+			"logging": {"logs": {"default": {"level": "ERROR"}}}
 		}
 		`)
 
@@ -161,11 +150,15 @@ func TestUnsyncedConfigAccess(t *testing.T) {
 // TestLoadConcurrent exercises Load under concurrent conditions
 // and is most useful under test with `-race` enabled.
 func TestLoadConcurrent(t *testing.T) {
+	t.Cleanup(func() { _ = Stop() })
+
 	var wg sync.WaitGroup
 
 	for i := 0; i < 100; i++ {
 		wg.Go(func() {
-			_ = Load(testCfg, true)
+			if err := Load(testCfg, true); err != nil {
+				t.Error(err)
+			}
 		})
 	}
 	wg.Wait()
@@ -187,6 +180,11 @@ func (fooModule) Stop() error  { return nil }
 
 func TestETags(t *testing.T) {
 	RegisterModule(fooModule{})
+	t.Cleanup(func() {
+		modulesMu.Lock()
+		delete(modules, "foo")
+		modulesMu.Unlock()
+	})
 
 	if err := Load([]byte(`{"admin": {"listen": "localhost:2999"}, "apps": {"foo": {"strField": "abc", "intField": 0}}}`), true); err != nil {
 		t.Fatalf("loading: %s", err)
@@ -221,7 +219,9 @@ func TestETags(t *testing.T) {
 
 func BenchmarkLoad(b *testing.B) {
 	for b.Loop() {
-		Load(testCfg, true)
+		if err := Load(testCfg, true); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
