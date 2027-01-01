@@ -592,16 +592,13 @@ func (st *ServerType) serversFromPairings(
 		// have the same host bound to the same interface (listener
 		// address), otherwise their routes will improperly be added
 		// to the same server (see issue #4635)
-		for j, sblock1 := range p.serverBlocks {
-			for _, key := range sblock1.block.GetKeysText() {
-				for k, sblock2 := range p.serverBlocks {
-					if k == j {
-						continue
-					}
-					if slices.Contains(sblock2.block.GetKeysText(), key) {
-						return nil, fmt.Errorf("ambiguous site definition: %s", key)
-					}
+		blockOfKey := make(map[string]int)
+		for j, sblock := range p.serverBlocks {
+			for _, key := range sblock.block.GetKeysText() {
+				if other, ok := blockOfKey[key]; ok && other != j {
+					return nil, fmt.Errorf("ambiguous site definition: %s", key)
 				}
+				blockOfKey[key] = j
 			}
 		}
 
