@@ -30,100 +30,38 @@ import (
 	"github.com/caddyserver/caddy/v2"
 )
 
-// celMatcherRuntimeString is a string argument with runtime data. Its native
-// representation remains a string, including for plugin factories.
-type celMatcherRuntimeString struct {
-	types.String
-
-	// the argument as a template, with placeholders in place of their values
-	template string
-
-	// whether the template has any matcher syntax besides those placeholders
-	pattern bool
-}
-
-type celMatcherLiteralLibrary struct{}
-
-func (celMatcherLiteralLibrary) LibraryName() string { return "caddy.http.matcher_literals" }
-
-func (celMatcherLiteralLibrary) CompileOptions() []cel.EnvOption {
-	return []cel.EnvOption{
-		cel.Function("caddyMatcherLiteral", cel.Overload("caddyMatcherLiteral_dyn_string_bool",
-			[]*cel.Type{cel.DynType, cel.StringType, cel.BoolType}, cel.DynType,
-			cel.FunctionBinding(func(args ...ref.Val) ref.Val {
-				template, pattern := string(args[1].(types.String)), bool(args[2].(types.Bool))
-				list, ok := args[0].(traits.Lister)
-				if !ok {
-					return celMatcherMarkRuntime(args[0], template, pattern)
-				}
-				var elems []ref.Val
-				for i := types.Int(0); i < list.Size().(types.Int); i++ {
-					elem := celMatcherMarkRuntime(list.Get(i), "", false)
-					if types.IsError(elem) {
-						return elem
-					}
-					elems = append(elems, elem)
-				}
-				return types.NewRefValList(types.DefaultTypeAdapter, elems)
-			}))),
-	}
-}
-
-func (celMatcherLiteralLibrary) ProgramOptions() []cel.ProgramOption { return nil }
-
-func celMatcherMarkRuntime(v ref.Val, template string, pattern bool) ref.Val {
-	s, ok := v.(types.String)
-	if !ok {
-		return types.ValOrErr(v, "matcher argument must be a string")
-	}
-	if template == "" {
-		template = celMatcherEscapeBraces.Replace(string(s))
-	}
-	return celMatcherRuntimeString{s, template, pattern}
-}
-
-// CELMatcherTemplate returns a string argument in a form that is safe to expand
-// once with a replacer. If literal is true, the argument has runtime data and no
-// matcher syntax, so characters like wildcards in it have no special meaning.
-func CELMatcherTemplate(v ref.Val) (template string, literal bool) {
-	if s, ok := v.(celMatcherRuntimeString); ok {
-		return s.template, !s.pattern
-	}
-	return v.Value().(string), false
-}
-
-func celMatcherIsRuntime(v ref.Val) bool {
-	_, ok := v.(celMatcherRuntimeString)
-	return ok
-}
-
-// celMatcherResolve returns the text of a string argument, and whether to compare
-// it literally. If not, it is a template for the matcher. Values containing any
-// of the wildcards make it literal, except for environment variables and files,
-// which the operator controls.
-func celMatcherResolve(v ref.Val, repl *caddy.Replacer, wildcards string) (text string, literal bool) {
-	arg, ok := v.(celMatcherRuntimeString)
-	if !ok {
-		return v.Value().(string), false
-	}
-	if !arg.pattern {
-		return string(arg.String), true
-	}
-	text, _ = repl.ReplaceFunc(arg.template, func(key string, val any) (any, error) {
-		s := caddy.ToString(val)
-		if !isOperatorPlaceholder(key) && strings.ContainsAny(s, wildcards) {
-			literal = true
-		}
-		return s, nil
-	})
-	if literal {
-		return text, true
-	}
-	return celMatcherEscapeBraces.Replace(text), false
-}
+// This file keeps values from requests literal when they are arguments of
+// matcher functions. Without that, a request could choose what an expression
+// matches, or read secrets with a value like {env.SECRET}, because matchers
+// expand placeholders and wildcards in their strings:
+//
+//   - path('/api/*') has a wildcard, which the matcher needs to see
+//   - path({http.request.header.X}) must match only exactly that path,
+//     even if the header is * or {env.SECRET}
+//   - path({http.vars.base} + '/*') has a wildcard, but the value of the
+//     variable must not add another
+//
+// CEL evaluates all of these to plain strings, so the difference has to be kept
+// from the start:
+//
+//  1. When an expression is parsed, [CELMatcherArgument] wraps arguments with a
+//     placeholder in a call of caddyMatcherLiteral. It also passes the argument
+//     as a template, like "{http.vars.base}/*", and whether that has syntax.
+//  2. For a request, caddyMatcherLiteral returns the evaluated string as a
+//     [celMatcherRuntimeString], which remembers the template.
+//  3. [CELMatcherRuntimeFunction] creates the matcher with plain strings, which
+//     validates them, and then calls [celMatchRuntime] with the remembered ones.
+//  4. Matchers with syntax in their strings compare each argument literally, or
+//     as a template if its author wrote syntax and the values have none. Either
+//     way, it is expanded at most once. [celMatcherResolve] decides that.
+//
+// Factories that are a [CELMatcherLiteralFactory] do step 4 on their own, with
+// [CELMatcherTemplate], or with [celMatcherEscapedStrings] if the matcher already
+// expands its strings when it's provisioned.
 
 // CELMatcherArgument preserves literal/template provenance within matcher input.
-// Custom matcher macros should apply this to their data argument.
+// Custom matcher macros should apply this to their data argument. It returns e
+// with every string that isn't static wrapped in a call of caddyMatcherLiteral.
 func CELMatcherArgument(eh cel.MacroExprFactory, e ast.Expr) ast.Expr {
 	switch e.Kind() {
 	case ast.MapKind:
@@ -141,7 +79,7 @@ func CELMatcherArgument(eh cel.MacroExprFactory, e ast.Expr) ast.Expr {
 		}
 		return eh.NewList(elems...)
 	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.LiteralKind, ast.SelectKind, ast.StructKind:
-		// String expressions are handled below.
+		// string expressions are handled below
 	}
 	if celMatcherStaticString(e) {
 		return e
@@ -149,6 +87,41 @@ func CELMatcherArgument(eh cel.MacroExprFactory, e ast.Expr) ast.Expr {
 	template, pattern, _ := celMatcherTemplate(e)
 	return eh.NewCall("caddyMatcherLiteral", e,
 		eh.NewLiteral(types.String(template)), eh.NewLiteral(types.Bool(pattern)))
+}
+
+// CELMatcherStringArgs returns whether all of args are strings that a matcher
+// function accepts: literals, placeholders, or several of those joined with +.
+//
+// EXPERIMENTAL: Subject to change or removal.
+func CELMatcherStringArgs(args ...ast.Expr) bool {
+	for _, arg := range args {
+		if isCELStringLiteral(arg) || isCELCaddyPlaceholderCall(arg) {
+			continue
+		}
+		call := arg.AsCall()
+		if call.FunctionName() != operators.Add || !CELMatcherStringArgs(call.Args()...) {
+			return false
+		}
+	}
+	return true
+}
+
+// isCELStringListLiteral returns whether e is a list literal of strings that
+// a matcher function accepts.
+func isCELStringListLiteral(e ast.Expr) bool {
+	return e.Kind() == ast.ListKind && CELMatcherStringArgs(e.AsList().Elements()...)
+}
+
+// isCELStringLiteral returns whether e is a CEL string literal.
+func isCELStringLiteral(e ast.Expr) bool {
+	_, ok := e.AsLiteral().(types.String)
+	return ok
+}
+
+// isCELCaddyPlaceholderCall returns whether e is a call of the function that
+// placeholders are replaced with.
+func isCELCaddyPlaceholderCall(e ast.Expr) bool {
+	return e.AsCall().FunctionName() == CELPlaceholderFuncName
 }
 
 // celMatcherTemplate converts a string expression to the equivalent template, if
@@ -162,6 +135,7 @@ func celMatcherTemplate(e ast.Expr) (template string, pattern, ok bool) {
 		if strings.Count(s, "{") != strings.Count(s, "}") {
 			return "", false, false
 		}
+		// has the wildcards of all matchers, and placeholders
 		return s, strings.ContainsAny(s, `{*?[\%`), true
 	}
 	args := e.AsCall().Args()
@@ -200,18 +174,138 @@ func celMatcherStaticString(e ast.Expr) bool {
 	})
 }
 
+// celMatcherRuntimeString is a string argument with runtime data, which means
+// that it has the value of a placeholder. Strings of any other type were written
+// by the author of the expression. Its native representation remains a string,
+// including for plugin factories.
+type celMatcherRuntimeString struct {
+	types.String
+
+	// the argument as a template, with placeholders in place of their values
+	template string
+
+	// whether the template has any matcher syntax besides those placeholders
+	pattern bool
+}
+
+// celMatcherLiteralLibrary has the function caddyMatcherLiteral(argument,
+// template, pattern), which returns the argument, or each element if it is a
+// list, as a celMatcherRuntimeString. It is a library with a name so that CEL
+// adds it only once, as the library of each matcher includes it.
+type celMatcherLiteralLibrary struct{}
+
+func (celMatcherLiteralLibrary) LibraryName() string { return "caddy.http.matcher_literals" }
+
+func (celMatcherLiteralLibrary) CompileOptions() []cel.EnvOption {
+	return []cel.EnvOption{
+		cel.Function("caddyMatcherLiteral", cel.Overload("caddyMatcherLiteral_dyn_string_bool",
+			[]*cel.Type{cel.DynType, cel.StringType, cel.BoolType}, cel.DynType,
+			cel.FunctionBinding(func(args ...ref.Val) ref.Val {
+				template, pattern := string(args[1].(types.String)), bool(args[2].(types.Bool))
+				list, ok := args[0].(traits.Lister)
+				if !ok {
+					return celMatcherMarkRuntime(args[0], template, pattern)
+				}
+				elems := celListElements(list)
+				for i, elem := range elems {
+					elems[i] = celMatcherMarkRuntime(elem, "", false)
+					if types.IsError(elems[i]) {
+						return elems[i]
+					}
+				}
+				return types.NewRefValList(types.DefaultTypeAdapter, elems)
+			}))),
+	}
+}
+
+func (celMatcherLiteralLibrary) ProgramOptions() []cel.ProgramOption { return nil }
+
+// celMatcherMarkRuntime returns the string v as a celMatcherRuntimeString. Without
+// a template, its text is used as one, with braces escaped.
+func celMatcherMarkRuntime(v ref.Val, template string, pattern bool) ref.Val {
+	s, ok := v.(types.String)
+	if !ok {
+		return types.ValOrErr(v, "matcher argument must be a string")
+	}
+	if template == "" {
+		template = celMatcherEscapeBraces.Replace(string(s))
+	}
+	return celMatcherRuntimeString{s, template, pattern}
+}
+
+// celMatcherIsRuntime returns whether a string argument has runtime data.
+func celMatcherIsRuntime(v ref.Val) bool {
+	_, ok := v.(celMatcherRuntimeString)
+	return ok
+}
+
+// CELMatcherTemplate returns a string argument in a form that is safe to expand
+// once with a replacer. If literal is true, the argument has runtime data and no
+// matcher syntax, so characters like wildcards in it have no special meaning.
+func CELMatcherTemplate(v ref.Val) (template string, literal bool) {
+	if s, ok := v.(celMatcherRuntimeString); ok {
+		return s.template, !s.pattern
+	}
+	return v.Value().(string), false
+}
+
+// celMatcherResolve returns the text of a string argument, and whether to compare
+// it literally. If not, it is a template for the matcher. Values containing any
+// of the wildcards make it literal, except for environment variables and files,
+// which the operator controls.
+func celMatcherResolve(v ref.Val, repl *caddy.Replacer, wildcards string) (text string, literal bool) {
+	arg, ok := v.(celMatcherRuntimeString)
+	if !ok {
+		return v.Value().(string), false
+	}
+	if !arg.pattern {
+		return string(arg.String), true
+	}
+	text, _ = repl.ReplaceFunc(arg.template, func(key string, val any) (any, error) {
+		s := caddy.ToString(val)
+		if !isOperatorPlaceholder(key) && strings.ContainsAny(s, wildcards) {
+			literal = true
+		}
+		return s, nil
+	})
+	if literal {
+		return text, true
+	}
+	return celMatcherEscapeBraces.Replace(text), false
+}
+
+// celMatcherEscapeBraces escapes text so that a replacer returns it unchanged.
+var celMatcherEscapeBraces = strings.NewReplacer("{", `\{`, "}", `\}`)
+
+// celMatcherEscapedStrings converts a list of arguments for a matcher that expands
+// placeholders in its strings. Strings with runtime data are escaped to prevent that.
+func celMatcherEscapedStrings(data ref.Val) ([]string, error) {
+	native, err := celMatcherUntag(data).ConvertToNative(reflect.TypeFor[[]string]())
+	if err != nil {
+		return nil, err
+	}
+	strs, list := native.([]string), data.(traits.Lister)
+	for i := range strs {
+		if celMatcherIsRuntime(list.Get(types.Int(i))) {
+			strs[i] = celMatcherEscapeBraces.Replace(strs[i])
+		}
+	}
+	return strs, nil
+}
+
+// celMatcherUntag returns v with plain strings in place of those with runtime
+// data, for factories that don't know about them.
 func celMatcherUntag(v ref.Val) ref.Val {
 	switch val := v.(type) {
 	case celMatcherRuntimeString:
 		return val.String
 	case traits.Lister:
-		var elems []ref.Val
-		for i := types.Int(0); i < val.Size().(types.Int); i++ {
-			elem := celMatcherUntag(val.Get(i))
-			if types.IsError(elem) {
-				return elem
+		elems := celListElements(val)
+		for i, elem := range elems {
+			elems[i] = celMatcherUntag(elem)
+			if types.IsError(elems[i]) {
+				return elems[i]
 			}
-			elems = append(elems, elem)
 		}
 		return types.NewRefValList(types.DefaultTypeAdapter, elems)
 	case traits.Mapper:
@@ -287,14 +381,6 @@ type celMapArg struct {
 
 func (a celMapArg) name() string { return a.key.Value().(string) }
 
-func celListElements(list traits.Lister) []ref.Val {
-	elems := make([]ref.Val, list.Size().(types.Int))
-	for i := range elems {
-		elems[i] = list.Get(types.Int(i))
-	}
-	return elems
-}
-
 // celMatchAny returns whether any of args matches. It calls matchTemplate for
 // those with syntax of the matcher, and matchLiteral for the others, whose text
 // must be compared as it is. See celMatcherResolve for the wildcards.
@@ -312,55 +398,11 @@ func celMatchAny(args []ref.Val, repl *caddy.Replacer, wildcards string, matchLi
 	return false, nil
 }
 
-var celMatcherEscapeBraces = strings.NewReplacer("{", `\{`, "}", `\}`)
-
-// celMatcherEscapedStrings converts a list of arguments for a matcher that expands
-// placeholders in its strings. Strings with runtime data are escaped to prevent that.
-func celMatcherEscapedStrings(data ref.Val) ([]string, error) {
-	native, err := celMatcherUntag(data).ConvertToNative(reflect.TypeFor[[]string]())
-	if err != nil {
-		return nil, err
+// celListElements returns the elements of list as a new slice.
+func celListElements(list traits.Lister) []ref.Val {
+	elems := make([]ref.Val, list.Size().(types.Int))
+	for i := range elems {
+		elems[i] = list.Get(types.Int(i))
 	}
-	strs, list := native.([]string), data.(traits.Lister)
-	for i := range strs {
-		if celMatcherIsRuntime(list.Get(types.Int(i))) {
-			strs[i] = celMatcherEscapeBraces.Replace(strs[i])
-		}
-	}
-	return strs, nil
-}
-
-// CELMatcherStringArgs returns whether all of args are strings that a matcher
-// function accepts: literals, placeholders, or several of those joined with +.
-//
-// EXPERIMENTAL: Subject to change or removal.
-func CELMatcherStringArgs(args ...ast.Expr) bool {
-	for _, arg := range args {
-		if isCELStringLiteral(arg) || isCELCaddyPlaceholderCall(arg) {
-			continue
-		}
-		call := arg.AsCall()
-		if call.FunctionName() != operators.Add || !CELMatcherStringArgs(call.Args()...) {
-			return false
-		}
-	}
-	return true
-}
-
-// isCELStringListLiteral returns whether e is a list literal of strings that
-// a matcher function accepts.
-func isCELStringListLiteral(e ast.Expr) bool {
-	return e.Kind() == ast.ListKind && CELMatcherStringArgs(e.AsList().Elements()...)
-}
-
-// isCELStringLiteral returns whether e is a CEL string literal.
-func isCELStringLiteral(e ast.Expr) bool {
-	_, ok := e.AsLiteral().(types.String)
-	return ok
-}
-
-// isCELCaddyPlaceholderCall returns whether e is a call of the function that
-// placeholders are replaced with.
-func isCELCaddyPlaceholderCall(e ast.Expr) bool {
-	return e.AsCall().FunctionName() == CELPlaceholderFuncName
+	return elems
 }

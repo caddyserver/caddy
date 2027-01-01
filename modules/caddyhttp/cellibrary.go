@@ -35,6 +35,31 @@ import (
 	"github.com/caddyserver/caddy/v2"
 )
 
+// This file makes request matchers available as functions in expressions. For
+// path({http.vars.base} + '/*', '/other'), these steps lead to a result:
+//
+//  1. [MatchExpression.Provision] replaces placeholders with calls of the ph
+//     function: path(ph(req, "http.vars.base") + '/*', '/other').
+//  2. CEL parses the expression. To it, path is a macro: Go code that gets the
+//     syntax tree of the arguments, before they have any values. Our macros check
+//     them and return a call of a generated function which takes the request and
+//     exactly one other argument: path_match_request_list(req, [...]).
+//  3. CEL checks the types, then plans how to evaluate the expression. For each
+//     step of the plan, it calls [CELMatcherDecorator]. If the argument of our
+//     function is constant, the decorator creates and provisions the matcher, and
+//     replaces the call with one that only runs the matcher for a request.
+//  4. Otherwise, the argument depends on the request. Then, CEL evaluates it for
+//     each request and calls [CELMatcherRuntimeFunction], which creates the
+//     matcher, and runs it once. See celarguments.go for how that is safe.
+//
+// Steps 3 and 4 use the same factory, which creates a matcher from the argument.
+//
+// To add a function for a matcher, implement [CELLibraryProducer] with the
+// helper for the kind of arguments: [celListFunction], [celMapFunction],
+// [celStringsFunction], or [celRegexpFunction]. Wherever the strings of the
+// matcher have a syntax, also add the matcher to [celMatchRuntime], or use
+// [celEscapedListFunction] if it expands placeholders when it's provisioned.
+
 // CELLibraryProducer provide CEL libraries that expose a Matcher
 // implementation as a first class function within the CEL expression
 // matcher.
@@ -280,8 +305,8 @@ func CELMatcherDecorator(funcName string, fac any) interpreter.InterpretableDeco
 		matcherData, ok := callArgs[1].(interpreter.InterpretableConst)
 		if !ok {
 			// If the matcher arguments are not constant, then this means
-			// they contain a Caddy placeholder reference and the evaluation
-			// and matcher provisioning should be handled at dynamically.
+			// they contain a Caddy placeholder reference, so the evaluation
+			// and matcher provisioning happen for each request.
 			return i, nil
 		}
 
