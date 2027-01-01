@@ -415,6 +415,10 @@ type watchTestApp struct {
 
 var watchTestAppStarted = make(chan string, 10)
 
+func init() {
+	caddy.RegisterModule(watchTestApp{})
+}
+
 func (watchTestApp) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "watch_test",
@@ -430,7 +434,6 @@ func (a *watchTestApp) Start() error {
 func (*watchTestApp) Stop() error { return nil }
 
 func TestWatchConfigFileKeepsWatchingAfterLoadError(t *testing.T) {
-	caddy.RegisterModule(watchTestApp{})
 	t.Cleanup(func() { _ = caddy.Stop() })
 
 	configFile := filepath.Join(t.TempDir(), "caddy.json")
@@ -464,7 +467,7 @@ func TestWatchConfigFileKeepsWatchingAfterLoadError(t *testing.T) {
 
 	// an invalid config must not end the watcher
 	writeConfig(`{"admin": `)
-	time.Sleep(2500 * time.Millisecond) // more than one polling interval
+	time.Sleep(1500 * time.Millisecond) // more than one polling interval
 	writeConfig(configWithLabel("second"))
 	expectReload("second")
 
@@ -472,7 +475,7 @@ func TestWatchConfigFileKeepsWatchingAfterLoadError(t *testing.T) {
 	if err := os.Remove(configFile); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2500 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond)
 	writeConfig(configWithLabel("third"))
 	expectReload("third")
 }
