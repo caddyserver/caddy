@@ -494,6 +494,58 @@ func TestActiveHealthCheckRejectsCrossOriginRedirect(t *testing.T) {
 	}
 }
 
+// The backend can redirect to its own name if that name is the configured Host header.
+func TestActiveHealthCheckFollowsRedirectToConfiguredHost(t *testing.T) {
+	resetDynamicHosts()
+	defer drainHostsPool()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "app.example.com" {
+			t.Errorf("host = %q, want app.example.com", r.Host)
+		}
+		if r.URL.Path == "/health" {
+			http.Redirect(w, r, "http://app.example.com/ready", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+
+	h, u, cancel := newActiveHandler(t, strings.TrimPrefix(srv.URL, "http://"), "/health", 1)
+	defer cancel()
+	h.HealthChecks.Active.FollowRedirects = true
+	h.HealthChecks.Active.Headers = http.Header{"Host": {"app.example.com"}}
+
+	runActiveHealthCheck(t, h, u)
+
+	if !u.Healthy() {
+		t.Error("redirect to the configured Host marked the upstream unhealthy")
+	}
+}
+
+func TestActiveHealthCheckLimitsRedirects(t *testing.T) {
+	resetDynamicHosts()
+	defer drainHostsPool()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "/health", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	h, u, cancel := newActiveHandler(t, strings.TrimPrefix(srv.URL, "http://"), "/health", 1)
+	defer cancel()
+	h.HealthChecks.Active.FollowRedirects = true
+
+	runActiveHealthCheck(t, h, u)
+
+	if u.Healthy() {
+		t.Error("redirect loop left the upstream healthy")
+	}
+	if got := hits.Load(); got != 10 {
+		t.Errorf("requests = %d, want 10", got)
+	}
+}
+
 func TestSameURLOrigin(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

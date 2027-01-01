@@ -16,6 +16,7 @@ package reverseproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -98,7 +99,8 @@ type ActiveHealthChecks struct {
 	// The body to send with the health check request.
 	Body string `json:"body,omitempty"`
 
-	// Whether to follow same-origin HTTP redirects in response to active health checks (default off).
+	// Whether to follow HTTP redirects in response to active health checks (default off).
+	// Only redirects to the same origin or to the configured Host header are followed.
 	// Cross-origin redirects are rejected because the health-check transport may contain
 	// credentials which cannot be safely removed from arbitrary transport modules.
 	FollowRedirects bool `json:"follow_redirects,omitempty"`
@@ -182,6 +184,14 @@ func (a *ActiveHealthChecks) Provision(ctx caddy.Context, h *Handler) error {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if !a.FollowRedirects {
 				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// the backend may redirect to its own name, i.e. the configured Host
+			// header, but the request must still go to the same address
+			if strings.EqualFold(req.URL.Host, via[0].Host) {
+				req.Host, req.URL.Host = via[0].Host, via[0].URL.Host
 			}
 			if !sameURLOrigin(via[0].URL, req.URL) {
 				return fmt.Errorf("cross-origin active health check redirect from %s://%s to %s://%s is not allowed",
