@@ -75,6 +75,32 @@ func TestRecordUpstreamRoundTrip(t *testing.T) {
 	}
 }
 
+func TestUnhealthyResponseCountsOnce(t *testing.T) {
+	for i, tc := range []struct {
+		status  int
+		latency time.Duration
+		want    int
+	}{
+		{status: 200, latency: 0, want: 0},
+		{status: 200, latency: time.Second, want: 1},
+		{status: 500, latency: 0, want: 1},
+		{status: 502, latency: 0, want: 1}, // matches both statuses
+		{status: 502, latency: time.Second, want: 1},
+	} {
+		h, cancel := newPassiveHandler(t, 1, time.Minute)
+		h.HealthChecks.Passive.UnhealthyStatus = []int{5, 502}
+		h.HealthChecks.Passive.UnhealthyLatency = caddy.Duration(time.Second)
+		u, cleanup := provisionedStaticUpstream(t, h, "127.0.0.1:9")
+
+		h.recordUpstreamRoundTrip(DialInfo{Upstream: u}, caddy.NewReplacer(), tc.status, tc.latency)
+		if got := u.Host.Fails(); got != tc.want {
+			t.Errorf("Test %d: got %d fails, want %d", i, got, tc.want)
+		}
+		cleanup()
+		cancel()
+	}
+}
+
 // newPassiveHandler builds a minimal Handler with passive health checks
 // configured and a live caddy.Context so the fail-forgetter goroutine can
 // be cancelled cleanly. The caller must call cancel() when done.

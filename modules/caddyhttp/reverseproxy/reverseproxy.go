@@ -1979,13 +1979,13 @@ func (h *Handler) recordUpstreamRoundTrip(di DialInfo, repl *caddy.Replacer, sta
 	}
 
 	if h.HealthChecks != nil && h.HealthChecks.Passive != nil {
-		for _, badStatus := range h.HealthChecks.Passive.UnhealthyStatus {
-			if caddyhttp.StatusCodeMatches(status, badStatus) {
-				h.countFailure(di.Upstream)
-			}
-		}
-		if h.HealthChecks.Passive.UnhealthyLatency > 0 &&
-			duration >= time.Duration(h.HealthChecks.Passive.UnhealthyLatency) {
+		passive := h.HealthChecks.Passive
+		tooSlow := passive.UnhealthyLatency > 0 && duration >= time.Duration(passive.UnhealthyLatency)
+		badStatus := slices.ContainsFunc(passive.UnhealthyStatus, func(configured int) bool {
+			return caddyhttp.StatusCodeMatches(status, configured)
+		})
+		// MaxFails is a number of requests, so count each one only once
+		if tooSlow || badStatus {
 			h.countFailure(di.Upstream)
 		}
 	}
