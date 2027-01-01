@@ -15,10 +15,9 @@
 package caddyhttp
 
 import (
-	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -31,7 +30,6 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
-	"reflect"
 )
 
 // celMatcherRuntimeString is a string argument with runtime data. Its native
@@ -255,7 +253,7 @@ func celMatchLiteral(matcher any, data ref.Val, r *http.Request) (bool, bool, er
 		if !ok {
 			return false, false, nil
 		}
-		actual, err := celMatcherVarString(GetVar(r.Context(), name))
+		actual, err := varsMatcherString(GetVar(r.Context(), name))
 		if err != nil {
 			return false, true, err
 		}
@@ -382,7 +380,7 @@ func celMatchLiteral(matcher any, data ref.Val, r *http.Request) (bool, bool, er
 						if !literal {
 							expected = repl.ReplaceAll(s, "")
 						}
-						actualString, err := celMatcherVarString(GetVar(r.Context(), name))
+						actualString, err := varsMatcherString(GetVar(r.Context(), name))
 						if err != nil {
 							return false, true, err
 						}
@@ -430,24 +428,6 @@ func celMatcherEscapedStrings(data ref.Val) ([]string, error) {
 	}
 	return strs, nil
 }
-
-func celMatcherVarString(value any) (string, error) {
-	switch v := value.(type) {
-	case nil:
-		return "", nil
-	case string:
-		return v, nil
-	case fmt.Stringer:
-		return v.String(), nil
-	case error:
-		if bodyLimit, ok := errors.AsType[RequestBodyLimitError](v); ok {
-			return "", HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
-		}
-		return v.Error(), nil
-	}
-	return fmt.Sprint(value), nil
-}
-
 // CELMatcherStringArgs returns whether all of args are strings that a matcher
 // function accepts: literals, placeholders, or several of those joined with +.
 //

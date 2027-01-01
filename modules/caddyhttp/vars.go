@@ -186,53 +186,60 @@ func (m VarsMatcher) MatchWithError(r *http.Request) (bool, error) {
 	vars := r.Context().Value(VarsCtxKey).(map[string]any)
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-	var matcherValExpanded, varStr string
-	var varValue any
 	for key, vals := range m {
-		if strings.HasPrefix(key, "{") &&
-			strings.HasSuffix(key, "}") &&
-			strings.Count(key, "{") == 1 {
-			varValue, _ = repl.Get(strings.Trim(key, "{}"))
-		} else {
-			varValue = vars[key]
+		varStr, err := varsMatcherString(varsMatcherValue(key, vars, repl))
+		if err != nil {
+			return false, err
 		}
-
-		switch vv := varValue.(type) {
-		case string:
-			varStr = vv
-		case fmt.Stringer:
-			varStr = vv.String()
-		case error:
-			// propagate the request-body limit marker (a 413 from the
-			// request_body max_size limit when {http.request.body} is
-			// truncated) instead of matching on its error text; unrelated
-			// errors are matched on their text as before
-			if bodyLimit, ok := errors.AsType[RequestBodyLimitError](vv); ok {
-				// wrap in a status-carrying handler error so the server
-				// renders the 413
-				return false, HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
-			}
-			varStr = vv.Error()
-		case nil:
-			varStr = ""
-		default:
-			varStr = fmt.Sprintf("%v", vv)
-		}
-
-		// Don't expand placeholders in values from literal variable names
-		// (e.g. map outputs) or other placeholders. These values are
-		// already final and must not be re-expanded, as that would allow
-		// user input like {env.SECRET} to be evaluated.
 
 		// see if any of the values given in the matcher match the actual value
 		for _, v := range vals {
-			matcherValExpanded = repl.ReplaceAll(v, "")
-			if varStr == matcherValExpanded {
+			if varStr == repl.ReplaceAll(v, "") {
 				return true, nil
 			}
 		}
 	}
 	return false, nil
+}
+
+// varsMatcherValue returns the value that the vars matchers compare for key,
+// which is either a placeholder in braces or the name of a variable.
+func varsMatcherValue(key string, vars map[string]any, repl *caddy.Replacer) any {
+	if strings.HasPrefix(key, "{") &&
+		strings.HasSuffix(key, "}") &&
+		strings.Count(key, "{") == 1 {
+		value, _ := repl.Get(strings.Trim(key, "{}"))
+		return value
+	}
+	return vars[key]
+}
+
+// varsMatcherString returns value as the string that the vars matchers compare.
+//
+// Don't expand placeholders in it. Values of variables (e.g. map outputs) and
+// of placeholders are already final and must not be re-expanded, as that would
+// allow user input like {env.SECRET} to be evaluated.
+func varsMatcherString(value any) (string, error) {
+	switch v := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	case fmt.Stringer:
+		return v.String(), nil
+	case error:
+		// propagate the request-body limit marker (a 413 from the
+		// request_body max_size limit when {http.request.body} is
+		// truncated) instead of matching on its error text; unrelated
+		// errors are matched on their text as before
+		if bodyLimit, ok := errors.AsType[RequestBodyLimitError](v); ok {
+			// wrap in a status-carrying handler error so the server
+			// renders the 413
+			return "", HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
+		}
+		return v.Error(), nil
+	}
+	return fmt.Sprint(value), nil
 }
 
 // CELLibrary produces options that expose this matcher for use in CEL
@@ -322,47 +329,13 @@ func (m MatchVarsRE) MatchWithError(r *http.Request) (bool, error) {
 	vars := r.Context().Value(VarsCtxKey).(map[string]any)
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-	var match bool
-	var varStr string
-	var varValue any
 	for key, val := range m {
-		if strings.HasPrefix(key, "{") &&
-			strings.HasSuffix(key, "}") &&
-			strings.Count(key, "{") == 1 {
-			varValue, _ = repl.Get(strings.Trim(key, "{}"))
-		} else {
-			varValue = vars[key]
+		varStr, err := varsMatcherString(varsMatcherValue(key, vars, repl))
+		if err != nil {
+			return false, err
 		}
-
-		switch vv := varValue.(type) {
-		case string:
-			varStr = vv
-		case fmt.Stringer:
-			varStr = vv.String()
-		case error:
-			// propagate the request-body limit marker (a 413 from the
-			// request_body max_size limit when {http.request.body} is
-			// truncated) instead of matching on its error text; unrelated
-			// errors are matched on their text as before
-			if bodyLimit, ok := errors.AsType[RequestBodyLimitError](vv); ok {
-				// wrap in a status-carrying handler error so the server
-				// renders the 413
-				return false, HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
-			}
-			varStr = vv.Error()
-		case nil:
-			varStr = ""
-		default:
-			varStr = fmt.Sprintf("%v", vv)
-		}
-
-		// Don't expand placeholders in values from literal variable names
-		// (e.g. map outputs) or other placeholders. These values are
-		// already final and must not be re-expanded, as that would allow
-		// user input like {env.SECRET} to be evaluated.
-
-		if match = val.Match(varStr, repl); match {
-			return match, nil
+		if val.Match(varStr, repl) {
+			return true, nil
 		}
 	}
 	return false, nil
