@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -433,26 +434,6 @@ example.com:8443 {
 		ech second
 	}
 }`,
-		"publishers": `{
-	ech {
-		profile published public.example.net {
-			dns test
-		}
-		profile unpublished public.example.net
-	}
-}
-
-example.com {
-	tls {
-		ech published
-	}
-}
-
-example.com:8443 {
-	tls {
-		ech unpublished
-	}
-}`,
 	}
 
 	adapter := caddyfile.Adapter{ServerType: ServerType{}}
@@ -781,6 +762,150 @@ func TestECHOptionRejectsInvalidProfiles(t *testing.T) {
 	}
 }
 
+func TestSiteBlockECHAllowsSeveralPublishersForTheSameConfigs(t *testing.T) {
+	tests := map[string]string{
+		"two dns lines in the default": `{
+	ech global-public.example.net {
+		dns test zone-a
+		dns test zone-b
+		profile site site-public.example.net {
+			dns test
+		}
+	}
+}
+
+default.example.com {
+}
+
+site.example.com {
+	tls {
+		ech site
+	}
+}`,
+		"profiles with the same configs and different publishers": `{
+	ech {
+		profile published public.example.net {
+			dns test
+		}
+		profile unpublished public.example.net
+	}
+}
+
+example.com {
+	tls {
+		ech published
+	}
+}
+
+example.com:8443 {
+	tls {
+		ech unpublished
+	}
+}`,
+	}
+
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			ech := adaptECH(t, input)
+			for _, host := range []string{"default.example.com", "example.com"} {
+				count := 0
+				for _, publication := range ech.Publication {
+					if slices.Contains(publication.Domains, host) {
+						count++
+					}
+				}
+				if count == 1 {
+					t.Fatalf("expected %s in one publication per publisher, got %+v", host, ech.Publication)
+				}
+			}
+		})
+	}
+}
+
+func TestSiteBlockECHOffRejectsCatchAllPublication(t *testing.T) {
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	_, _, err := adapter.Adapt([]byte(`{
+	ech {
+		profile main public.example.net {
+			dns test
+		}
+	}
+}
+
+:443 {
+	tls {
+		ech main
+	}
+}
+
+internal.example.com {
+	tls {
+		ech off
+	}
+}`), nil)
+	if err == nil || !strings.Contains(err.Error(), "internal.example.com") {
+		t.Fatalf("expected 'ech off' to conflict with a catch-all publication, got: %v", err)
+	}
+}
+
+func TestSiteBlockECHOffOnEveryNamedSitePublishesNothing(t *testing.T) {
+	ech := adaptECH(t, `{
+	dns test
+	ech global-public.example.net
+}
+
+internal.example.com {
+	tls {
+		ech off
+	}
+}`)
+	// no publication at all would publish every config for every hostname
+	if len(ech.Publication) != 1 || len(ech.Publication[0].PublishersRaw) != 0 {
+		t.Fatalf("expected a single publication without publishers, got %+v", ech.Publication)
+	}
+}
+
+func TestGlobalECHOutputIsNotReordered(t *testing.T) {
+	ech := adaptECH(t, `{
+	ech b-public.example.net a-public.example.net {
+		dns test
+	}
+}
+
+example.com {
+}`)
+	if len(ech.Publication) != 1 || !reflect.DeepEqual(ech.Publication[0].Configs, []string{"b-public.example.net", "a-public.example.net"}) {
+		t.Fatalf("expected the declared config order, got %+v", ech.Publication)
+	}
+	if ech.Publication[0].Domains != nil {
+		t.Fatalf("expected the global publication to keep covering every hostname, got %v", ech.Publication[0].Domains)
+	}
+}
+
+func TestSiteBlockECHWarnsWithoutDNSProvider(t *testing.T) {
+	adapter := caddyfile.Adapter{ServerType: ServerType{}}
+	_, warnings, err := adapter.Adapt([]byte(`{
+	ech {
+		profile main public.example.net
+	}
+}
+
+example.com {
+	tls {
+		ech main
+	}
+}`), nil)
+	if err != nil {
+		t.Fatalf("adapting Caddyfile: %v", err)
+	}
+	for _, warning := range warnings {
+		if strings.Contains(warning.Message, "public.example.net") {
+			return
+		}
+	}
+	t.Fatalf("expected a warning about the unpublished ECH config, got %v", warnings)
+}
+
 func compareECHPublication(publication *caddytls.ECHPublication, configs, domains []string) string {
 	if !reflect.DeepEqual(publication.Configs, configs) {
 		return fmt.Sprintf("unexpected publication configs: got %v, want %v", publication.Configs, configs)
@@ -812,7 +937,10 @@ func adaptECH(t *testing.T, input string) *caddytls.ECH {
 	return config.Apps.TLS.EncryptedClientHello
 }
 
-type testDNSProvider struct{}
+// testDNSProvider records an optional zone, so that two providers can differ.
+type testDNSProvider struct {
+	Zone string `json:"zone,omitempty"`
+}
 
 func (testDNSProvider) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -821,8 +949,11 @@ func (testDNSProvider) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-func (*testDNSProvider) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+func (p *testDNSProvider) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next()
+	if d.NextArg() {
+		p.Zone = d.Val()
+	}
 	if d.NextArg() {
 		return d.ArgErr()
 	}

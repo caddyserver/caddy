@@ -630,7 +630,7 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 
 	if echProfile != "" {
 		configVals = append(configVals, ConfigValue{
-			Class: tlsECHClass,
+			Class: "tls.ech",
 			Value: echProfile,
 		})
 	}
@@ -661,8 +661,6 @@ func parseTLS(h Helper) ([]ConfigValue, error) {
 
 	return configVals, nil
 }
-
-const tlsECHClass = "tls.ech"
 
 // parseRoot parses the root directive. Syntax:
 //
