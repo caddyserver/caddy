@@ -19,11 +19,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
@@ -360,5 +364,38 @@ func TestActiveHealthEventsIncludeAddr(t *testing.T) {
 		if e.Name() != tc.event || e.Data["host"] != host || e.Data["addr"] != addr {
 			t.Errorf("got event %s with %v, want %s with host %s and addr %s", e.Name(), e.Data, tc.event, host, addr)
 		}
+	}
+}
+
+func TestActiveHealthCheckLogs(t *testing.T) {
+	defer drainHostsPool()
+
+	body := strings.Repeat("x", 300)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer backend.Close()
+
+	addr := backend.Listener.Addr().String()
+	h, u, cancel := newActiveHandler(t, addr, "/health?full", 1)
+	defer cancel()
+	h.HealthChecks.Active.Headers = http.Header{"Host": {"example.com"}, "X-Key": {"secret"}}
+	h.HealthChecks.Active.bodyRegexp = regexp.MustCompile("ok")
+	core, logs := observer.New(zapcore.DebugLevel)
+	h.HealthChecks.Active.logger = zap.New(core)
+
+	runActiveHealthCheck(t, h, u)
+	if logs.Len() != 1 {
+		t.Fatalf("expected 1 log entry, got %v", logs.All())
+	}
+	expected := map[string]any{
+		"upstream":    addr,
+		"request":     map[string]any{"method": "GET", "url": "http://" + addr + "/health?full", "host": "example.com"},
+		"host":        addr,
+		"body_length": int64(300),
+		"body":        body[:256],
+	}
+	if actual := logs.All()[0].ContextMap(); !reflect.DeepEqual(actual, expected) {
+		t.Errorf("expected %v, got %v", expected, actual)
 	}
 }
