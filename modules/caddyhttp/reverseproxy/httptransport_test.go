@@ -1,6 +1,7 @@
 package reverseproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,11 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"runtime"
+	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -414,5 +419,163 @@ func TestTLSConfigRejectsUnknownCurve(t *testing.T) {
 	tc := &TLSConfig{Curves: []string{"X25519"}}
 	if _, err := tc.MakeTLSClientConfig(ctx); err == nil {
 		t.Fatal("expected an error for an unknown curve, got nil")
+	}
+}
+
+// recordingReader records the capacity of the largest buffer it was given.
+type recordingReader struct {
+	io.Reader
+	maxCap int
+}
+
+func (r *recordingReader) Read(p []byte) (int, error) {
+	r.maxCap = max(r.maxCap, cap(p))
+	return r.Reader.Read(p)
+}
+
+// syscallConnReader looks like a file or socket.
+type syscallConnReader struct{ io.Reader }
+
+func (syscallConnReader) SyscallConn() (syscall.RawConn, error) {
+	return nil, errors.ErrUnsupported
+}
+
+// dialPooledTCPConn connects to a local listener with an HTTPTransport.
+// The returned channel receives everything that was sent.
+func dialPooledTCPConn(t *testing.T) (pooledTCPConn, <-chan []byte) {
+	t.Helper()
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	t.Cleanup(cancel)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	received := make(chan []byte, 1)
+	go func() {
+		defer close(received)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		b, _ := io.ReadAll(conn)
+		received <- b
+	}()
+
+	rt, err := new(HTTPTransport).NewTransport(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := rt.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	pooled, ok := conn.(pooledTCPConn)
+	if !ok {
+		t.Fatalf("connection is a %T, want pooledTCPConn", conn)
+	}
+	return pooled, received
+}
+
+func TestPooledTCPConnReadFrom(t *testing.T) {
+	content := strings.Repeat("0123456789abcdef", 6000) // several buffers
+	errRead := errors.New("read failed")
+
+	for _, tc := range []struct {
+		name    string
+		src     io.Reader
+		limit   int64 // no limit if 0
+		want    string
+		wantCap int // capacity of the copy buffer
+		wantErr error
+	}{
+		{name: "no limit", src: strings.NewReader(content), want: content, wantCap: defaultBufferSize},
+		{name: "large", src: strings.NewReader(content), limit: 70000, want: content[:70000], wantCap: defaultBufferSize},
+		{name: "large but short", src: strings.NewReader("hello"), limit: 70000, want: "hello", wantCap: defaultBufferSize},
+		{name: "small", src: strings.NewReader(content), limit: 1024, want: content[:1024], wantCap: 1024},
+		{
+			name: "large with read error", src: io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(errRead)),
+			limit: 70000, want: "hello", wantCap: defaultBufferSize, wantErr: errRead,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, received := dialPooledTCPConn(t)
+			rec := &recordingReader{Reader: struct{ io.Reader }{tc.src}}
+			var src io.Reader = rec
+			if tc.limit > 0 {
+				src = io.LimitReader(rec, tc.limit)
+			}
+
+			n, err := conn.ReadFrom(src)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want %v", err, tc.wantErr)
+			}
+			// statusError depends on errors being wrapped like net.TCPConn does it
+			if opErr, ok := err.(*net.OpError); err != nil && (!ok || opErr.Op != "readfrom") {
+				t.Errorf("error is a %T (%v), want a readfrom *net.OpError", err, err)
+			}
+			if n != int64(len(tc.want)) {
+				t.Errorf("copied %d bytes, want %d", n, len(tc.want))
+			}
+			if rec.maxCap != tc.wantCap {
+				t.Errorf("copy buffer has a capacity of %d bytes, want %d", rec.maxCap, tc.wantCap)
+			}
+			conn.Close()
+			if got := <-received; !bytes.Equal(got, []byte(tc.want)) {
+				t.Errorf("backend received %d bytes that differ from the %d bytes sent", len(got), len(tc.want))
+			}
+		})
+	}
+}
+
+func TestPooledTCPConnReusesBuffers(t *testing.T) {
+	body := make([]byte, defaultBufferSize)
+	for _, tc := range []struct {
+		name      string
+		wrap      func(io.Reader) io.Reader
+		wantReuse bool
+	}{
+		{"request body", func(r io.Reader) io.Reader { return struct{ io.Reader }{r} }, true},
+		{"file or socket", func(r io.Reader) io.Reader { return syscallConnReader{r} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				if conn, err := ln.Accept(); err == nil {
+					_, _ = io.Copy(io.Discard, conn)
+					conn.Close()
+				}
+			}()
+			tcpConn, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tcpConn.Close()
+			conn := pooledTCPConn{tcpConn.(*net.TCPConn)}
+
+			const runs = 200
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				src := io.LimitReader(tc.wrap(bytes.NewReader(body)), int64(len(body)))
+				if _, err := conn.ReadFrom(src); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runtime.ReadMemStats(&after)
+
+			// the race detector makes sync.Pool drop some buffers, so allow for that
+			perRun := (after.TotalAlloc - before.TotalAlloc) / runs
+			if reused := perRun < defaultBufferSize/2; reused != tc.wantReuse {
+				t.Errorf("allocated %d bytes per call; buffers reused = %t, want %t", perRun, reused, tc.wantReuse)
+			}
+		})
 	}
 }

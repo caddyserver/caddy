@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	weakrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pires/go-proxyproto"
@@ -359,7 +361,8 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 		}
 
 		// if read/write timeouts are configured and this is a TCP connection,
-		// enforce the timeouts by wrapping the connection with our own type
+		// enforce the timeouts by wrapping the connection with our own type;
+		// otherwise, wrap TCP connections to reuse copy buffers
 		if tcpConn, ok := conn.(*net.TCPConn); ok && (h.ReadTimeout > 0 || h.WriteTimeout > 0) {
 			conn = &tcpRWTimeoutConn{
 				TCPConn:      tcpConn,
@@ -367,6 +370,8 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 				writeTimeout: time.Duration(h.WriteTimeout),
 				logger:       caddyCtx.Logger(),
 			}
+		} else if ok {
+			conn = pooledTCPConn{tcpConn}
 		}
 
 		keepConn = true
@@ -966,6 +971,36 @@ func (c *tcpRWTimeoutConn) Write(b []byte) (int, error) {
 	return c.TCPConn.Write(b)
 }
 
+// pooledTCPConn is a TCP connection that reuses copy buffers for large
+// request bodies. The HTTP transport sends request bodies with ReadFrom,
+// for which net.TCPConn otherwise allocates a 32 KiB buffer each time.
+type pooledTCPConn struct{ *net.TCPConn }
+
+// ReadFrom implements io.ReaderFrom. It always calls ReadFrom of
+// net.TCPConn, so that errors are wrapped as usual (see statusError).
+func (c pooledTCPConn) ReadFrom(r io.Reader) (int64, error) {
+	// net.TCPConn uses a smaller buffer if less data remains, and may not
+	// need one at all for files and sockets, so leave those cases to it
+	if lr, ok := r.(*io.LimitedReader); ok && lr.N >= defaultBufferSize {
+		if _, ok := lr.R.(syscall.Conn); !ok {
+			r = pooledReader{lr}
+		}
+	}
+	return c.TCPConn.ReadFrom(r)
+}
+
+// pooledReader is a reader that is copied with a pooled buffer. This works
+// because net.TCPConn uses io.Copy, which calls WriteTo if the reader has it
+// instead of allocating a buffer.
+type pooledReader struct{ *io.LimitedReader }
+
+// WriteTo implements io.WriterTo.
+func (r pooledReader) WriteTo(w io.Writer) (int64, error) {
+	buf := streamingBufPool.Get().(*[]byte)
+	defer streamingBufPool.Put(buf)
+	return io.CopyBuffer(w, r.LimitedReader, *buf)
+}
+
 // decodeBase64DERCert base64-decodes, then DER-decodes, certStr.
 func decodeBase64DERCert(certStr string) (*x509.Certificate, error) {
 	// decode base64
@@ -987,4 +1022,6 @@ var (
 	_ H2CTransport                        = (*HTTPTransport)(nil)
 	_ HealthCheckSchemeOverriderTransport = (*HTTPTransport)(nil)
 	_ ProxyProtocolTransport              = (*HTTPTransport)(nil)
+	_ io.ReaderFrom                       = pooledTCPConn{}
+	_ io.WriterTo                         = pooledReader{}
 )
