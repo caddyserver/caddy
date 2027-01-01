@@ -582,7 +582,7 @@ func (s *HeaderHashSelection) Provision(ctx caddy.Context) error {
 func (s HeaderHashSelection) Select(pool UpstreamPool, req *http.Request, w http.ResponseWriter) *Upstream {
 	// The Host header should be obtained from the req.Host field
 	// since net/http removes it from the header map.
-	if s.Field == "Host" && req.Host != "" {
+	if strings.EqualFold(s.Field, "Host") && req.Host != "" {
 		return hostByHashing(pool, req.Host)
 	}
 
