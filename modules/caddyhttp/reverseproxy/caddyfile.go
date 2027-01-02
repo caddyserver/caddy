@@ -82,6 +82,9 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 //	    health_headers {
 //	        <field> [<values...>]
 //	    }
+//	    health_log_fields {
+//	        <name> <value>
+//	    }
 //
 //	    # passive health checking
 //	    fail_duration     <duration>
@@ -414,6 +417,31 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				h.HealthChecks.Active = new(ActiveHealthChecks)
 			}
 			h.HealthChecks.Active.Headers = healthHeaders
+
+		case "health_log_fields":
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+			if h.HealthChecks == nil {
+				h.HealthChecks = new(HealthChecks)
+			}
+			if h.HealthChecks.Active == nil {
+				h.HealthChecks.Active = new(ActiveHealthChecks)
+			}
+			if h.HealthChecks.Active.LogFields == nil {
+				h.HealthChecks.Active.LogFields = make(map[string]string)
+			}
+			for nesting := d.Nesting(); d.NextBlock(nesting); {
+				name := d.Val()
+				var value string
+				if !d.AllArgs(&value) {
+					return d.ArgErr()
+				}
+				if _, ok := h.HealthChecks.Active.LogFields[name]; ok {
+					return d.Errf("health log field '%s' already specified", name)
+				}
+				h.HealthChecks.Active.LogFields[name] = value
+			}
 
 		case "health_method":
 			if !d.NextArg() {

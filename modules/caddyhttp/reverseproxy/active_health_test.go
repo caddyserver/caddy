@@ -577,3 +577,35 @@ func TestSameURLOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveHealthCheckLogFields(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer backend.Close()
+
+	defer drainHostsPool()
+	h, u, cancel := newActiveHandler(t, backend.Listener.Addr().String(), "/health", 1)
+	defer cancel()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	h.logger = zap.New(core)
+	h.HealthChecks.Active.LogFields = map[string]string{"service_name": "demo", "route_id": "demo-route"}
+	caddyCtx, cancelProvision := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancelProvision()
+	if err := h.HealthChecks.Active.Provision(caddyCtx, h); err != nil {
+		t.Fatal(err)
+	}
+	runActiveHealthCheck(t, h, u)
+
+	entries := logs.FilterLoggerName("health_checker.active").AllUntimed()
+	if len(entries) == 0 {
+		t.Fatal("expected the failed health check to be logged")
+	}
+	for _, entry := range entries {
+		fields := entry.ContextMap()
+		if fields["service_name"] != "demo" || fields["route_id"] != "demo-route" {
+			t.Errorf("expected custom fields in log %q, got %v", entry.Message, fields)
+		}
+	}
+}

@@ -1,0 +1,46 @@
+:8884
+
+reverse_proxy 127.0.0.1:65535 {
+	health_log_fields {
+		service_name demo
+		route_id "demo route"
+	}
+	health_uri /health
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":8884"
+					],
+					"routes": [
+						{
+							"handle": [
+								{
+									"handler": "reverse_proxy",
+									"health_checks": {
+										"active": {
+											"log_fields": {
+												"route_id": "demo route",
+												"service_name": "demo"
+											},
+											"uri": "/health"
+										}
+									},
+									"upstreams": [
+										{
+											"dial": "127.0.0.1:65535"
+										}
+									]
+								}
+							]
+						}
+					]
+				}
+			}
+		}
+	}
+}

@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -131,6 +133,10 @@ type ActiveHealthChecks struct {
 	// body of a healthy backend.
 	ExpectBody string `json:"expect_body,omitempty"`
 
+	// Custom fields to add to the logs emitted by active health checks,
+	// for example to tell which service or route they belong to.
+	LogFields map[string]string `json:"log_fields,omitempty"`
+
 	uri        *url.URL
 	httpClient *http.Client
 	bodyRegexp *regexp.Regexp
@@ -159,6 +165,9 @@ func (a *ActiveHealthChecks) Provision(ctx caddy.Context, h *Handler) error {
 	}
 
 	h.HealthChecks.Active.logger = h.logger.Named("health_checker.active")
+	for _, name := range slices.Sorted(maps.Keys(a.LogFields)) {
+		a.logger = a.logger.With(zap.String(name, a.LogFields[name]))
+	}
 
 	timeout := time.Duration(a.Timeout)
 	if timeout == 0 {
