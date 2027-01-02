@@ -1,6 +1,12 @@
 package reverseproxy
 
-import "testing"
+import (
+	"context"
+	"net"
+	"testing"
+
+	"github.com/caddyserver/caddy/v2"
+)
 
 func TestResolveIpVersion(t *testing.T) {
 	falseBool := false
@@ -89,4 +95,35 @@ func TestResolverCacheKey(t *testing.T) {
 			t.Errorf("distinct address sets %q and %q share key %q", c[0], c[1], k1)
 		}
 	}
+}
+
+func TestEmptyUpstreamResolverUsesDefaultResolver(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	t.Run("SRVUpstreams", func(t *testing.T) {
+		su := &SRVUpstreams{
+			Name:     "example.invalid",
+			Resolver: &UpstreamResolver{},
+		}
+		if err := su.Provision(ctx); err != nil {
+			t.Fatalf("Provision() error = %v", err)
+		}
+		if su.resolver != net.DefaultResolver {
+			t.Fatalf("expected net.DefaultResolver when Resolver.Addresses is empty, got %#v", su.resolver)
+		}
+	})
+
+	t.Run("AUpstreams", func(t *testing.T) {
+		au := &AUpstreams{
+			Name:     "example.invalid",
+			Resolver: &UpstreamResolver{},
+		}
+		if err := au.Provision(ctx); err != nil {
+			t.Fatalf("Provision() error = %v", err)
+		}
+		if au.resolver != net.DefaultResolver {
+			t.Fatalf("expected net.DefaultResolver when Resolver.Addresses is empty, got %#v", au.resolver)
+		}
+	})
 }

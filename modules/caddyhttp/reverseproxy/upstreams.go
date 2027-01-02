@@ -101,7 +101,7 @@ func (su *SRVUpstreams) Provision(ctx caddy.Context) error {
 		su.Refresh = caddy.Duration(time.Minute)
 	}
 
-	if su.Resolver != nil {
+	if su.Resolver != nil && len(su.Resolver.Addresses) > 0 {
 		err := su.Resolver.ParseAddresses()
 		if err != nil {
 			return err
@@ -264,7 +264,7 @@ func (au *AUpstreams) Provision(ctx caddy.Context) error {
 		au.Port = "80"
 	}
 
-	if au.Resolver != nil {
+	if au.Resolver != nil && len(au.Resolver.Addresses) > 0 {
 		err := au.Resolver.ParseAddresses()
 		if err != nil {
 			return err

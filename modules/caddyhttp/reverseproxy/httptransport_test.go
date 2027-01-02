@@ -502,3 +502,28 @@ func TestHTTPTransport_DialContext_ProxyProtocolDestinationAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPTransportEmptyResolverDoesNotPanic(t *testing.T) {
+	caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	h := &HTTPTransport{
+		Resolver: &UpstreamResolver{},
+	}
+	rt, err := h.NewTransport(caddyCtx)
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer dialCancel()
+	dialCtx = context.WithValue(dialCtx, caddyhttp.VarsCtxKey, make(map[string]any))
+
+	conn, err := rt.DialContext(dialCtx, "tcp", "nonexistent.invalid:80")
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil {
+		t.Fatal("expected dial error for nonexistent.invalid, got nil")
+	}
+}
