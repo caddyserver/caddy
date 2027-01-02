@@ -61,7 +61,7 @@ func TestResponseStatus(t *testing.T) {
 	tests := []struct {
 		name   string
 		stdout string
-		want   int
+		want   int // 0 if it's an error
 	}{
 		{
 			name:   "no status",
@@ -78,6 +78,14 @@ func TestResponseStatus(t *testing.T) {
 			stdout: "Status: 301 Moved Permanently\r\nLocation: https://example.com/new\r\n\r\n",
 			want:   http.StatusMovedPermanently,
 		},
+		{
+			name:   "status is not a number",
+			stdout: "Status: abc\r\n\r\n",
+		},
+		{
+			name:   "status that net/http can't write",
+			stdout: "Status: 0\r\n\r\n",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -85,11 +93,20 @@ func TestResponseStatus(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "http://example.com/index.php", nil)
 
 			res, err := fcgiRoundTrip(t, addr, req)
+			if tt.want == 0 {
+				if err == nil {
+					t.Errorf("expected an error, got status %d", res.StatusCode)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("round trip: %v", err)
 			}
 			if res.StatusCode != tt.want {
 				t.Errorf("status = %d, want %d", res.StatusCode, tt.want)
+			}
+			if got := res.Header.Get("Status"); got != "" {
+				t.Errorf("expected no Status header in the response, got %q", got)
 			}
 		})
 	}

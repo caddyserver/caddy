@@ -15,9 +15,11 @@
 package fastcgi
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -220,9 +222,12 @@ func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, reverseproxy.NewDialError(fmt.Errorf("dialing backend: %w", err))
 	}
+	// don't wait for the backend once the client is gone, like net/http's transport
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer func() {
 		// conn will be closed with the response body unless there's an error
 		if err != nil {
+			stop()
 			conn.Close()
 		}
 	}()
@@ -260,10 +265,36 @@ func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		resp, err = client.Post(env, r.Method, r.Header.Get("Content-Type"), r.Body, contentLength)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err() // conn was closed because of this
+		}
 		return nil, err
 	}
+	resp.Body = &cancelableBody{ReadCloser: resp.Body, ctx: ctx, stop: stop}
 
 	return resp, nil
+}
+
+// cancelableBody is the body of a response whose connection is closed when ctx
+// is done. It reports ctx's error instead of the resulting read error, so that
+// the backend isn't blamed for it.
+type cancelableBody struct {
+	io.ReadCloser
+	ctx  context.Context
+	stop func() bool
+}
+
+func (b *cancelableBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && b.ctx.Err() != nil {
+		err = b.ctx.Err()
+	}
+	return n, err
+}
+
+func (b *cancelableBody) Close() error {
+	b.stop()
+	return b.ReadCloser.Close()
 }
 
 // buildEnv returns a set of CGI environment variables for the request.

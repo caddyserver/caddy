@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -135,6 +136,49 @@ func TestRoundTripDialError(t *testing.T) {
 	}
 	if !strings.HasPrefix(err.Error(), "dialing backend:") {
 		t.Errorf("RoundTrip() error = %q, want dialing context", err)
+	}
+}
+
+// A client that leaves must release the backend, whether or not the backend
+// has already started to respond.
+func TestRoundTripClientGone(t *testing.T) {
+	for _, responding := range []bool{false, true} {
+		started, release := make(chan struct{}), make(chan struct{})
+		addr := fcgiBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if responding {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+			}
+			close(started)
+			<-release
+		}))
+		t.Cleanup(func() { close(release) })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		done := make(chan error, 1)
+		go func() {
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://example.com/index.php", nil)
+			res, err := fcgiRoundTrip(t, addr, req)
+			if err == nil {
+				_, err = io.ReadAll(res.Body)
+			}
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("responding=%t: got error %v, want context.Canceled", responding, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("responding=%t: still waiting for the backend", responding)
+		}
 	}
 }
 
