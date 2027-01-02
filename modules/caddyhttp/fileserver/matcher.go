@@ -27,7 +27,6 @@ import (
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common"
 	"cel.dev/cel-go/common/ast"
-	"cel.dev/cel-go/common/operators"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
@@ -115,8 +114,6 @@ type MatchFile struct {
 
 	logger *zap.Logger
 
-	celLiteralRoot  bool
-	celLiteralFS    bool
 	celLiteralFiles map[int]bool
 }
 
@@ -178,121 +175,94 @@ func (m *MatchFile) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //	expression file({http.request.uri.path}, '/index.php')
 //	expression file({'root': '/srv', 'try_files': [{http.request.uri.path}, '/index.php'], 'try_policy': 'first_exist', 'split_path': ['.php']})
 //
-// Runtime strings are literal paths; static strings retain placeholder and glob
-// expansion. A concatenation involving runtime data is also a literal path.
+// Placeholder values are literal paths; static strings retain placeholder and
+// glob expansion, including when concatenated with placeholders.
 func (MatchFile) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	requestType := cel.ObjectType("http.Request")
-
-	matcherFactory := func(data ref.Val) (caddyhttp.RequestMatcherWithError, error) {
+	// the macro makes sure that the argument is a map with our options
+	factory := caddyhttp.CELMatcherLiteralFactory(func(data ref.Val) (caddyhttp.RequestMatcherWithError, error) {
 		values, err := caddyhttp.CELValueToMapStrList(data)
 		if err != nil {
 			return nil, err
 		}
+		options := data.(traits.Mapper)
 
-		var root string
-		if len(values["root"]) > 0 {
-			root = values["root"][0]
-		}
-
-		var fsName string
-		if len(values["fs"]) > 0 {
-			fsName = values["fs"][0]
-		}
-
-		var try_policy string
-		if len(values["try_policy"]) > 0 {
-			try_policy = values["try_policy"][0]
+		// keep placeholders in place of their values, so they're
+		// expanded the same way as outside of an expression
+		templateOf := func(option string) string {
+			if len(values[option]) == 0 || values[option][0] == "" {
+				return "" // use the default
+			}
+			template, _ := caddyhttp.CELMatcherTemplate(options.Get(types.String(option)))
+			return template
 		}
 
 		m := MatchFile{
-			Root:       root,
+			Root:       templateOf("root"),
+			FileSystem: templateOf("fs"),
 			TryFiles:   values["try_files"],
-			TryPolicy:  try_policy,
 			SplitPath:  values["split_path"],
-			FileSystem: fsName,
 		}
-		mapping := data.(traits.Mapper)
-		if v, found := mapping.Find(types.String("root")); found {
-			m.celLiteralRoot = root != "" && caddyhttp.CELMatcherIsLiteral(v)
+		if policy := values["try_policy"]; len(policy) > 0 {
+			m.TryPolicy = policy[0]
 		}
-		if v, found := mapping.Find(types.String("fs")); found {
-			m.celLiteralFS = fsName != "" && caddyhttp.CELMatcherIsLiteral(v)
-		}
-		if v, found := mapping.Find(types.String("try_files")); found {
+		if files, ok := options.Find(types.String("try_files")); ok {
 			m.celLiteralFiles = make(map[int]bool)
-			if list, ok := v.(traits.Lister); ok {
-				for i := types.Int(0); i < list.Size().(types.Int); i++ {
-					m.celLiteralFiles[int(i)] = caddyhttp.CELMatcherIsLiteral(list.Get(i))
+			for i := range m.TryFiles {
+				file := files
+				if list, ok := files.(traits.Lister); ok {
+					file = list.Get(types.Int(i))
 				}
-			} else {
-				m.celLiteralFiles[0] = caddyhttp.CELMatcherIsLiteral(v)
+				template, literal := caddyhttp.CELMatcherTemplate(file)
+				if !literal {
+					m.TryFiles[i] = template
+				}
+				m.celLiteralFiles[i] = literal
 			}
 		}
 
 		err = m.Provision(ctx)
 		return m, err
-	}
+	})
 
-	envOptions := []cel.EnvOption{
-		cel.Macros(parser.NewGlobalVarArgMacro("file", celFileMatcherMacroExpander())),
-		cel.Function("file", cel.Overload("file_request_map", []*cel.Type{requestType, caddyhttp.CELTypeJSON}, cel.BoolType)),
-		cel.Function("file_request_map",
-			cel.Overload("file_request_map", []*cel.Type{requestType, caddyhttp.CELTypeJSON}, cel.BoolType),
-			cel.SingletonBinaryBinding(caddyhttp.CELMatcherRuntimeFunction("file_request_map", caddyhttp.CELMatcherLiteralFactory(matcherFactory)))),
-	}
-
-	programOptions := []cel.ProgramOption{
-		cel.CustomDecorator(caddyhttp.CELMatcherDecorator("file_request_map", matcherFactory)),
-	}
-
-	return caddyhttp.NewMatcherCELLibrary(envOptions, programOptions), nil
+	const funcName = "file_request_map"
+	return caddyhttp.NewMatcherCELLibrary([]cel.EnvOption{
+		cel.Macros(parser.NewGlobalVarArgMacro("file", celFileMatcherMacroExpander(funcName))),
+		cel.Function(funcName,
+			cel.Overload(funcName, []*cel.Type{cel.ObjectType("http.Request"), caddyhttp.CELTypeJSON}, cel.BoolType),
+			cel.SingletonBinaryBinding(caddyhttp.CELMatcherRuntimeFunction(funcName, factory))),
+	}, []cel.ProgramOption{
+		cel.CustomDecorator(caddyhttp.CELMatcherDecorator(funcName, factory)),
+	}), nil
 }
 
-func celFileMatcherMacroExpander() parser.MacroExpander {
-	return func(eh parser.ExprHelper, target ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
-		if len(args) == 0 {
-			return eh.NewCall("file",
-				eh.NewIdent(caddyhttp.CELRequestVarName),
-				eh.NewMap(),
-			), nil
-		}
-		if len(args) == 1 {
-			arg := args[0]
-			if isCELStringExpr(arg) {
-				return eh.NewCall("file",
-					eh.NewIdent(caddyhttp.CELRequestVarName),
-					eh.NewMap(eh.NewMapEntry(
-						eh.NewLiteral(types.String("try_files")),
-						caddyhttp.CELMatcherArgument(eh, eh.NewList(arg)),
-						false,
-					)),
-				), nil
-			}
-			if isCELTryFilesLiteral(arg) {
-				return eh.NewCall("file", eh.NewIdent(caddyhttp.CELRequestVarName), caddyhttp.CELMatcherArgument(eh, arg)), nil
-			}
-			return nil, &common.Error{
-				Location: eh.OffsetLocation(arg.ID()),
-				Message:  "matcher requires either a map or string literal argument",
-			}
-		}
-
-		for _, arg := range args {
-			if !isCELStringExpr(arg) {
-				return nil, &common.Error{
-					Location: eh.OffsetLocation(arg.ID()),
-					Message:  "matcher only supports repeated string literal arguments",
+// celFileMatcherMacroExpander returns a macro that checks the arguments of the
+// file function and turns them into a map, which is what the function funcName
+// takes: file('a', 'b') becomes <funcName>(req, {'try_files': ['a', 'b']}).
+func celFileMatcherMacroExpander(funcName string) parser.MacroExpander {
+	return func(eh parser.ExprHelper, _ ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
+		var options ast.Expr
+		switch {
+		case len(args) == 0:
+			options = eh.NewMap()
+		case len(args) == 1 && isCELTryFilesLiteral(args[0]):
+			options = caddyhttp.CELMatcherArgument(eh, args[0])
+		default:
+			for _, arg := range args {
+				if caddyhttp.CELMatcherStringArgs(arg) {
+					continue
 				}
+				if len(args) == 1 {
+					return nil, eh.NewError(arg.ID(), "matcher requires either a map or string literal argument")
+				}
+				return nil, eh.NewError(arg.ID(), "matcher only supports repeated string literal arguments")
 			}
-		}
-		return eh.NewCall("file",
-			eh.NewIdent(caddyhttp.CELRequestVarName),
-			eh.NewMap(eh.NewMapEntry(
+			options = eh.NewMap(eh.NewMapEntry(
 				eh.NewLiteral(types.String("try_files")),
 				caddyhttp.CELMatcherArgument(eh, eh.NewList(args...)),
 				false,
-			)),
-		), nil
+			))
+		}
+		return eh.NewCall(funcName, eh.NewIdent(caddyhttp.CELRequestVarName), options), nil
 	}
 }
 
@@ -360,20 +330,13 @@ func (m MatchFile) MatchWithError(r *http.Request) (bool, error) {
 func (m MatchFile) selectFile(r *http.Request) (bool, error) {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-	root := m.Root
-	if !m.celLiteralRoot {
-		var err error
-		root, err = caddyhttp.ExpandRoot(r, root, ".")
-		if err != nil {
-			return false, caddyhttp.Error(http.StatusBadRequest, err)
-		}
+	root, err := caddyhttp.ExpandRoot(r, m.Root, ".")
+	if err != nil {
+		return false, caddyhttp.Error(http.StatusBadRequest, err)
 	}
 	root = filepath.Clean(root)
 
-	fsName := m.FileSystem
-	if !m.celLiteralFS {
-		fsName = repl.ReplaceAll(fsName, "")
-	}
+	fsName := repl.ReplaceAll(m.FileSystem, "")
 
 	fileSystem, ok := m.fsmap.Get(fsName)
 	if !ok {
@@ -739,114 +702,31 @@ func indexFold(haystack, needle string) int {
 	return -1
 }
 
-// isCELTryFilesLiteral returns whether the expression resolves to a map literal containing
-// only string keys with or a placeholder call.
+// isCELTryFilesLiteral returns whether e is a map literal with only the options
+// of this matcher. Their names must be string literals.
 func isCELTryFilesLiteral(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.MapKind:
-		mapExpr := e.AsMap()
-		for _, entry := range mapExpr.Entries() {
-			mapKey := entry.AsMapEntry().Key()
-			mapVal := entry.AsMapEntry().Value()
-			if !isCELStringLiteral(mapKey) {
-				return false
-			}
-			mapKeyStr := mapKey.AsLiteral().ConvertToType(types.StringType).Value()
-			switch mapKeyStr {
-			case "try_files", "split_path":
-				if !isCELStringListLiteral(mapVal) {
-					return false
-				}
-			case "try_policy", "root", "fs":
-				if !isCELStringExpr(mapVal) {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		return true
-
-	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
+	if e.Kind() != ast.MapKind {
+		return false
 	}
-	return false
-}
-
-// isCELStringExpr indicates whether the expression is a supported string expression
-func isCELStringExpr(e ast.Expr) bool {
-	return isCELStringLiteral(e) || isCELCaddyPlaceholderCall(e) || isCELConcatCall(e)
-}
-
-// isCELStringLiteral returns whether the expression is a CEL string literal.
-func isCELStringLiteral(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.LiteralKind:
-		constant := e.AsLiteral()
-		switch constant.Type() {
-		case types.StringType:
-			return true
-		}
-	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
-	}
-	return false
-}
-
-// isCELCaddyPlaceholderCall returns whether the expression is a caddy placeholder call.
-func isCELCaddyPlaceholderCall(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.CallKind:
-		call := e.AsCall()
-		if call.FunctionName() == caddyhttp.CELPlaceholderFuncName {
-			return true
-		}
-	case ast.UnspecifiedExprKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
-	}
-	return false
-}
-
-// isCELConcatCall tests whether the expression is a concat function (+) with string, placeholder, or
-// other concat call arguments.
-func isCELConcatCall(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.CallKind:
-		call := e.AsCall()
-		if call.Target().Kind() != ast.UnspecifiedExprKind {
+	for _, entry := range e.AsMap().Entries() {
+		if entry == nil { // CEL has already reported an error for it
 			return false
 		}
-		if call.FunctionName() != operators.Add {
+		name, value := entry.AsMapEntry().Key().AsLiteral(), entry.AsMapEntry().Value()
+		switch name {
+		case types.String("try_files"), types.String("split_path"):
+			if value.Kind() != ast.ListKind || !caddyhttp.CELMatcherStringArgs(value.AsList().Elements()...) {
+				return false
+			}
+		case types.String("try_policy"), types.String("root"), types.String("fs"):
+			if !caddyhttp.CELMatcherStringArgs(value) {
+				return false
+			}
+		default:
 			return false
 		}
-		for _, arg := range call.Args() {
-			if !isCELStringExpr(arg) {
-				return false
-			}
-		}
-		return true
-	case ast.UnspecifiedExprKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
 	}
-	return false
-}
-
-// isCELStringListLiteral returns whether the expression resolves to a list literal
-// containing only string constants or a placeholder call.
-func isCELStringListLiteral(e ast.Expr) bool {
-	switch e.Kind() {
-	case ast.ListKind:
-		list := e.AsList()
-		for _, elem := range list.Elements() {
-			if !isCELStringExpr(elem) {
-				return false
-			}
-		}
-		return true
-	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.LiteralKind, ast.MapKind, ast.SelectKind, ast.StructKind:
-		// appeasing the linter :)
-	}
-	return false
+	return true
 }
 
 // globSafeRepl replaces special glob characters with escaped

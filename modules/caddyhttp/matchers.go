@@ -16,7 +16,6 @@ package caddyhttp
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/textproto"
@@ -375,21 +374,28 @@ outer:
 //
 //	expression host('localhost')
 func (MatchHost) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"host",
-		"host_match_request_list",
-		[]*cel.Type{cel.ListType(cel.StringType)},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			matcher := MatchHost(strList.([]string))
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
+	return celListFunction("host", "host_match_request_list", func(hosts []string) (RequestMatcherWithError, error) {
+		matcher := MatchHost(hosts)
+		return matcher, matcher.Provision(ctx)
+	})
+}
+
+// matchCELList implements celListMatcher.
+func (MatchHost) matchCELList(r *http.Request, repl *caddy.Replacer, hosts []ref.Val) (bool, error) {
+	return celMatchAny(hosts, repl, "*", func(host string) (bool, error) {
+		reqHost, _, err := splitHostPort(r.Host)
+		if err != nil {
+			reqHost = r.Host
+		}
+		asciiHost, err := idna.ToASCII(host)
+		return err == nil && strings.EqualFold(strings.Trim(reqHost, "[]"), asciiHost), err
+	}, func(template string) (bool, error) {
+		m := MatchHost{template}
+		if err := m.Provision(caddy.Context{}); err != nil {
+			return false, err
+		}
+		return m.MatchWithError(r)
+	})
 }
 
 // fuzzy returns true if the given hostname h is not a specific
@@ -936,25 +942,25 @@ func trimWindowsEscapedTrailingDotSpace(s string) string {
 //
 //	expression path('*substring*', '*suffix')
 func (MatchPath) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		// name of the macro, this is the function name that users see when writing expressions.
-		"path",
-		// name of the function that the macro will be rewritten to call.
-		"path_match_request_list",
-		// internal data type of the MatchPath value.
-		[]*cel.Type{cel.ListType(cel.StringType)},
-		// function to convert a constant list of strings to a MatchPath instance.
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			matcher := MatchPath(strList.([]string))
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
+	return celListFunction("path", "path_match_request_list", func(paths []string) (RequestMatcherWithError, error) {
+		matcher := MatchPath(paths)
+		return matcher, matcher.Provision(ctx)
+	})
+}
+
+// matchCELList implements celListMatcher.
+func (MatchPath) matchCELList(r *http.Request, repl *caddy.Replacer, paths []ref.Val) (bool, error) {
+	return celMatchAny(paths, repl, `*?[\%`, func(path string) (bool, error) {
+		mergeSlashes := !strings.Contains(path, "//")
+		return CleanPath(normalizeWindowsPath(lowerPath(r.URL.Path)), mergeSlashes) ==
+			CleanPath(normalizeWindowsPath(lowerPath(path)), mergeSlashes), nil
+	}, func(template string) (bool, error) {
+		m := MatchPath{template}
+		if err := m.Provision(caddy.Context{}); err != nil {
+			return false, err
+		}
+		return m.MatchWithError(r)
+	})
 }
 
 // UnmarshalCaddyfile implements caddyfile.Unmarshaler.
@@ -1011,52 +1017,10 @@ func (m MatchPathRE) MatchWithError(r *http.Request) (bool, error) {
 // CEL raw string (prefixed with r) so CEL passes the backslash through
 // unchanged: expression path_regexp(r'^/bar\b').
 func (MatchPathRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	unnamedPattern, err := CELMatcherImpl(
-		"path_regexp",
-		"path_regexp_request_string",
-		[]*cel.Type{cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			pattern := data.(types.String)
-			matcher := MatchPathRE{MatchRegexp{
-				Name:    ctx.Value(MatcherNameCtxKey).(string),
-				Pattern: string(pattern),
-			}}
-			err := matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	namedPattern, err := CELMatcherImpl(
-		"path_regexp",
-		"path_regexp_request_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			name := strParams[0]
-			if name == "" {
-				name = ctx.Value(MatcherNameCtxKey).(string)
-			}
-			matcher := MatchPathRE{MatchRegexp{
-				Name:    name,
-				Pattern: strParams[1],
-			}}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	envOpts := append(unnamedPattern.CompileOptions(), namedPattern.CompileOptions()...)
-	prgOpts := append(unnamedPattern.ProgramOptions(), namedPattern.ProgramOptions()...)
-	return NewMatcherCELLibrary(envOpts, prgOpts), nil
+	return celRegexpFunction(ctx, "path_regexp", 1, func(name string, args []string) (RequestMatcherWithError, error) {
+		matcher := &MatchPathRE{MatchRegexp{Name: name, Pattern: args[0]}}
+		return matcher, matcher.Provision(ctx)
+	})
 }
 
 // CaddyModule returns the Caddy module information.
@@ -1106,19 +1070,9 @@ func (m MatchMethod) MatchWithError(r *http.Request) (bool, error) {
 //
 //	expression method('PUT', 'POST')
 func (MatchMethod) CELLibrary(_ caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"method",
-		"method_request_list",
-		[]*cel.Type{cel.ListType(cel.StringType)},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			return MatchMethod(strList.([]string)), nil
-		},
-	)
+	return celListFunction("method", "method_request_list", func(methods []string) (RequestMatcherWithError, error) {
+		return MatchMethod(methods), nil
+	})
 }
 
 // CaddyModule returns the Caddy module information.
@@ -1213,18 +1167,37 @@ func (m MatchQuery) MatchWithError(r *http.Request) (bool, error) {
 //
 //	expression query({'sort': 'asc'}) || query({'foo': ['*bar*', 'baz']})
 func (MatchQuery) CELLibrary(_ caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"query",
-		"query_matcher_request_map",
-		[]*cel.Type{CELTypeJSON},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			mapStrListStr, err := CELValueToMapStrList(data)
-			if err != nil {
-				return nil, err
-			}
-			return MatchQuery(url.Values(mapStrListStr)), nil
-		},
-	)
+	return celMapFunction("query", "query_matcher_request_map", func(params map[string][]string) (RequestMatcherWithError, error) {
+		return MatchQuery(params), nil
+	})
+}
+
+// matchCELMap implements celMapMatcher.
+func (MatchQuery) matchCELMap(r *http.Request, repl *caddy.Replacer, params []celMapArg) (bool, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return false, nil
+	}
+	if len(params) == 0 {
+		return len(query) == 0, nil
+	}
+	for _, param := range params {
+		name, literal := celMatcherResolve(param.key, repl, "")
+		if !literal {
+			name = repl.ReplaceAll(name, "")
+		}
+		actual := query[name]
+		matched, err := celMatchAny(param.values, repl, "*", func(value string) (bool, error) {
+			return slices.Contains(actual, value), nil
+		}, func(template string) (bool, error) {
+			value := repl.ReplaceAll(template, "")
+			return slices.Contains(actual, value) || value == "*" && len(actual) > 0, nil
+		})
+		if !matched || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // CaddyModule returns the Caddy module information.
@@ -1297,18 +1270,32 @@ func (m MatchHeader) MatchWithError(r *http.Request) (bool, error) {
 //	expression header({'content-type': 'image/png'})
 //	expression header({'foo': ['bar', 'baz']}) // match bar or baz
 func (MatchHeader) CELLibrary(_ caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"header",
-		"header_matcher_request_map",
-		[]*cel.Type{CELTypeJSON},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			mapStrListStr, err := CELValueToMapStrList(data)
-			if err != nil {
-				return nil, err
-			}
-			return MatchHeader(http.Header(mapStrListStr)), nil
-		},
-	)
+	return celMapFunction("header", "header_matcher_request_map", func(fields map[string][]string) (RequestMatcherWithError, error) {
+		return MatchHeader(fields), nil
+	})
+}
+
+// matchCELMap implements celMapMatcher.
+func (MatchHeader) matchCELMap(r *http.Request, repl *caddy.Replacer, fields []celMapArg) (bool, error) {
+	for _, field := range fields {
+		name := field.name()
+		var matched bool
+		var err error
+		if len(field.values) == 0 {
+			// an empty list matches if the field exists
+			matched, err = MatchHeader{name: {}}.MatchWithError(r)
+		} else {
+			matched, err = celMatchAny(field.values, repl, "*", func(value string) (bool, error) {
+				return slices.Contains(getHeaderFieldVals(r.Header, name, r.Host, r.TransferEncoding), value), nil
+			}, func(template string) (bool, error) {
+				return MatchHeader{name: {template}}.MatchWithError(r)
+			})
+		}
+		if !matched || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // getHeaderFieldVals returns the field values for the given fieldName from input.
@@ -1486,59 +1473,10 @@ func (m MatchHeaderRE) Validate() error {
 // Without the r prefix, \b is interpreted by CEL as a backspace
 // character before the regexp engine ever sees the pattern.
 func (MatchHeaderRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	unnamedPattern, err := CELMatcherImpl(
-		"header_regexp",
-		"header_regexp_request_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			matcher := MatchHeaderRE{}
-			matcher[strParams[0]] = &MatchRegexp{
-				Pattern: strParams[1],
-				Name:    ctx.Value(MatcherNameCtxKey).(string),
-			}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	namedPattern, err := CELMatcherImpl(
-		"header_regexp",
-		"header_regexp_request_string_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			name := strParams[0]
-			if name == "" {
-				name = ctx.Value(MatcherNameCtxKey).(string)
-			}
-			matcher := MatchHeaderRE{}
-			matcher[strParams[1]] = &MatchRegexp{
-				Pattern: strParams[2],
-				Name:    name,
-			}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	envOpts := append(unnamedPattern.CompileOptions(), namedPattern.CompileOptions()...)
-	prgOpts := append(unnamedPattern.ProgramOptions(), namedPattern.ProgramOptions()...)
-	return NewMatcherCELLibrary(envOpts, prgOpts), nil
+	return celRegexpFunction(ctx, "header_regexp", 2, func(name string, args []string) (RequestMatcherWithError, error) {
+		matcher := MatchHeaderRE{args[0]: {Name: name, Pattern: args[1]}}
+		return matcher, matcher.Provision(ctx)
+	})
 }
 
 // CaddyModule returns the Caddy module information.
@@ -1604,18 +1542,9 @@ func (m *MatchProtocol) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //
 //	expression protocol('https')
 func (MatchProtocol) CELLibrary(_ caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"protocol",
-		"protocol_request_string",
-		[]*cel.Type{cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			protocolStr, ok := data.(types.String)
-			if !ok {
-				return nil, errors.New("protocol argument was not a string")
-			}
-			return MatchProtocol(strings.ToLower(string(protocolStr))), nil
-		},
-	)
+	return celStringsFunction("protocol", 1, 1, func(args []string) (RequestMatcherWithError, error) {
+		return MatchProtocol(strings.ToLower(args[0])), nil
+	})
 }
 
 // CaddyModule returns the Caddy module information.
@@ -1684,47 +1613,26 @@ func (m *MatchTLS) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //
 //	expression tls() && !tls('early_data')
 func (MatchTLS) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	const funcName = "tls_request_string"
-	factory := func(data ref.Val) (RequestMatcherWithError, error) {
-		str, ok := data.(types.String)
-		if !ok {
-			return nil, errors.New("tls argument was not a string")
-		}
-		switch string(str) {
+	lib, err := celStringsFunction("tls", 1, 1, func(args []string) (RequestMatcherWithError, error) {
+		switch args[0] {
 		case "any":
-			// Also reachable directly as tls('any'), not just via the
-			// zero-arg tls() macro below -- both are valid and equivalent.
 			return MatchTLS{}, nil
-		case "complete":
-			complete := true
+		case "complete", "early_data":
+			complete := args[0] == "complete"
 			return MatchTLS{HandshakeComplete: &complete}, nil
-		case "early_data":
-			complete := false
-			return MatchTLS{HandshakeComplete: &complete}, nil
-		default:
-			return nil, fmt.Errorf("tls argument must be 'any', 'complete', or 'early_data', got %q", str)
 		}
+		return nil, fmt.Errorf("tls argument must be 'any', 'complete', or 'early_data', got %q", args[0])
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	// tls() is sugar for tls('any'): it expands to the same 2-arg call the
-	// one-argument form produces, just with the argument injected by the
-	// macro itself instead of typed out by the caller.
-	zeroArgMacro := parser.NewGlobalMacro("tls", 0,
-		func(eh cel.MacroExprFactory, target ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
-			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), eh.NewLiteral(types.String("any"))), nil
+	// without an argument, expand to the same call as tls('any')
+	noArgMacro := parser.NewGlobalMacro("tls", 0,
+		func(eh cel.MacroExprFactory, _ ast.Expr, _ []ast.Expr) (ast.Expr, *common.Error) {
+			return eh.NewCall("tls_request_string", eh.NewIdent(CELRequestVarName), eh.NewLiteral(types.String("any"))), nil
 		})
-	oneArgMacro := parser.NewGlobalMacro("tls", 1, celMatcherStringMacroExpander(funcName))
-
-	envOptions := []cel.EnvOption{
-		cel.Macros(zeroArgMacro, oneArgMacro),
-		cel.Function(funcName,
-			cel.Overload(funcName, []*cel.Type{cel.ObjectType("http.Request"), cel.StringType}, cel.BoolType),
-			cel.SingletonBinaryBinding(CELMatcherRuntimeFunction(funcName, factory))),
-	}
-	programOptions := []cel.ProgramOption{
-		cel.CustomDecorator(CELMatcherDecorator(funcName, factory)),
-	}
-	return NewMatcherCELLibrary(envOptions, programOptions), nil
+	return NewMatcherCELLibrary(append(lib.CompileOptions(), cel.Macros(noArgMacro)), lib.ProgramOptions()), nil
 }
 
 // CaddyModule returns the Caddy module information.

@@ -277,8 +277,9 @@ func SanitizedPathJoin(root, reqPath string) string {
 
 // ExpandRoot expands placeholders in a filesystem root, using empty for missing
 // values. Values with a ".." segment are rejected, since they may come from the
-// request, except environment variables, which the operator controls, and the
-// "root" variable, which VarsMiddleware expands with this function when setting it.
+// request, except environment variables and files, which the operator controls,
+// and the "root" variable, which VarsMiddleware expands with this function when
+// setting it.
 func ExpandRoot(r *http.Request, root, empty string) (string, error) {
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 	return repl.ReplaceFunc(root, func(key string, val any) (any, error) {
@@ -286,11 +287,17 @@ func ExpandRoot(r *http.Request, root, empty string) (string, error) {
 		if s == "" {
 			return empty, nil
 		}
-		if key != "http.vars.root" && !strings.HasPrefix(key, "env.") && hasParentSegment(s) {
+		if key != "http.vars.root" && !isOperatorPlaceholder(key) && hasParentSegment(s) {
 			return nil, fmt.Errorf("value of placeholder {%s} in root has a parent directory segment", key)
 		}
 		return s, nil
 	})
+}
+
+// isOperatorPlaceholder reports whether a placeholder's value comes from the
+// operator, like the config itself, and never from the request.
+func isOperatorPlaceholder(key string) bool {
+	return strings.HasPrefix(key, "env.") || strings.HasPrefix(key, "file.")
 }
 
 // hasParentSegment reports whether p has a ".." segment. Windows

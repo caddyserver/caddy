@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
 
 	"cel.dev/cel-go/cel"
@@ -28,8 +27,6 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 )
-
-var stringSliceType = reflect.TypeFor[[]string]()
 
 func init() {
 	caddy.RegisterModule(VarsMiddleware{})
@@ -190,53 +187,60 @@ func (m VarsMatcher) MatchWithError(r *http.Request) (bool, error) {
 	vars := r.Context().Value(VarsCtxKey).(map[string]any)
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-	var matcherValExpanded, varStr string
-	var varValue any
 	for key, vals := range m {
-		if strings.HasPrefix(key, "{") &&
-			strings.HasSuffix(key, "}") &&
-			strings.Count(key, "{") == 1 {
-			varValue, _ = repl.Get(strings.Trim(key, "{}"))
-		} else {
-			varValue = vars[key]
+		varStr, err := varsMatcherString(varsMatcherValue(key, vars, repl))
+		if err != nil {
+			return false, err
 		}
-
-		switch vv := varValue.(type) {
-		case string:
-			varStr = vv
-		case fmt.Stringer:
-			varStr = vv.String()
-		case error:
-			// propagate the request-body limit marker (a 413 from the
-			// request_body max_size limit when {http.request.body} is
-			// truncated) instead of matching on its error text; unrelated
-			// errors are matched on their text as before
-			if bodyLimit, ok := errors.AsType[RequestBodyLimitError](vv); ok {
-				// wrap in a status-carrying handler error so the server
-				// renders the 413
-				return false, HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
-			}
-			varStr = vv.Error()
-		case nil:
-			varStr = ""
-		default:
-			varStr = fmt.Sprintf("%v", vv)
-		}
-
-		// Don't expand placeholders in values from literal variable names
-		// (e.g. map outputs) or other placeholders. These values are
-		// already final and must not be re-expanded, as that would allow
-		// user input like {env.SECRET} to be evaluated.
 
 		// see if any of the values given in the matcher match the actual value
 		for _, v := range vals {
-			matcherValExpanded = repl.ReplaceAll(v, "")
-			if varStr == matcherValExpanded {
+			if varStr == repl.ReplaceAll(v, "") {
 				return true, nil
 			}
 		}
 	}
 	return false, nil
+}
+
+// varsMatcherValue returns the value that the vars matchers compare for key,
+// which is either a placeholder in braces or the name of a variable.
+func varsMatcherValue(key string, vars map[string]any, repl *caddy.Replacer) any {
+	if strings.HasPrefix(key, "{") &&
+		strings.HasSuffix(key, "}") &&
+		strings.Count(key, "{") == 1 {
+		value, _ := repl.Get(strings.Trim(key, "{}"))
+		return value
+	}
+	return vars[key]
+}
+
+// varsMatcherString returns value as the string that the vars matchers compare.
+//
+// Don't expand placeholders in it. Values of variables (e.g. map outputs) and
+// of placeholders are already final and must not be re-expanded, as that would
+// allow user input like {env.SECRET} to be evaluated.
+func varsMatcherString(value any) (string, error) {
+	switch v := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	case fmt.Stringer:
+		return v.String(), nil
+	case error:
+		// propagate the request-body limit marker (a 413 from the
+		// request_body max_size limit when {http.request.body} is
+		// truncated) instead of matching on its error text; unrelated
+		// errors are matched on their text as before
+		if bodyLimit, ok := errors.AsType[RequestBodyLimitError](v); ok {
+			// wrap in a status-carrying handler error so the server
+			// renders the 413
+			return "", HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
+		}
+		return v.Error(), nil
+	}
+	return fmt.Sprint(value), nil
 }
 
 // CELLibrary produces options that expose this matcher for use in CEL
@@ -247,18 +251,34 @@ func (m VarsMatcher) MatchWithError(r *http.Request) (bool, error) {
 //	expression vars({'{magic_number}': ['3', '5']})
 //	expression vars({'{foo}': 'single_value'})
 func (VarsMatcher) CELLibrary(_ caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		"vars",
-		"vars_matcher_request_map",
-		[]*cel.Type{CELTypeJSON},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			mapStrListStr, err := CELValueToMapStrList(data)
-			if err != nil {
-				return nil, err
-			}
-			return VarsMatcher(mapStrListStr), nil
-		},
-	)
+	return celMapFunction("vars", "vars_matcher_request_map", func(vars map[string][]string) (RequestMatcherWithError, error) {
+		return VarsMatcher(vars), nil
+	})
+}
+
+// matchCELMap implements celMapMatcher.
+func (VarsMatcher) matchCELMap(r *http.Request, repl *caddy.Replacer, args []celMapArg) (bool, error) {
+	vars, _ := r.Context().Value(VarsCtxKey).(map[string]any)
+	for _, arg := range args {
+		var value any
+		if celMatcherIsRuntime(arg.key) {
+			// runtime keys name variables, never placeholders
+			value = vars[arg.name()]
+		} else {
+			value = varsMatcherValue(arg.name(), vars, repl)
+		}
+		equals := func(expected string) (bool, error) {
+			actual, err := varsMatcherString(value)
+			return err == nil && actual == expected, err
+		}
+		matched, err := celMatchAny(arg.values, repl, "", equals, func(template string) (bool, error) {
+			return equals(repl.ReplaceAll(template, ""))
+		})
+		if matched || err != nil {
+			return matched, err
+		}
+	}
+	return false, nil
 }
 
 // MatchVarsRE matches the value of the context variables by a given regular expression.
@@ -335,47 +355,13 @@ func (m MatchVarsRE) MatchWithError(r *http.Request) (bool, error) {
 	vars := r.Context().Value(VarsCtxKey).(map[string]any)
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
-	var match bool
-	var varStr string
-	var varValue any
 	for key, val := range m {
-		if strings.HasPrefix(key, "{") &&
-			strings.HasSuffix(key, "}") &&
-			strings.Count(key, "{") == 1 {
-			varValue, _ = repl.Get(strings.Trim(key, "{}"))
-		} else {
-			varValue = vars[key]
+		varStr, err := varsMatcherString(varsMatcherValue(key, vars, repl))
+		if err != nil {
+			return false, err
 		}
-
-		switch vv := varValue.(type) {
-		case string:
-			varStr = vv
-		case fmt.Stringer:
-			varStr = vv.String()
-		case error:
-			// propagate the request-body limit marker (a 413 from the
-			// request_body max_size limit when {http.request.body} is
-			// truncated) instead of matching on its error text; unrelated
-			// errors are matched on their text as before
-			if bodyLimit, ok := errors.AsType[RequestBodyLimitError](vv); ok {
-				// wrap in a status-carrying handler error so the server
-				// renders the 413
-				return false, HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
-			}
-			varStr = vv.Error()
-		case nil:
-			varStr = ""
-		default:
-			varStr = fmt.Sprintf("%v", vv)
-		}
-
-		// Don't expand placeholders in values from literal variable names
-		// (e.g. map outputs) or other placeholders. These values are
-		// already final and must not be re-expanded, as that would allow
-		// user input like {env.SECRET} to be evaluated.
-
-		if match = val.Match(varStr, repl); match {
-			return match, nil
+		if val.Match(varStr, repl) {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -389,59 +375,27 @@ func (m MatchVarsRE) MatchWithError(r *http.Request) (bool, error) {
 //	expression vars_regexp('foo', '{magic_number}', '[0-9]+')
 //	expression vars_regexp('{magic_number}', '[0-9]+')
 func (MatchVarsRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	unnamedPattern, err := CELMatcherImpl(
-		"vars_regexp",
-		"vars_regexp_request_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
+	return celRegexpFunction(ctx, "vars_regexp", 2, func(name string, args []string) (RequestMatcherWithError, error) {
+		matcher := MatchVarsRE{args[0]: {Name: name, Pattern: args[1]}}
+		return matcher, matcher.Provision(ctx)
+	})
+}
+
+// matchCELList implements celListMatcher.
+func (m MatchVarsRE) matchCELList(r *http.Request, repl *caddy.Replacer, args []ref.Val) (bool, error) {
+	// the last two arguments are the key and the pattern
+	if keyIndex := len(args) - 2; keyIndex >= 0 && celMatcherIsRuntime(args[keyIndex]) {
+		// runtime keys name variables, never placeholders
+		name := args[keyIndex].Value().(string)
+		if re, ok := m[name]; ok {
+			value, err := varsMatcherString(GetVar(r.Context(), name))
 			if err != nil {
-				return nil, err
+				return false, err
 			}
-			strParams := params.([]string)
-			matcher := MatchVarsRE{}
-			matcher[strParams[0]] = &MatchRegexp{
-				Pattern: strParams[1],
-				Name:    ctx.Value(MatcherNameCtxKey).(string),
-			}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
+			return re.Match(value, repl), nil
+		}
 	}
-	namedPattern, err := CELMatcherImpl(
-		"vars_regexp",
-		"vars_regexp_request_string_string_string",
-		[]*cel.Type{cel.StringType, cel.StringType, cel.StringType},
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			params, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-			strParams := params.([]string)
-			name := strParams[0]
-			if name == "" {
-				name = ctx.Value(MatcherNameCtxKey).(string)
-			}
-			matcher := MatchVarsRE{}
-			matcher[strParams[1]] = &MatchRegexp{
-				Pattern: strParams[2],
-				Name:    name,
-			}
-			err = matcher.Provision(ctx)
-			return matcher, err
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	envOpts := append(unnamedPattern.CompileOptions(), namedPattern.CompileOptions()...)
-	prgOpts := append(unnamedPattern.ProgramOptions(), namedPattern.ProgramOptions()...)
-	return NewMatcherCELLibrary(envOpts, prgOpts), nil
+	return m.MatchWithError(r)
 }
 
 // Validate validates m's regular expressions.

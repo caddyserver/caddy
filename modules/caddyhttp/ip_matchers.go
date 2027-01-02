@@ -20,10 +20,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"cel.dev/cel-go/cel"
-	"cel.dev/cel-go/common/types/ref"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -99,34 +99,13 @@ func (m *MatchRemoteIP) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //
 //	expression remote_ip('192.168.0.0/16', '172.16.0.0/12', '10.0.0.0/8')
 func (MatchRemoteIP) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		// name of the macro, this is the function name that users see when writing expressions.
-		"remote_ip",
-		// name of the function that the macro will be rewritten to call.
-		"remote_ip_match_request_list",
-		// internal data type of the MatchPath value.
-		[]*cel.Type{cel.ListType(cel.StringType)},
-		// function to convert a constant list of strings to a MatchPath instance.
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-
-			m := MatchRemoteIP{}
-
-			for _, input := range strList.([]string) {
-				if input == "forwarded" {
-					return nil, errors.New("the 'forwarded' option is no longer supported; use the 'client_ip' matcher instead")
-				}
-				m.Ranges = append(m.Ranges, input)
-			}
-
-			err = m.Provision(ctx)
-			return m, err
-		},
-	)
+	return celEscapedListFunction("remote_ip", "remote_ip_match_request_list", func(ranges []string) (RequestMatcherWithError, error) {
+		if slices.Contains(ranges, "forwarded") {
+			return nil, errors.New("the 'forwarded' option is no longer supported; use the 'client_ip' matcher instead")
+		}
+		matcher := &MatchRemoteIP{Ranges: ranges}
+		return matcher, matcher.Provision(ctx)
+	})
 }
 
 // Provision parses m's IP ranges, either from IP or CIDR expressions.
@@ -212,29 +191,10 @@ func (m *MatchClientIP) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 //
 //	expression client_ip('192.168.0.0/16', '172.16.0.0/12', '10.0.0.0/8')
 func (MatchClientIP) CELLibrary(ctx caddy.Context) (cel.Library, error) {
-	return CELMatcherImpl(
-		// name of the macro, this is the function name that users see when writing expressions.
-		"client_ip",
-		// name of the function that the macro will be rewritten to call.
-		"client_ip_match_request_list",
-		// internal data type of the MatchPath value.
-		[]*cel.Type{cel.ListType(cel.StringType)},
-		// function to convert a constant list of strings to a MatchPath instance.
-		func(data ref.Val) (RequestMatcherWithError, error) {
-			refStringList := stringSliceType
-			strList, err := data.ConvertToNative(refStringList)
-			if err != nil {
-				return nil, err
-			}
-
-			m := MatchClientIP{
-				Ranges: strList.([]string),
-			}
-
-			err = m.Provision(ctx)
-			return m, err
-		},
-	)
+	return celEscapedListFunction("client_ip", "client_ip_match_request_list", func(ranges []string) (RequestMatcherWithError, error) {
+		matcher := &MatchClientIP{Ranges: ranges}
+		return matcher, matcher.Provision(ctx)
+	})
 }
 
 // Provision parses m's IP ranges, either from IP or CIDR expressions.
