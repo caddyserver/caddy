@@ -22,6 +22,7 @@ type extendedConnectCapture struct {
 	body                []byte
 	extendedBodyPresent bool
 	extendedConnectBody []byte
+	tlsH1Only           bool
 }
 
 type extendedConnectCaptureTransport struct {
@@ -36,9 +37,10 @@ func (tr *extendedConnectCaptureTransport) RoundTrip(req *http.Request) (*http.R
 	}
 
 	c := extendedConnectCapture{
-		method:  req.Method,
-		headers: req.Header.Clone(),
-		body:    body,
+		method:    req.Method,
+		headers:   req.Header.Clone(),
+		body:      body,
+		tlsH1Only: caddyhttp.GetVar(req.Context(), tlsH1OnlyVarKey) == true,
 	}
 	if rc, ok := caddyhttp.GetVar(req.Context(), "extended_connect_websocket_body").(io.ReadCloser); ok {
 		c.extendedBodyPresent = true
@@ -143,6 +145,9 @@ func TestServeHTTPRewritesExtendedConnectWebsocketRequest(t *testing.T) {
 			}
 			if string(captured.extendedConnectBody) != payload {
 				t.Fatalf("extended_connect_websocket_body = %q, want %q", string(captured.extendedConnectBody), payload)
+			}
+			if !captured.tlsH1Only {
+				t.Fatal("tlsH1OnlyVarKey not set on rewritten extended CONNECT request")
 			}
 		})
 	}
