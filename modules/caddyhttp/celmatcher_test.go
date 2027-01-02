@@ -771,6 +771,13 @@ func TestMatchExpressionProvision(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "reject optional map entries",
+			expression: &MatchExpression{
+				Expr: "header({?'a': 'b'})",
+			},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
