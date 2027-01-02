@@ -714,14 +714,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// clone the request for logging purposes before it enters any handler chain;
 	// this is necessary to capture the original request in case it gets modified
-	// during handling (cloning the request and using .WithLazy is considerably
-	// faster than using .With, which will JSON-encode the request immediately)
+	// during handling (it is only encoded if a log entry is actually written)
 	shouldLogCredentials := s.Logs != nil && s.Logs.ShouldLogCredentials
 	loggableReq := zap.Object("request", LoggableHTTPRequest{
 		Request:              r.Clone(r.Context()),
 		ShouldLogCredentials: shouldLogCredentials,
 	})
-	errLog := s.errorLogger.WithLazy(loggableReq)
 
 	var duration time.Duration
 	var wrec ResponseRecorder
@@ -743,10 +741,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// capture the original version of the request
-		accLog := s.accessLogger.WithLazy(loggableReq)
-
-		defer s.logRequest(accLog, r, wrec, &duration, &writeErr, repl, bodyReader, shouldLogCredentials)
+		defer s.logRequest(s.accessLogger, loggableReq, r, wrec, &duration, &writeErr, repl, bodyReader, shouldLogCredentials)
 
 		// if the request went past the write timeout, flush so the access log can
 		// see the write error. deferred because flushing before the error routes
@@ -794,7 +789,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// prepare the error log
-	errLog = errLog.With(zap.Duration("duration", duration))
+	errLog := s.errorLogger.WithLazy(loggableReq, zap.Duration("duration", duration))
 	errLoggers := []*zap.Logger{errLog}
 	if s.Logs != nil {
 		errLoggers = s.Logs.wrapLogger(errLog, r)
@@ -1464,9 +1459,11 @@ func (s *Server) logTrace(mh MiddlewareHandler) {
 	}
 }
 
-// logRequest logs the request to access logs, unless skipped.
+// logRequest logs the request to access logs, unless skipped. loggableReq
+// is the original request; it is passed as a field of the entry instead of
+// with accLog.With, which encodes it for logs that drop the entry, too.
 func (s *Server) logRequest(
-	accLog *zap.Logger, r *http.Request, wrec ResponseRecorder, duration *time.Duration, writeErr *error,
+	accLog *zap.Logger, loggableReq zapcore.Field, r *http.Request, wrec ResponseRecorder, duration *time.Duration, writeErr *error,
 	repl *caddy.Replacer, bodyReader *lengthReader, shouldLogCredentials bool,
 ) {
 	ctx := r.Context()
@@ -1523,13 +1520,14 @@ func (s *Server) logRequest(
 
 			hasWriteErr := writeErr != nil && *writeErr != nil
 
-			fieldCount := 6
+			fieldCount := 7
 			if hasWriteErr {
 				fieldCount++
 			}
 			fields = make([]zapcore.Field, 0, fieldCount+len(extra.fields))
 			fields = append(
 				fields,
+				loggableReq,
 				zap.Int("bytes_read", reqBodyLength),
 				zap.String("user_id", userID),
 				zap.Duration("duration", *duration),

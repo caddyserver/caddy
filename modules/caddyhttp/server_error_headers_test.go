@@ -86,3 +86,36 @@ func TestServerErrorRoutesSkipRejectedRequests(t *testing.T) {
 		})
 	}
 }
+
+// TestServerLogsOriginalRequest checks that the error and access logs have the
+// request as it was received, although it's only encoded when they are written.
+func TestServerLogsOriginalRequest(t *testing.T) {
+	change := func(r *http.Request) {
+		r.Method, r.Host, r.RequestURI, r.URL.Path = "CHANGED", "changed", "/changed", "/changed"
+		r.Header.Set("X-Test", "changed")
+	}
+	var errLog, accLog syncBuffer
+	server := &Server{
+		logger: zap.NewNop(), errorLogger: testLogger(errLog.Write), accessLogger: testLogger(accLog.Write),
+		Logs:   &ServerLogConfig{},
+		Errors: &HTTPErrorConfig{Routes: RouteList{{}}},
+		primaryHandlerChain: HandlerFunc(func(_ http.ResponseWriter, r *http.Request) error {
+			change(r)
+			return Error(http.StatusNotFound, nil)
+		}),
+		errorHandlerChain: HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			change(r)
+			w.WriteHeader(http.StatusNotFound)
+			return nil
+		}),
+	}
+	req := httptest.NewRequest(http.MethodGet, "/original", nil)
+	req.Header.Set("X-Test", "original")
+	server.ServeHTTP(httptest.NewRecorder(), req)
+	for name, out := range map[string]string{"error": errLog.String(), "access": accLog.String()} {
+		if !strings.Contains(out, `"uri":"/original"`) || !strings.Contains(out, `"X-Test":["original"]`) ||
+			strings.Contains(strings.ToLower(out), "changed") {
+			t.Errorf("expected the original request in the %s log, got: %s", name, out)
+		}
+	}
+}

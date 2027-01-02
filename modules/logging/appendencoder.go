@@ -325,8 +325,9 @@ func (fe AppendEncoder) Clone() zapcore.Encoder {
 // EncodeEntry partially implements the zapcore.Encoder interface.
 func (fe AppendEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
 	fe.wrapped = fe.wrapped.Clone()
+	var enc zapcore.ObjectEncoder = fe // convert once, it copies fe to the heap
 	for _, field := range fields {
-		field.AddTo(fe)
+		field.AddTo(enc)
 	}
 
 	// append fields from config
@@ -339,14 +340,14 @@ func (fe AppendEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (
 			if isPlaceholder {
 				// and it looks like a placeholder, evaluate it
 				replaced, _ := fe.repl.Get(strings.Trim(str, "{}"))
-				zap.Any(key, replaced).AddTo(fe)
+				zap.Any(key, replaced).AddTo(enc)
 			} else {
 				// just use the string as-is
-				zap.String(key, str).AddTo(fe)
+				zap.String(key, str).AddTo(enc)
 			}
 		} else {
 			// not a string, so use the value as any
-			zap.Any(key, value).AddTo(fe)
+			zap.Any(key, value).AddTo(enc)
 		}
 	}
 
