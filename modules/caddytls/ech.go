@@ -372,24 +372,18 @@ func (t *TLS) publishECHConfigs(ctx context.Context, logger *zap.Logger) error {
 	// configured, then this whole function is basically a no-op)
 	publicationList := t.EncryptedClientHello.Publication
 	if publicationList == nil {
-		if dnsProv, ok := t.dns.(ECHDNSProvider); ok {
-			publicationList = []*ECHPublication{
-				{
-					publishers: []ECHPublisher{
-						&ECHDNSPublisher{
-							provider: dnsProv,
-							logger:   logger,
-						},
-					},
-				},
-			}
-		}
+		publicationList = []*ECHPublication{{}}
 	}
 
 	// for each publication config, build the list of ECH configs to
 	// publish with it, and figure out which inner names to publish
 	// to/for, then publish
 	for _, publication := range publicationList {
+		publishers := t.publishersForPublication(publication, logger)
+		if len(publishers) == 0 {
+			continue
+		}
+
 		t.EncryptedClientHello.configsMu.Lock()
 		// this publication is either configured for specific ECH configs,
 		// or we just use an implied default of all ECH configs
@@ -426,27 +420,10 @@ func (t *TLS) publishECHConfigs(ctx context.Context, logger *zap.Logger) error {
 		// now we have our list of ECH configs to publish and the inner names
 		// to publish for (i.e. the names being protected); iterate each publisher
 		// and do the publish for any config+name that needs a publish
-		for _, publisher := range publication.publishers {
+		for _, publisher := range publishers {
 			publisherKey := publisher.PublisherKey()
 
-			// by default, publish for all (non-outer) server names, unless
-			// a specific list of names is configured
-			var serverNamesSet map[string]struct{}
-			if publication.Domains == nil {
-				serverNamesSet = make(map[string]struct{}, len(t.serverNames))
-				for name := range t.serverNames {
-					// skip Tailscale names, a special case we also handle differently in our auto-HTTPS
-					if strings.HasSuffix(name, ".ts.net") {
-						continue
-					}
-					serverNamesSet[name] = struct{}{}
-				}
-			} else {
-				serverNamesSet = make(map[string]struct{}, len(publication.Domains))
-				for _, name := range publication.Domains {
-					serverNamesSet[name] = struct{}{}
-				}
-			}
+			serverNamesSet := t.domainsForPublication(publication)
 
 			// remove any domains from the set which have already had all configs in the
 			// list published by this publisher, to avoid always re-publishing unnecessarily
@@ -800,6 +777,15 @@ type ECHPublication struct {
 	// server names in plaintext.
 	Domains []string `json:"domains,omitempty"`
 
+	// A list of domain names or suffixes to exclude from publication.
+	// Entries match case-insensitively on DNS label boundaries: `"example.com"`
+	// excludes both `example.com` and any subdomain `*.example.com`, `".internal"`
+	// excludes any name ending in `.internal`, and `"*.corp.example.com"`
+	// excludes subdomains under `corp.example.com`.
+	//
+	// EXPERIMENTAL: This field may be renamed or have its structure changed.
+	ExcludeDomains []string `json:"exclude_domains,omitempty"`
+
 	// How to publish the ECH configurations so clients can know to use
 	// ECH to connect more securely to the server.
 	PublishersRaw caddy.ModuleMap `json:"publishers,omitempty" caddy:"namespace=tls.ech.publishers"`
@@ -845,6 +831,76 @@ func (dnsPub *ECHDNSPublisher) Provision(ctx caddy.Context) error {
 	dnsPub.provider = prov
 	dnsPub.logger = ctx.Logger()
 	return nil
+}
+
+func (t *TLS) publishersForPublication(publication *ECHPublication, logger *zap.Logger) []ECHPublisher {
+	if len(publication.publishers) > 0 {
+		return publication.publishers
+	}
+	if dnsProv, ok := t.dns.(ECHDNSProvider); ok {
+		return []ECHPublisher{
+			&ECHDNSPublisher{
+				provider: dnsProv,
+				logger:   logger,
+			},
+		}
+	}
+	return nil
+}
+
+func (t *TLS) domainsForPublication(publication *ECHPublication) map[string]struct{} {
+	var serverNamesSet map[string]struct{}
+	if publication.Domains == nil {
+		serverNamesSet = make(map[string]struct{}, len(t.serverNames))
+		for name := range t.serverNames {
+			// skip Tailscale names, a special case we also handle differently in our auto-HTTPS
+			if strings.HasSuffix(name, ".ts.net") {
+				continue
+			}
+			serverNamesSet[name] = struct{}{}
+		}
+	} else {
+		serverNamesSet = make(map[string]struct{}, len(publication.Domains))
+		for _, name := range publication.Domains {
+			serverNamesSet[name] = struct{}{}
+		}
+	}
+	for name := range serverNamesSet {
+		if isDomainExcluded(name, publication.ExcludeDomains) {
+			delete(serverNamesSet, name)
+		}
+	}
+	return serverNamesSet
+}
+
+// isDomainExcluded reports whether domain matches any entry in exclusions.
+func isDomainExcluded(domain string, exclusions []string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" {
+		return false
+	}
+	for _, raw := range exclusions {
+		p := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if p == "" {
+			continue
+		}
+		if base, ok := strings.CutPrefix(p, "*."); ok {
+			if d == p || strings.HasSuffix(d, "."+base) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(p, ".") {
+			if strings.HasSuffix(d, p) {
+				return true
+			}
+			continue
+		}
+		if d == p || strings.HasSuffix(d, "."+p) {
+			return true
+		}
+	}
+	return false
 }
 
 // PublisherKey returns the name of the DNS provider module.
