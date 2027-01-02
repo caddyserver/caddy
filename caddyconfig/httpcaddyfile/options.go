@@ -56,6 +56,7 @@ func init() {
 	RegisterGlobalOption("local_certs", parseOptTrue)
 	RegisterGlobalOption("key_type", parseOptSingleString)
 	RegisterGlobalOption("auto_https", parseOptAutoHTTPS)
+	RegisterGlobalOption("behind_proxy", parseOptBehindProxy)
 	RegisterGlobalOption("metrics", parseMetricsOptions)
 	RegisterGlobalOption("servers", parseServerOptions)
 	RegisterGlobalOption("ocsp_stapling", parseOCSPStaplingOptions)
@@ -494,6 +495,14 @@ func parseOptAutoHTTPS(d *caddyfile.Dispenser, _ any) (any, error) {
 		}
 	}
 	return val, nil
+}
+
+func parseOptBehindProxy(d *caddyfile.Dispenser, _ any) (any, error) {
+	ranges := new(caddyhttp.StaticIPRange)
+	if err := ranges.UnmarshalCaddyfile(d); err != nil {
+		return nil, err
+	}
+	return ranges, nil
 }
 
 func unmarshalCaddyfileMetricsOptions(d *caddyfile.Dispenser) (any, error) {

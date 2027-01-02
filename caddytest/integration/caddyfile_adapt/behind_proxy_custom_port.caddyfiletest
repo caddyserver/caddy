@@ -1,0 +1,59 @@
+{
+	behind_proxy
+}
+
+example.com:8080 {
+	respond "ok"
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":8080"
+					],
+					"read_idle_timeout": -1,
+					"write_idle_timeout": -1,
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"example.com"
+									]
+								}
+							],
+							"handle": [
+								{
+									"handler": "subroute",
+									"routes": [
+										{
+											"handle": [
+												{
+													"body": "ok",
+													"handler": "static_response"
+												}
+											]
+										}
+									]
+								}
+							],
+							"terminal": true
+						}
+					],
+					"automatic_https": {
+						"skip": [
+							"example.com"
+						]
+					},
+					"protocols": [
+						"h1",
+						"h2c"
+					]
+				}
+			}
+		}
+	}
+}
