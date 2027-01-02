@@ -139,6 +139,14 @@ jobs:
         go test -coverprofile="cover-profile.out" -short -race ./...
         # echo "status=$?" >> $GITHUB_OUTPUT
 
+    # The integration tests are skipped with -short, so they need their own run.
+    # -p 1 because both packages use the same ports
+    - name: Run integration tests
+      if: matrix.os == 'linux'
+      env:
+        GODEBUG: http2xconnect=1
+      run: go test -race -p 1 ./caddytest/...
+
     # Relevant step if we reinvestigate publishing test/coverage reports
     # - name: Prepare coverage reports
     #   run: |
