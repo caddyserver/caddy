@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -607,6 +608,52 @@ func TestWarnIfAdminAddress(t *testing.T) {
 		}
 		if actual != tc.expected {
 			t.Errorf("Test %d: expected %d warnings, got %d: %v", i, tc.expected, actual, warnings)
+		}
+	}
+}
+
+// BenchmarkAdaptManySites adapts sites with the patterns that scale worst:
+// a snippet imported by each one, own certificates, own or shared TLS
+// options, and a wildcard site with many matchers and handle blocks.
+func BenchmarkAdaptManySites(b *testing.B) {
+	for _, n := range []int{100, 1000} {
+		var sb strings.Builder
+		sb.WriteString("(common) {\n vars site {args[0]}\n redir /old /new\n respond ok\n}\n")
+		for i := range n {
+			tls := []string{"tls %d.crt %d.key", "tls user%d@example.com", "tls {\n protocols tls1.3\n }"}[i*3/n]
+			fmt.Fprintf(&sb, "site%d.example.com {\n %s\n import common %d\n}\n", i, strings.ReplaceAll(tls, "%d", strconv.Itoa(i)), i)
+		}
+		sb.WriteString("*.example.net {\n tls internal\n")
+		for i := range n {
+			fmt.Fprintf(&sb, " @%d host %d.example.net\n handle @%d {\n respond ok\n }\n", i, i, i)
+		}
+		sb.WriteString("}\n")
+
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := (caddyfile.Adapter{ServerType: ServerType{}}).Adapt([]byte(sb.String()), nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestAmbiguousSites(t *testing.T) {
+	for i, tc := range []struct {
+		input   string
+		wantErr string
+	}{
+		{input: "a.com {\n}\nb.com, c.com {\n}"},
+		{input: "a.com, a.com {\n}"}, // in the same block
+		{input: "a.com {\n}\nhttp://a.com {\n}"},
+		{input: "a.com {\n\tbind 127.0.0.1\n}\na.com {\n\tbind 127.0.0.2\n}"},
+		{input: "a.com, b.com {\n}\nc.com, b.com {\n}", wantErr: "ambiguous site definition: b.com"},
+	} {
+		_, _, err := caddyfile.Adapter{ServerType: ServerType{}}.Adapt([]byte(tc.input), nil)
+		if got := fmt.Sprint(err); err != nil && got != tc.wantErr || err == nil && tc.wantErr != "" {
+			t.Errorf("Test %d: got error %q, want %q", i, got, tc.wantErr)
 		}
 	}
 }

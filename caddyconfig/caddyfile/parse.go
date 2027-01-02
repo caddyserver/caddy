@@ -442,9 +442,6 @@ func (p *parser) doImport(nesting int) error {
 		}
 	}
 
-	// splice out the import directive, its arguments and its block
-	tokensBefore := p.tokens[:start]
-	tokensAfter := p.tokens[p.cursor+1:]
 	var importedTokens []Token
 	var nodes []string
 
@@ -613,8 +610,10 @@ func (p *parser) doImport(nesting int) error {
 	}
 
 	// splice the imported tokens in the place of the import statement
-	// and rewind cursor so Next() will land on first imported token
-	p.tokens = append(tokensBefore, append(tokensCopy, tokensAfter...)...)
+	// and rewind cursor so Next() will land on first imported token; this
+	// moves the tokens after it in place, since copying them for each
+	// import is slow
+	p.tokens = slices.Replace(p.tokens, start, p.cursor+1, tokensCopy...)
 	p.cursor = start
 
 	return nil

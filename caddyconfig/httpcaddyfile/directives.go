@@ -384,10 +384,16 @@ func parseSegmentAsConfig(h Helper) ([]ConfigValue, error) {
 			segments = append(segments, h.NextSegment())
 		}
 
-		// copy existing matcher definitions so we can augment
-		// new ones that are defined only in this scope
-		matcherDefs := make(map[string]caddy.ModuleMap, len(h.matcherDefs))
-		maps.Copy(matcherDefs, h.matcherDefs)
+		// matchers defined in this scope must not leak to the parent scope,
+		// so copy the existing definitions, but only if there are any to add
+		// (a site can have thousands of matchers and handle blocks)
+		matcherDefs := h.matcherDefs
+		if slices.ContainsFunc(segments, func(seg caddyfile.Segment) bool {
+			return strings.HasPrefix(seg.Directive(), matcherPrefix)
+		}) {
+			matcherDefs = make(map[string]caddy.ModuleMap, len(h.matcherDefs))
+			maps.Copy(matcherDefs, h.matcherDefs)
+		}
 
 		// find and extract any embedded matcher definitions in this scope
 		for i := 0; i < len(segments); i++ {
