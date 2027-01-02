@@ -673,8 +673,8 @@ func (h *HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
+	var rt http.RoundTripper = h.Transport
 	// use HTTP/3 if enabled (TODO: This is EXPERIMENTAL)
-	rt := http.RoundTripper(h.Transport)
 	if h.h3Transport != nil {
 		rt = h.h3Transport
 	}
