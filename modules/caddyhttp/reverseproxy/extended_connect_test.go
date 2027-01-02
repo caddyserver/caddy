@@ -1,6 +1,7 @@
 package reverseproxy
 
 import (
+	"context"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 )
@@ -22,6 +24,7 @@ type extendedConnectCapture struct {
 	body                []byte
 	extendedBodyPresent bool
 	extendedConnectBody []byte
+	tlsH1Only           bool
 }
 
 type extendedConnectCaptureTransport struct {
@@ -36,9 +39,10 @@ func (tr *extendedConnectCaptureTransport) RoundTrip(req *http.Request) (*http.R
 	}
 
 	c := extendedConnectCapture{
-		method:  req.Method,
-		headers: req.Header.Clone(),
-		body:    body,
+		method:    req.Method,
+		headers:   req.Header.Clone(),
+		body:      body,
+		tlsH1Only: caddyhttp.GetVar(req.Context(), tlsH1OnlyVarKey) == true,
 	}
 	if rc, ok := caddyhttp.GetVar(req.Context(), "extended_connect_websocket_body").(io.ReadCloser); ok {
 		c.extendedBodyPresent = true
@@ -143,6 +147,106 @@ func TestServeHTTPRewritesExtendedConnectWebsocketRequest(t *testing.T) {
 			}
 			if string(captured.extendedConnectBody) != payload {
 				t.Fatalf("extended_connect_websocket_body = %q, want %q", string(captured.extendedConnectBody), payload)
+			}
+			if !captured.tlsH1Only {
+				t.Fatal("tlsH1OnlyVarKey not set on rewritten extended CONNECT request")
+			}
+		})
+	}
+}
+
+func TestServeHTTPExtendedConnectWebsocketForcesH1OverHTTPS(t *testing.T) {
+	tests := []struct {
+		name       string
+		protoMajor int
+		proto      string
+		headers    map[string]string
+	}{
+		{
+			name:       "h2 extended connect",
+			protoMajor: 2,
+			proto:      "HTTP/2.0",
+			headers: map[string]string{
+				":protocol": "websocket",
+			},
+		},
+		{
+			name:       "h3 extended connect",
+			protoMajor: 3,
+			proto:      "websocket",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 1 {
+					http.Error(w, "expected HTTP/1.1 for websocket upgrade", http.StatusHTTPVersionNotSupported)
+					return
+				}
+				if r.TLS == nil || r.TLS.ServerName != "example.test" {
+					http.Error(w, "unexpected TLS ServerName", http.StatusMisdirectedRequest)
+					return
+				}
+				if !strings.EqualFold(r.Header.Get("Connection"), "Upgrade") || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+					http.Error(w, "upgrade required", http.StatusUpgradeRequired)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			upstream.EnableHTTP2 = true
+			upstream.StartTLS()
+			defer upstream.Close()
+
+			caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+
+			ht := &HTTPTransport{
+				TLS: &TLSConfig{
+					InsecureSkipVerify: true,
+					// Using a placeholder triggers the custom DialTLSContext path,
+					// which relies on tlsH1OnlyVarKey to clear ALPN NextProtos.
+					ServerName: "{http.request.host}",
+				},
+				Versions: []string{"1.1", "2"},
+			}
+			if err := ht.Provision(caddyCtx); err != nil {
+				t.Fatalf("HTTPTransport.Provision() error = %v", err)
+			}
+
+			h := &Handler{
+				logger:    zap.NewNop(),
+				Transport: ht,
+				Upstreams: UpstreamPool{
+					&Upstream{Host: new(Host), Dial: upstream.Listener.Addr().String()},
+				},
+				LoadBalancing: &LoadBalancing{
+					SelectionPolicy: &RoundRobinSelection{},
+				},
+			}
+
+			req := httptest.NewRequest(http.MethodConnect, "/upgrade", strings.NewReader(""))
+			req.Host = "example.test"
+			req.ProtoMajor = tc.protoMajor
+			req.Proto = tc.proto
+			req.ContentLength = -1
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			req = prepareTestRequest(req)
+
+			rr := httptest.NewRecorder()
+			err := h.ServeHTTP(rr, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				return nil
+			}))
+			if err != nil {
+				t.Fatalf("ServeHTTP() error = %v", err)
+			}
+
+			res := rr.Result()
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusNoContent {
+				t.Fatalf("response status = %d, want %d", res.StatusCode, http.StatusNoContent)
 			}
 		})
 	}

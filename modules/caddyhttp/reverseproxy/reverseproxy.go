@@ -704,6 +704,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		clonedReq.Method = http.MethodGet
 		clonedReq.Header.Set("Upgrade", "websocket")
 		clonedReq.Header.Set("Connection", "Upgrade")
+		caddyhttp.SetVar(clonedReq.Context(), tlsH1OnlyVarKey, true)
 		key := make([]byte, 16)
 		_, randErr := rand.Read(key)
 		if randErr != nil {
