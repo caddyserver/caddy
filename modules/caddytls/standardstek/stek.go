@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
 )
 
@@ -46,6 +47,15 @@ func (standardSTEKProvider) CaddyModule() caddy.ModuleInfo {
 // Provision sets up the logger for s.
 func (s *standardSTEKProvider) Provision(ctx caddy.Context) error {
 	s.logger = ctx.Logger()
+	return nil
+}
+
+// UnmarshalCaddyfile sets up the provider from Caddyfile tokens. It has no options.
+func (s *standardSTEKProvider) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // consume provider name
+	if d.NextArg() || d.NextBlock(0) {
+		return d.Err("standard session ticket keys have no options")
+	}
 	return nil
 }
 
@@ -145,4 +155,5 @@ var (
 var (
 	_ caddy.Provisioner     = (*standardSTEKProvider)(nil)
 	_ caddytls.STEKProvider = (*standardSTEKProvider)(nil)
+	_ caddyfile.Unmarshaler = (*standardSTEKProvider)(nil)
 )

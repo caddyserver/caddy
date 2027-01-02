@@ -661,68 +661,71 @@ func parseOptECH(d *caddyfile.Dispenser, _ any) (any, error) {
 	return ech, nil
 }
 
+// parseOptSessionTickets parses the session_tickets option. Syntax:
+//
+//	session_tickets off
+//	session_tickets {
+//	    key_source        <module> ...
+//	    rotation_interval <duration>
+//	    max_keys          <number>
+//	}
 func parseOptSessionTickets(d *caddyfile.Dispenser, _ any) (any, error) {
 	d.Next() // consume option name
 
 	st := new(caddytls.SessionTicketService)
-
 	if d.NextArg() {
-		if d.Val() != "off" {
-			return nil, d.Errf("session_tickets: unknown argument '%s'", d.Val())
+		if d.Val() != "off" || d.NextArg() || d.NextBlock(0) {
+			return nil, d.Err("session_tickets must be 'off' or have a block")
 		}
 		st.Disabled = true
+		return st, nil
+	}
+
+	var hasOptions bool
+	for d.NextBlock(0) {
+		hasOptions = true
+		opt := d.Val()
+		if !d.NextArg() {
+			return nil, d.ArgErr()
+		}
+		val := d.Val()
+
+		if opt == "key_source" {
+			modID := "tls.stek." + val
+			unm, err := caddyfile.UnmarshalModule(d, modID)
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := unm.(caddytls.STEKProvider); !ok {
+				return nil, d.Errf("module %s (%T) is not a source of session ticket keys", modID, unm)
+			}
+			st.KeySource = caddyconfig.JSONModuleObject(unm, "provider", val, nil)
+			continue
+		}
+
 		if d.NextArg() {
 			return nil, d.ArgErr()
 		}
-	}
-
-	for nesting := d.Nesting(); d.NextBlock(nesting); {
-		switch d.Val() {
+		switch opt {
 		case "rotation_interval":
-			if !d.NextArg() {
-				return nil, d.ArgErr()
-			}
-			interval, err := caddy.ParseDuration(d.Val())
-			if err != nil {
-				return nil, d.Errf("session_tickets: invalid rotation_interval '%s': %v", d.Val(), err)
-			}
-			if interval <= 0 {
-				return nil, d.Errf("session_tickets: rotation_interval must be positive")
+			interval, err := caddy.ParseDuration(val)
+			if err != nil || interval <= 0 {
+				return nil, d.Errf("rotation_interval must be a positive duration: %s", val)
 			}
 			st.RotationInterval = caddy.Duration(interval)
-			if d.NextArg() {
-				return nil, d.ArgErr()
-			}
 		case "max_keys":
-			if !d.NextArg() {
-				return nil, d.ArgErr()
-			}
-			maxKeys, err := strconv.Atoi(d.Val())
-			if err != nil {
-				return nil, d.Errf("session_tickets: invalid max_keys '%s': %v", d.Val(), err)
-			}
-			if maxKeys <= 0 {
-				return nil, d.Errf("session_tickets: max_keys must be positive")
+			maxKeys, err := strconv.Atoi(val)
+			if err != nil || maxKeys <= 0 {
+				return nil, d.Errf("max_keys must be a positive number: %s", val)
 			}
 			st.MaxKeys = maxKeys
-			if d.NextArg() {
-				return nil, d.ArgErr()
-			}
-		case "disable_rotation":
-			if d.NextArg() {
-				return nil, d.ArgErr()
-			}
-			st.DisableRotation = true
-		case "disabled":
-			if d.NextArg() {
-				return nil, d.ArgErr()
-			}
-			st.Disabled = true
 		default:
-			return nil, d.Errf("session_tickets: unrecognized subdirective '%s'", d.Val())
+			return nil, d.Errf("unrecognized session_tickets option: %s", opt)
 		}
 	}
-
+	if !hasOptions {
+		return nil, d.Err("session_tickets must be 'off' or have a block")
+	}
 	return st, nil
 }
 

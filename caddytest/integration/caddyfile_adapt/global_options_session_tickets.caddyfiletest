@@ -1,0 +1,50 @@
+{
+	session_tickets {
+		key_source distributed {
+			storage file_system /shared
+		}
+		rotation_interval 6h
+		max_keys 3
+	}
+}
+
+example.com
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"example.com"
+									]
+								}
+							],
+							"terminal": true
+						}
+					]
+				}
+			}
+		},
+		"tls": {
+			"session_tickets": {
+				"key_source": {
+					"provider": "distributed",
+					"storage": {
+						"module": "file_system",
+						"root": "/shared"
+					}
+				},
+				"rotation_interval": 21600000000000,
+				"max_keys": 3
+			}
+		}
+	}
+}
