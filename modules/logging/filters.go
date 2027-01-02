@@ -76,7 +76,30 @@ func filterStrings(in zapcore.Field, filter func(string) string) zapcore.Field {
 	case zapcore.ArrayMarshaler:
 		in.Interface = filteredStringArray{value, filter}
 		return in
+	case []byte:
+		in.Type = zapcore.StringType
+		in.String = filter(string(value))
+		in.Interface = nil
+		return in
+	case fmt.Stringer:
+		in.Type = zapcore.StringType
+		in.String = filter(value.String())
+		in.Interface = nil
+		return in
+	case error:
+		in.Type = zapcore.StringType
+		in.String = filter(value.Error())
+		in.Interface = nil
+		return in
 	default:
+		// A privacy filter must not pass through a value it does
+		// not know how to filter (numbers, reflected maps/structs,
+		// objects, ...): the encoder would emit it unfiltered.
+		if in.Interface != nil && in.Type != zapcore.StringType {
+			in.Type = zapcore.SkipType
+			in.Interface = nil
+			return in
+		}
 		in.String = filter(in.String)
 		return in
 	}
@@ -436,17 +459,7 @@ func (m *QueryFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field.
 func (m QueryFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
-		newArray := make(internal.LoggableStringArray, len(array))
-		for i, s := range array {
-			newArray[i] = m.processQueryString(s)
-		}
-		in.Interface = newArray
-	} else {
-		in.String = m.processQueryString(in.String)
-	}
-
-	return in
+	return filterStrings(in, m.processQueryString)
 }
 
 func (m QueryFilter) processQueryString(s string) string {
@@ -460,7 +473,10 @@ func (m QueryFilter) processQueryString(s string) string {
 	}
 	u, err := parse(s)
 	if err != nil {
-		return s
+		// Fail closed: a malformed URL (for example an invalid
+		// percent-escape elsewhere in the string) must not cause
+		// the configured parameters to be logged unfiltered.
+		return m.scrubQueryText(s)
 	}
 
 	q := u.Query()
@@ -483,6 +499,60 @@ func (m QueryFilter) processQueryString(s string) string {
 
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+// scrubQueryText applies the configured actions textually, for
+// values that do not parse as a URL. Everything except the
+// configured parameter values is preserved verbatim.
+func (m QueryFilter) scrubQueryText(s string) string {
+	base, query, found := strings.Cut(s, "?")
+	if !found {
+		// No '?': the value may be a bare query string.
+		base, query = "", s
+	}
+	pairs := strings.Split(strings.ReplaceAll(query, ";", "&"), "&")
+	kept := pairs[:0]
+	for _, pair := range pairs {
+		name, value, hasValue := strings.Cut(pair, "=")
+		decodedName, err := url.QueryUnescape(name)
+		if err != nil {
+			decodedName = name
+		}
+		drop := false
+		for _, a := range m.Actions {
+			if decodedName != a.Parameter {
+				continue
+			}
+			switch a.Type {
+			case replaceAction:
+				value, hasValue = a.Value, true
+			case hashAction:
+				decodedValue, err := url.QueryUnescape(value)
+				if err != nil {
+					decodedValue = value
+				}
+				value, hasValue = hash(decodedValue), true
+			case deleteAction:
+				drop = true
+			}
+		}
+		if drop {
+			continue
+		}
+		if hasValue {
+			pair = name + "=" + value
+		} else {
+			pair = name
+		}
+		kept = append(kept, pair)
+	}
+	if len(kept) == 0 {
+		return base
+	}
+	if base == "" {
+		return strings.Join(kept, "&")
+	}
+	return base + "?" + strings.Join(kept, "&")
 }
 
 type cookieFilterAction struct {
@@ -575,10 +645,29 @@ func (m *CookieFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field.
 func (m CookieFilter) Filter(in zapcore.Field) zapcore.Field {
-	cookiesSlice, ok := in.Interface.(internal.LoggableStringArray)
-	if !ok {
+	switch value := in.Interface.(type) {
+	case internal.LoggableStringArray:
+		in.Interface = m.filterCookieHeaders(value)
+		return in
+	case []string:
+		in.Type = zapcore.ArrayMarshalerType
+		in.Interface = m.filterCookieHeaders(value)
+		return in
+	default:
+		if in.Interface != nil && in.Type != zapcore.StringType {
+			// Fail closed on shapes we cannot filter.
+			in.Type = zapcore.SkipType
+			in.Interface = nil
+			return in
+		}
+		in.Type = zapcore.StringType
+		in.String = strings.Join(m.filterCookieHeaders([]string{in.String}), "; ")
+		in.Interface = nil
 		return in
 	}
+}
+
+func (m CookieFilter) filterCookieHeaders(cookiesSlice []string) internal.LoggableStringArray {
 
 	// using a dummy Request to make use of the Cookies() function to parse it
 	originRequest := http.Request{Header: http.Header{"Cookie": cookiesSlice}}
@@ -611,9 +700,7 @@ OUTER:
 		transformedRequest.AddCookie(c)
 	}
 
-	in.Interface = internal.LoggableStringArray(transformedRequest.Header["Cookie"])
-
-	return in
+	return internal.LoggableStringArray(transformedRequest.Header["Cookie"])
 }
 
 // SetCookieFilter is a Caddy log field filter that filters
@@ -698,11 +785,35 @@ func (m *SetCookieFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field.
 func (m SetCookieFilter) Filter(in zapcore.Field) zapcore.Field {
-	setCookies, ok := in.Interface.(internal.LoggableStringArray)
-	if !ok {
+	switch value := in.Interface.(type) {
+	case internal.LoggableStringArray:
+		in.Interface = m.filterSetCookieLines(value)
+		return in
+	case []string:
+		in.Type = zapcore.ArrayMarshalerType
+		in.Interface = m.filterSetCookieLines(value)
+		return in
+	default:
+		if in.Interface != nil && in.Type != zapcore.StringType {
+			// Fail closed on shapes we cannot filter.
+			in.Type = zapcore.SkipType
+			in.Interface = nil
+			return in
+		}
+		filtered, keep := m.filterLine(in.String)
+		if !keep {
+			in.Type = zapcore.SkipType
+			in.Interface = nil
+			return in
+		}
+		in.Type = zapcore.StringType
+		in.String = filtered
+		in.Interface = nil
 		return in
 	}
+}
 
+func (m SetCookieFilter) filterSetCookieLines(setCookies []string) internal.LoggableStringArray {
 	transformed := make(internal.LoggableStringArray, 0, len(setCookies))
 	for _, line := range setCookies {
 		filtered, keep := m.filterLine(line)
@@ -710,10 +821,7 @@ func (m SetCookieFilter) Filter(in zapcore.Field) zapcore.Field {
 			transformed = append(transformed, filtered)
 		}
 	}
-
-	in.Interface = transformed
-
-	return in
+	return transformed
 }
 
 func (m SetCookieFilter) filterLine(line string) (string, bool) {

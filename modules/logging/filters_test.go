@@ -698,3 +698,71 @@ func TestFilterEncoderNestedObjectInTreeEncoder(t *testing.T) {
 		t.Errorf("unexpected request object %v", got)
 	}
 }
+
+func TestQueryFilterUnparseableValueFailsClosed(t *testing.T) {
+	f := QueryFilter{[]queryFilterAction{
+		{replaceAction, "token", "REDACTED"},
+		{deleteAction, "session", ""},
+		{hashAction, "hash", ""},
+	}}
+	for in, expected := range map[string]string{
+		"/path?token=secret&x=%zz":              "/path?token=REDACTED&x=%zz",
+		"https://example.com/cb?x=%zz&token=secret": "https://example.com/cb?x=%zz&token=REDACTED",
+		"/path?session=secret&x=%zz":            "/path?x=%zz",
+		"/path?hash=hashed&x=%zz":               "/path?hash=1a06df82&x=%zz",
+		"/path?tok%65n=secret&x=%zz":            "/path?tok%65n=REDACTED&x=%zz",
+	} {
+		out := f.Filter(zapcore.Field{Type: zapcore.StringType, String: in})
+		if out.String != expected {
+			t.Errorf("filtering %q: got %q, expected %q", in, out.String, expected)
+		}
+	}
+}
+
+func TestCookieAndSetCookieFiltersStringValue(t *testing.T) {
+	cf := CookieFilter{[]cookieFilterAction{
+		{replaceAction, "session", "REDACTED"},
+		{deleteAction, "prefs", ""},
+	}}
+	out := cf.Filter(zapcore.Field{Type: zapcore.StringType, String: "session=secret; prefs=x; theme=dark"})
+	if out.String != "session=REDACTED; theme=dark" {
+		t.Fatalf("cookie string not filtered: %q", out.String)
+	}
+
+	sf := SetCookieFilter{[]cookieFilterAction{
+		{replaceAction, "session", "REDACTED"},
+		{deleteAction, "prefs", ""},
+	}}
+	out = sf.Filter(zapcore.Field{Type: zapcore.StringType, String: "session=secret; Path=/; HttpOnly"})
+	if out.String != "session=REDACTED; Path=/; HttpOnly" {
+		t.Fatalf("set-cookie string not filtered: %q", out.String)
+	}
+	out = sf.Filter(zapcore.Field{Type: zapcore.StringType, String: "prefs=secret; Path=/"})
+	if out.Type != zapcore.SkipType {
+		t.Fatalf("deleted set-cookie string should be skipped, got type %v value %q", out.Type, out.String)
+	}
+}
+
+func TestPrivacyFiltersFailClosedOnUnknownShapes(t *testing.T) {
+	// Reflected/number values must not pass through a privacy filter.
+	out := (&HashFilter{}).Filter(zap.Reflect("private", map[string]string{"token": "secret"}))
+	if out.Type != zapcore.SkipType {
+		t.Fatalf("reflected value should be skipped, got type %v", out.Type)
+	}
+	out = (&HashFilter{}).Filter(zap.Int64("private", 12345))
+	if out.Type != zapcore.SkipType {
+		t.Fatalf("numeric value should be skipped, got type %v", out.Type)
+	}
+	// Byte strings are filtered as strings.
+	out = (&HashFilter{}).Filter(zap.ByteString("private", []byte("hashed")))
+	if out.String != hash("hashed") {
+		t.Fatalf("byte string not hashed: %q", out.String)
+	}
+	// Query filter applies to plain string slices too.
+	qf := QueryFilter{[]queryFilterAction{{replaceAction, "token", "REDACTED"}}}
+	out = qf.Filter(zapcore.Field{Interface: []string{"/path?token=secret"}})
+	arr, ok := out.Interface.(internal.LoggableStringArray)
+	if !ok || len(arr) != 1 || arr[0] != "/path?token=REDACTED" {
+		t.Fatalf("query string slice not filtered: %#v", out.Interface)
+	}
+}
