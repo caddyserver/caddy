@@ -20,6 +20,10 @@ spec/
 You need [Hurl](https://hurl.dev/docs/installation.html) 8.x. Run all commands
 in the root of the repository, since the specs use relative paths.
 
+If Hurl fails because `libxml2.so.2` is missing, like on Ubuntu 26.04, use its
+Docker image instead. See the `spec-test` job in
+[`ci.yml`](../../.github/workflows/ci.yml) for the command.
+
 The specs use the default admin address, `localhost:2019`. If you already have
 Caddy running there, stop it first, or the specs will replace its config.
 

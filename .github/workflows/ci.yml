@@ -156,8 +156,7 @@ jobs:
 
   spec-test:
     name: test (Hurl specs)
-    # Hurl needs libxml2.so.2, which newer versions of Ubuntu don't have
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -175,16 +174,6 @@ jobs:
         go-version: '~1.27.0'
         check-latest: true
 
-    - name: Install Hurl
-      env:
-        HURL_VERSION: 8.0.1
-        HURL_SHA256: e76e6c0957f83f9b761416452871554d0f068384b6cd004bff82dd8795c62225
-      run: |
-        deb="hurl_${HURL_VERSION}_amd64.deb"
-        curl -fsSLO "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_VERSION}/${deb}"
-        echo "${HURL_SHA256}  ${deb}" | sha256sum --check
-        sudo dpkg -i "${deb}"
-
     - name: Build Caddy
       working-directory: ./cmd/caddy
       env:
@@ -194,10 +183,14 @@ jobs:
     - name: Start Caddy
       run: ./cmd/caddy/caddy start > caddy.log 2>&1
 
-    # See caddytest/spec/README.md
+    # See caddytest/spec/README.md. This uses the Docker image, because the
+    # packages of Hurl need a library that newer versions of Ubuntu don't have
     - name: Run specs
+      env:
+        HURL_IMAGE: ghcr.io/orange-opensource/hurl:8.0.1@sha256:49a02dc39d7084e5a6e8c57e2d4754ef102e4ee3761a02ef6dc0e305ab1a832d
       run: |
-        hurl --test --jobs 1 --delay 20 \
+        docker run --rm --network host -v "$PWD:/caddy:ro" -w /caddy "$HURL_IMAGE" \
+          --test --jobs 1 --delay 20 \
           --variables-file caddytest/spec/hurl_vars.properties \
           caddytest/spec/setup.hurl caddytest/spec/http/*/spec.hurl
 
