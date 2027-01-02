@@ -135,7 +135,7 @@ type AutomationPolicy struct {
 	RenewalWindowRatio float64 `json:"renewal_window_ratio,omitempty"`
 
 	// The type of key to generate for certificates.
-	// Supported values: `ed25519`, `p256`, `p384`, `rsa2048`, `rsa4096`.
+	// Supported values: `ed25519`, `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 	KeyType string `json:"key_type,omitempty"`
 
 	// Optionally configure a separate storage module associated with this
