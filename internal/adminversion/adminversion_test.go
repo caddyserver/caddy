@@ -12,43 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package admininfo
+package adminversion
 
 import (
 	"encoding/json"
-	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/internal/plugins"
 )
 
-func TestAdminInfoModule(t *testing.T) {
-	ai := AdminInfo{}
-	info := ai.CaddyModule()
-	if info.ID != "admin.api.info" {
-		t.Errorf("expected module ID 'admin.api.info', got %q", info.ID)
+func TestAdminVersionModule(t *testing.T) {
+	av := AdminVersion{}
+	info := av.CaddyModule()
+	if info.ID != "admin.api.version" {
+		t.Errorf("expected module ID 'admin.api.version', got %q", info.ID)
 	}
-	routes := ai.Routes()
+	routes := av.Routes()
 	if len(routes) != 1 {
 		t.Fatalf("expected 1 route, got %d", len(routes))
 	}
-	if routes[0].Pattern != "/info" {
-		t.Errorf("expected pattern '/info', got %q", routes[0].Pattern)
+	if routes[0].Pattern != "/version" {
+		t.Errorf("expected pattern '/version', got %q", routes[0].Pattern)
 	}
 }
 
-func TestAdminInfoHandler(t *testing.T) {
-	ai := AdminInfo{}
+func TestAdminVersionHandler(t *testing.T) {
+	av := AdminVersion{}
 
-	t.Run("GET returns version and build info", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/info", nil)
+	t.Run("GET returns version info", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/version", nil)
 		rec := httptest.NewRecorder()
 
-		err := ai.handleInfo(rec, req)
+		err := av.handleVersion(rec, req)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -57,7 +58,7 @@ func TestAdminInfoHandler(t *testing.T) {
 			t.Errorf("expected Content-Type 'application/json', got %q", ct)
 		}
 
-		var resp infoResponse
+		var resp versionResponse
 		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
 			t.Fatalf("failed to decode response: %v", err)
 		}
@@ -77,13 +78,16 @@ func TestAdminInfoHandler(t *testing.T) {
 		if resp.VersionFull == "" {
 			t.Error("expected non-empty version_full")
 		}
+		if resp.Plugins == nil {
+			t.Error("expected plugins to be a list, got null")
+		}
 	})
 
 	t.Run("POST returns method not allowed", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/info", nil)
+		req := httptest.NewRequest(http.MethodPost, "/version", nil)
 		rec := httptest.NewRecorder()
 
-		err := ai.handleInfo(rec, req)
+		err := av.handleVersion(rec, req)
 		if err == nil {
 			t.Fatal("expected error for POST method")
 		}
@@ -100,45 +104,20 @@ func TestAdminInfoHandler(t *testing.T) {
 	})
 }
 
-func TestFilterBuildSettings(t *testing.T) {
-	for i, tc := range []struct {
-		input    []debug.BuildSetting
-		expected map[string]string
-	}{
-		{
-			input:    nil,
-			expected: nil,
-		},
-		{
-			input: []debug.BuildSetting{
-				{Key: "-ldflags", Value: "-X main.secret=hunter2"},
-				{Key: "CGO_CFLAGS", Value: "-I/home/user/include"},
-				{Key: "GOOS", Value: "linux"},
-			},
-			expected: nil,
-		},
-		{
-			input: []debug.BuildSetting{
-				{Key: "-buildmode", Value: "exe"},
-				{Key: "CGO_ENABLED", Value: "1"},
-				{Key: "vcs", Value: "git"},
-				{Key: "vcs.revision", Value: "abc123"},
-				{Key: "vcs.time", Value: "2025-07-01T12:00:00Z"},
-				{Key: "vcs.modified", Value: "false"},
-			},
-			expected: map[string]string{
-				"vcs.revision": "abc123",
-				"vcs.time":     "2025-07-01T12:00:00Z",
-				"vcs.modified": "false",
-			},
-		},
-	} {
-		actual := filterBuildSettings(tc.input)
-		if !maps.Equal(actual, tc.expected) {
-			t.Errorf("Test %d: expected %v, got %v", i, tc.expected, actual)
-		}
-		if tc.expected == nil && actual != nil {
-			t.Errorf("Test %d: expected nil map, got %v", i, actual)
-		}
+func TestGroupPlugins(t *testing.T) {
+	dns := &debug.Module{Path: "example.com/dns", Version: "v1.2.3"}
+	actual := groupPlugins([]plugins.Module{
+		{ID: "http.handlers.local", Package: "main"}, // unknown Go module
+		{ID: "dns.providers.a", Package: "example.com/dns/a", GoModule: dns},
+		{ID: "http.handlers.x", Package: "example.com/abc", GoModule: &debug.Module{Path: "example.com/abc", Version: "v0.1.0"}},
+		{ID: "dns.providers.b", Package: "example.com/dns/b", GoModule: dns},
+	})
+	expected := []pluginInfo{
+		{Package: "example.com/abc", Version: "v0.1.0", Modules: []string{"http.handlers.x"}},
+		{Package: "example.com/dns", Version: "v1.2.3", Modules: []string{"dns.providers.a", "dns.providers.b"}},
+		{Package: "main", Modules: []string{"http.handlers.local"}},
+	}
+	if !reflect.DeepEqual(actual, expected) {
+		t.Errorf("expected %v, got %v", expected, actual)
 	}
 }
