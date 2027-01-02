@@ -29,7 +29,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pires/go-proxyproto"
@@ -38,7 +37,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -164,11 +162,10 @@ type HTTPTransport struct {
 	// `HTTPS_PROXY`, and `NO_PROXY` environment variables.
 	NetworkProxyRaw json.RawMessage `json:"network_proxy,omitempty" caddy:"namespace=caddy.network_proxy inline_key=from"`
 
+	proxyFunc func(*http.Request) (*url.URL, error)
+
 	h3Transport   *http3.Transport // TODO: EXPERIMENTAL (May 2024)
 	quicTransport *quic.Transport  // used by h3Transport if sni placeholder is used, otherwise nil
-
-	dynamicTLSConnLimiter *transportConnLimiter
-	dynamicTLSTransports  *dynamicTLSTransportCache
 }
 
 // CaddyModule returns the Caddy module information.
@@ -183,107 +180,6 @@ var (
 	allowedVersions       = []string{"1.1", "2", "h2c", "3"}
 	allowedVersionsString = strings.Join(allowedVersions, ", ")
 )
-
-type proxyLookupCtxKey struct{}
-
-type proxyLookupResult struct {
-	url *url.URL
-	err error
-}
-
-type dynamicTLSTransportCache struct {
-	mu         sync.Mutex
-	transports map[string]*http.Transport
-	closed     bool
-}
-
-func (c *dynamicTLSTransportCache) loadOrNew(key string, newTransport func() (*http.Transport, error)) (*http.Transport, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return nil, fmt.Errorf("dynamic TLS transport cache is closed")
-	}
-	if transport := c.transports[key]; transport != nil {
-		return transport, nil
-	}
-	transport, err := newTransport()
-	if err != nil {
-		return nil, err
-	}
-	c.transports[key] = transport
-	return transport, nil
-}
-
-func (c *dynamicTLSTransportCache) closeIdleConnections() {
-	c.mu.Lock()
-	c.closed = true
-	transports := c.transports
-	c.transports = nil
-	c.mu.Unlock()
-
-	for _, transport := range transports {
-		transport.CloseIdleConnections()
-	}
-}
-
-type transportConnLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	entries map[string]*transportConnLimitEntry
-}
-
-type transportConnLimitEntry struct {
-	permits chan struct{}
-	refs    int
-}
-
-func (l *transportConnLimiter) acquire(ctx context.Context, key string) (func(), error) {
-	l.mu.Lock()
-	entry := l.entries[key]
-	if entry == nil {
-		entry = &transportConnLimitEntry{permits: make(chan struct{}, l.limit)}
-		l.entries[key] = entry
-	}
-	entry.refs++
-	l.mu.Unlock()
-
-	select {
-	case entry.permits <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-entry.permits
-				l.releaseRef(key, entry)
-			})
-		}, nil
-	case <-ctx.Done():
-		l.releaseRef(key, entry)
-		return nil, ctx.Err()
-	}
-}
-
-func (l *transportConnLimiter) releaseRef(key string, entry *transportConnLimitEntry) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	entry.refs--
-	if entry.refs == 0 && l.entries[key] == entry {
-		delete(l.entries, key)
-	}
-}
-
-type releaseConn struct {
-	net.Conn
-	release func()
-	once    sync.Once
-}
-
-func (c *releaseConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(c.release)
-	return err
-}
 
 // Provision sets up h.Transport with a *http.Transport
 // that is ready to use.
@@ -311,20 +207,6 @@ func (h *HTTPTransport) Provision(ctx caddy.Context) error {
 
 // NewTransport builds a standard-lib-compatible http.Transport value from h.
 func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, error) {
-	if h.TLS != nil && strings.Contains(h.TLS.ServerName, "{") {
-		h.dynamicTLSTransports = &dynamicTLSTransportCache{transports: make(map[string]*http.Transport)}
-	} else {
-		h.dynamicTLSTransports = nil
-	}
-	if h.MaxConnsPerHost > 0 {
-		h.dynamicTLSConnLimiter = &transportConnLimiter{
-			limit:   h.MaxConnsPerHost,
-			entries: make(map[string]*transportConnLimitEntry),
-		}
-	} else {
-		h.dynamicTLSConnLimiter = nil
-	}
-
 	// Set keep-alive defaults if it wasn't otherwise configured
 	if h.KeepAlive == nil {
 		h.KeepAlive = new(KeepAlive)
@@ -509,22 +391,22 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 			return nil, fmt.Errorf("network_proxy module is not `(func(*http.Request) (*url.URL, error))``")
 		}
 	}
+	h.proxyFunc = proxy
 	// we need to keep track if a proxy is used for a request
 	proxyWrapper := func(req *http.Request) (*url.URL, error) {
-		var result proxyLookupResult
-		var cached bool
-		if result, cached = req.Context().Value(proxyLookupCtxKey{}).(proxyLookupResult); !cached {
-			if proxy == nil {
-				return nil, nil
-			}
-			result.url, result.err = proxy(req)
+		if _, ok := req.Context().Value(tlsDialInfoCtxKey{}).(tlsDialInfo); ok {
+			return nil, nil // if there is a proxy, DialTLSContext uses it on its own
 		}
-		if result.url == nil || result.err != nil {
-			return result.url, result.err
+		if proxy == nil {
+			return nil, nil
+		}
+		u, err := proxy(req)
+		if u == nil || err != nil {
+			return u, err
 		}
 		// there must be a proxy for this request
-		caddyhttp.SetVar(req.Context(), proxyVarKey, result.url)
-		return result.url, nil
+		caddyhttp.SetVar(req.Context(), proxyVarKey, u)
+		return u, nil
 	}
 
 	rt := &http.Transport{
@@ -546,25 +428,33 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 			return nil, fmt.Errorf("making TLS client config: %v", err)
 		}
 
-		serverNameHasPlaceholder := strings.Contains(h.TLS.ServerName, "{")
-
 		// We need to use custom DialTLSContext if:
 		// 1. ServerName has a placeholder that needs to be replaced at request-time, OR
 		// 2. ProxyProtocol is enabled, because req.URL.Host is modified to include
 		//    client address info with "->" separator which breaks Go's address parsing
-		if serverNameHasPlaceholder || h.ProxyProtocol != "" {
+		if h.hasDynamicServerName() || h.ProxyProtocol != "" {
 			rt.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				info, hasInfo := ctx.Value(tlsDialInfoCtxKey{}).(tlsDialInfo)
+				if hasInfo {
+					addr = info.address
+				}
+
 				// reuses the dialer from above to establish a plaintext connection
-				conn, err := dialContext(ctx, network, addr)
+				var conn net.Conn
+				var err error
+				if info.proxy != nil {
+					conn, err = dialThroughProxy(ctx, dialContext, info.proxy, addr, rt.TLSClientConfig)
+				} else {
+					conn, err = dialContext(ctx, network, addr)
+				}
 				if err != nil {
 					return nil, err
 				}
 
 				// but add our own handshake logic
 				tlsConfig := rt.TLSClientConfig.Clone()
-				if serverNameHasPlaceholder {
-					repl := ctx.Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-					tlsConfig.ServerName = repl.ReplaceAll(tlsConfig.ServerName, "")
+				if hasInfo {
+					tlsConfig.ServerName = info.serverName
 				}
 
 				// h1 only
@@ -610,6 +500,10 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 			rt.DisableKeepAlives = !*h.KeepAlive.Enabled
 		}
 		rt.MaxIdleConns = h.KeepAlive.MaxIdleConns
+		if rt.MaxIdleConns == 0 && h.hasDynamicServerName() {
+			// there can be any number of server names, and each has its own connections
+			rt.MaxIdleConns = 1000
+		}
 		rt.MaxIdleConnsPerHost = h.KeepAlive.MaxIdleConnsPerHost
 		rt.IdleConnTimeout = time.Duration(h.KeepAlive.IdleConnTimeout)
 	}
@@ -630,7 +524,7 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 			// Fixing: https://github.com/caddyserver/caddy/issues/8041
 			h.h3Transport.TLSClientConfig = rt.TLSClientConfig.Clone()
 
-			if strings.Contains(h.TLS.ServerName, "{") {
+			if h.hasDynamicServerName() {
 				// copied from quic-go
 				udpConn, err := net.ListenUDP("udp", nil)
 				if err != nil {
@@ -639,9 +533,9 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 				h.quicTransport = &quic.Transport{Conn: udpConn}
 				h.h3Transport.Dial = func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 					// tlsCfg is already cloned from h3Transport.TLSClientConfig
-					repl := ctx.Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-					tlsCfg.ServerName = repl.ReplaceAll(tlsCfg.ServerName, "")
-					udpAddr, err := resolveUDPAddr(ctx, "udp", addr)
+					info := ctx.Value(tlsDialInfoCtxKey{}).(tlsDialInfo)
+					tlsCfg.ServerName = info.serverName
+					udpAddr, err := resolveUDPAddr(ctx, "udp", info.address)
 					if err != nil {
 						return nil, err
 					}
@@ -767,112 +661,33 @@ func (h *HTTPTransport) RequestHeaderOps() *headers.HeaderOps {
 func (h *HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	h.SetScheme(req)
 
+	origReq := req
+	if req.URL.Scheme == "https" && h.hasDynamicServerName() {
+		var err error
+		req, err = h.withTLSDialInfo(req)
+		if err != nil {
+			if origReq.Body != nil {
+				origReq.Body.Close()
+			}
+			return nil, err
+		}
+	}
+
 	// use HTTP/3 if enabled (TODO: This is EXPERIMENTAL)
+	rt := http.RoundTripper(h.Transport)
 	if h.h3Transport != nil {
-		return h.h3Transport.RoundTrip(req)
+		rt = h.h3Transport
 	}
-
-	if req.URL.Scheme != "https" || h.TLS == nil || !strings.Contains(h.TLS.ServerName, "{") || h.Transport.Proxy == nil {
-		return h.Transport.RoundTrip(req)
+	resp, err := rt.RoundTrip(req)
+	if resp != nil {
+		resp.Request = origReq
 	}
-
-	proxyURL, proxyErr := h.Transport.Proxy(req)
-	requestCtx := context.WithValue(req.Context(), proxyLookupCtxKey{}, proxyLookupResult{url: proxyURL, err: proxyErr})
-	req = req.WithContext(requestCtx)
-	if proxyURL == nil || proxyErr != nil {
-		return h.Transport.RoundTrip(req)
-	}
-	repl := req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-	serverName := repl.ReplaceAll(h.Transport.TLSClientConfig.ServerName, "")
-	cacheKey := dynamicTLSConnKey(req, proxyURL) + "\x00" + serverName
-	transport, err := h.dynamicTLSTransports.loadOrNew(cacheKey, func() (*http.Transport, error) {
-		return h.newDynamicTLSTransport(req, proxyURL, serverName)
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return transport.RoundTrip(req)
+	return resp, err
 }
 
-func (h *HTTPTransport) newDynamicTLSTransport(req *http.Request, proxyURL *url.URL, serverName string) (*http.Transport, error) {
-	// CONNECT tunnels bypass DialTLSContext, so use a transport whose TLS
-	// configuration is specific to the expanded server name.
-	transport := h.Transport.Clone()
-	transport.TLSClientConfig.ServerName = serverName
-
-	// Preserve max_conns_per_host across transports with different TLS configs.
-	if h.dynamicTLSConnLimiter != nil {
-		baseDialContext := transport.DialContext
-		connKey := dynamicTLSConnKey(req, proxyURL)
-		transport.MaxConnsPerHost = 0
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			release, err := h.dynamicTLSConnLimiter.acquire(ctx, connKey)
-			if err != nil {
-				return nil, err
-			}
-			conn, err := baseDialContext(ctx, network, addr)
-			if err != nil {
-				release()
-				return nil, err
-			}
-			return &releaseConn{Conn: conn, release: release}, nil
-		}
-	}
-
-	// Give HTTP/2 an isolated connection pool too.
-	if slices.Contains(h.Versions, "2") || slices.Contains(h.Versions, "h2c") {
-		transport.TLSNextProto = nil
-		if err := http2.ConfigureTransport(transport); err != nil {
-			return nil, fmt.Errorf("configuring HTTP/2 transport clone: %v", err)
-		}
-	}
-
-	if strings.EqualFold(proxyURL.Scheme, "https") {
-		baseDialContext := transport.DialContext
-		proxyTLSConfig := transport.TLSClientConfig.Clone()
-		proxyTLSConfig.ServerName = proxyURL.Hostname()
-		transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := baseDialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			tlsConfig := proxyTLSConfig.Clone()
-			if caddyhttp.GetVar(ctx, tlsH1OnlyVarKey) == true {
-				tlsConfig.NextProtos = nil
-			}
-			tlsConn := tls.Client(conn, tlsConfig)
-			if transport.TLSHandshakeTimeout != 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeoutCause(ctx, transport.TLSHandshakeTimeout, fmt.Errorf("HTTP transport TLS handshake %ds timeout", int(transport.TLSHandshakeTimeout.Seconds())))
-				defer cancel()
-			}
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
-				_ = tlsConn.Close()
-				return nil, err
-			}
-			return tlsConn, nil
-		}
-	}
-
-	return transport, nil
-}
-
-func dynamicTLSConnKey(req *http.Request, proxyURL *url.URL) string {
-	port := req.URL.Port()
-	if port == "" {
-		port = "443"
-	}
-	targetHost := req.URL.Hostname()
-	if asciiHost, err := idna.Lookup.ToASCII(targetHost); err == nil {
-		targetHost = asciiHost
-	}
-	targetAddr := net.JoinHostPort(strings.ToLower(targetHost), port)
-	key := proxyURL.String() + "\x00" + req.URL.Scheme + "\x00" + targetAddr
-	if caddyhttp.GetVar(req.Context(), tlsH1OnlyVarKey) == true {
-		key += "\x00h1"
-	}
-	return key
+// hasDynamicServerName returns whether the TLS server name can be different for each request.
+func (h *HTTPTransport) hasDynamicServerName() bool {
+	return h.TLS != nil && strings.Contains(h.TLS.ServerName, "{")
 }
 
 // SetScheme ensures that the outbound request req
@@ -934,14 +749,11 @@ func (h HTTPTransport) ProxyProtocolEnabled() bool {
 }
 
 // Cleanup implements caddy.CleanerUpper and closes any idle connections.
-func (h *HTTPTransport) Cleanup() error {
+func (h HTTPTransport) Cleanup() error {
 	if h.Transport == nil {
 		return nil
 	}
 	h.Transport.CloseIdleConnections()
-	if h.dynamicTLSTransports != nil {
-		h.dynamicTLSTransports.closeIdleConnections()
-	}
 	// h3 related cleanup, errors are ignored as nothing can be done.
 	// TODO: log these errors if any
 	if h.h3Transport != nil {
@@ -993,9 +805,9 @@ type TLSConfig struct {
 	// You only need to override this if your upstream address does not match the
 	// certificate the upstream is likely to use. For example if the upstream
 	// address is an IP address, then you would need to configure this to the
-	// hostname being served by the upstream server. Currently, this does not
-	// support placeholders because the TLS config is not provisioned on each
-	// connection, so a static value must be used.
+	// hostname being served by the upstream server. Placeholders are replaced
+	// for each request. Requests only share a connection, and the limits for
+	// connections per host, if the server name is the same.
 	ServerName string `json:"server_name,omitempty"`
 
 	// TLS renegotiation level. TLS renegotiation is the act of performing
@@ -1148,6 +960,7 @@ type KeepAlive struct {
 	ProbeInterval caddy.Duration `json:"probe_interval,omitempty"`
 
 	// Maximum number of idle connections. Default: `0`, which means no limit.
+	// If the TLS server name has placeholders, the default is `1000`.
 	MaxIdleConns int `json:"max_idle_conns,omitempty"`
 
 	// Maximum number of idle connections per host. Default: `32`.
