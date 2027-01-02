@@ -16,12 +16,16 @@ package reverseproxy
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/pires/go-proxyproto"
+	"github.com/pires/go-proxyproto/tlvparse"
 
 	"github.com/caddyserver/caddy/v2"
 )
@@ -383,6 +387,69 @@ const proxyProtocolInfoVarKey = "reverse_proxy.proxy_protocol_info"
 // connection to an upstream host.
 type ProxyProtocolInfo struct {
 	AddrPort netip.AddrPort
+
+	// how the client is connected to us; the zero value means without TLS
+	tls proxyProtocolTLSInfo
+}
+
+// connKey returns a string that differs for clients which can't share
+// a connection to the upstream, as it starts with their information.
+func (p ProxyProtocolInfo) connKey() string {
+	if p.tls == (proxyProtocolTLSInfo{}) {
+		return p.AddrPort.String()
+	}
+	return fmt.Sprintf("%s,tls=%x.%x.%t", p.AddrPort, p.tls.version, p.tls.client, p.tls.verified)
+}
+
+// proxyProtocolTLSInfo is what the PP2_TYPE_SSL
+// field of the PROXY protocol v2 consists of.
+type proxyProtocolTLSInfo struct {
+	version  uint16
+	client   uint8 // bit field of tlvparse.PP2_BITFIELD_CLIENT_*
+	verified bool  // whether a client certificate was presented and verified
+}
+
+func newProxyProtocolTLSInfo(state *tls.ConnectionState) proxyProtocolTLSInfo {
+	if state == nil {
+		return proxyProtocolTLSInfo{}
+	}
+	info := proxyProtocolTLSInfo{
+		version: state.Version,
+		client:  tlvparse.PP2_BITFIELD_CLIENT_SSL,
+	}
+	if len(state.PeerCertificates) > 0 {
+		info.client |= tlvparse.PP2_BITFIELD_CLIENT_CERT_SESS
+		if !state.DidResume {
+			info.client |= tlvparse.PP2_BITFIELD_CLIENT_CERT_CONN
+		}
+		info.verified = len(state.VerifiedChains) > 0
+	}
+	return info
+}
+
+// tlvs returns the fields to add to the PROXY protocol v2 header.
+func (i proxyProtocolTLSInfo) tlvs() ([]proxyproto.TLV, error) {
+	if i.client == 0 {
+		return nil, nil
+	}
+	ssl := tlvparse.PP2SSL{Client: i.client}
+	if !i.verified {
+		ssl.Verify = 1
+	}
+	// the names of versions in the specification are those of OpenSSL
+	if version, ok := map[uint16]string{
+		tls.VersionTLS10: "TLSv1",
+		tls.VersionTLS11: "TLSv1.1",
+		tls.VersionTLS12: "TLSv1.2",
+		tls.VersionTLS13: "TLSv1.3",
+	}[i.version]; ok {
+		ssl.TLV = []proxyproto.TLV{{Type: proxyproto.PP2_SUBTYPE_SSL_VERSION, Value: []byte(version)}}
+	}
+	tlv, err := ssl.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return []proxyproto.TLV{tlv}, nil
 }
 
 // tlsH1OnlyVarKey is the key used that indicates the connection will use h1 only for TLS.

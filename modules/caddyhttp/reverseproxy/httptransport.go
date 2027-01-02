@@ -77,7 +77,9 @@ type HTTPTransport struct {
 	MaxConnsPerHost int `json:"max_conns_per_host,omitempty"`
 
 	// If non-empty, which PROXY protocol version to send when
-	// connecting to an upstream. Default: off.
+	// connecting to an upstream. Version 2 includes whether the
+	// client is connected with TLS, and if so, the TLS version and
+	// whether it presented a valid certificate. Default: off.
 	ProxyProtocol string `json:"proxy_protocol,omitempty"`
 
 	// URL to the server that the HTTP transport will use to proxy
@@ -344,6 +346,13 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 			case "v1":
 				caddyCtx.Logger().Debug("sending proxy protocol header v1", zap.Any("header", header))
 			case "v2":
+				tlvs, err := proxyProtocolInfo.tls.tlvs()
+				if err != nil {
+					return nil, fmt.Errorf("making proxy protocol TLS info: %v", err)
+				}
+				if err := header.SetTLVs(tlvs); err != nil {
+					return nil, fmt.Errorf("setting proxy protocol TLS info: %v", err)
+				}
 				caddyCtx.Logger().Debug("sending proxy protocol header v2", zap.Any("header", header))
 			}
 
