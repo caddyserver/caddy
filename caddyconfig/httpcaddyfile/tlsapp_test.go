@@ -2,6 +2,7 @@ package httpcaddyfile
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -177,6 +178,28 @@ func TestLocalNameWithCatchAll(t *testing.T) {
 		}
 		if !strings.Contains(string(result), `"policies":`+tc.want) {
 			t.Errorf("Test %d: expected the policies %s, got %s", i, tc.want, result)
+		}
+	}
+}
+
+func TestUnknownNamesWithCatchAll(t *testing.T) {
+	const onDemand = " {\n\ttls {\n\t\ton_demand\n\t}\n}\n"
+	for i, tc := range []struct {
+		input, wantErr string
+	}{
+		{input: "example.com, https://" + onDemand, wantErr: "on_demand in this site block would only apply to example.com, not to the catch-all address https://;"},
+		{input: ":8443, a.com:8443, b.com:8443" + onDemand, wantErr: "only apply to a.com, b.com, not to the catch-all address :8443;"},
+		{input: "a.com, https:// {\n\ttls {\n\t\tget_certificate tailscale\n\t}\n}", wantErr: "get_certificate in this site block would only apply to a.com"},
+		{input: "https://" + onDemand + "example.com" + onDemand},
+		{input: "a.com, b.com" + onDemand},
+		{input: "a.com, :8443" + onDemand}, // two servers
+		{input: "http://, a.com" + onDemand},
+		{input: "http://a.com, https://" + onDemand},
+		{input: "a.com, https:// {\n\ttls me@example.com\n}"},
+	} {
+		_, _, err := caddyfile.Adapter{ServerType: ServerType{}}.Adapt([]byte(tc.input), nil)
+		if tc.wantErr == "" && err != nil || tc.wantErr != "" && !strings.Contains(fmt.Sprint(err), tc.wantErr) {
+			t.Errorf("Test %d: got error %v, want %q", i, err, tc.wantErr)
 		}
 	}
 }

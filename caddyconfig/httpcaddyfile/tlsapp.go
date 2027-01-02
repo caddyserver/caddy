@@ -237,6 +237,23 @@ func (st ServerType) buildTLSApp(
 			hostsNotHTTP := sblock.hostsFromKeysNotHTTP(httpPort)
 			sort.Strings(hostsNotHTTP) // solely for deterministic test results
 
+			// these are for names that aren't known yet, but the policy will only
+			// apply to the hostnames if the block also has a catch-all address
+			if len(hostsNotHTTP) > 0 {
+				catchAll := slices.IndexFunc(sblock.parsedKeys, func(addr Address) bool {
+					return addr.Host == "" && addr.Scheme != "http" && addr.Port != httpPort
+				})
+				for _, opt := range []struct{ class, name string }{
+					{"tls.on_demand", "on_demand"},
+					{"tls.cert_manager", "get_certificate"},
+				} {
+					if _, ok := sblock.pile[opt.class]; ok && catchAll >= 0 {
+						return nil, warnings, fmt.Errorf("%s in this site block would only apply to %s, not to the catch-all address %s; put %[3]s in its own site block",
+							opt.name, strings.Join(hostsNotHTTP, ", "), sblock.parsedKeys[catchAll].Original)
+					}
+				}
+			}
+
 			// associate our new automation policy with this server block's hosts
 			ap.SubjectsRaw = hostsNotHTTP
 
