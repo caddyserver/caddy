@@ -41,6 +41,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/internal"
+	"github.com/caddyserver/caddy/v2/internal/plugins"
 )
 
 func cmdStart(fl Flags) (int, error) {
@@ -438,7 +439,7 @@ func cmdListModules(fl Flags) (int, error) {
 	jsonOutput := fl.Bool("json")
 
 	// Organize modules by whether they come with the standard distribution
-	standard, nonstandard, unknown, err := getModules()
+	standard, nonstandard, unknown, err := plugins.Modules()
 	if err != nil {
 		// If module info can't be fetched, just print the IDs and exit
 		for _, m := range caddy.Modules() {
@@ -452,15 +453,15 @@ func cmdListModules(fl Flags) (int, error) {
 		output := []jsonModuleInfo{}
 
 		// addToOutput is a helper to convert internal module info to the JSON-serializable struct
-		addToOutput := func(list []moduleInfo, moduleType string) {
+		addToOutput := func(list []plugins.Module, moduleType string) {
 			for _, mi := range list {
 				item := jsonModuleInfo{
-					ModuleName: mi.caddyModuleID,
+					ModuleName: mi.ID,
 					ModuleType: moduleType, // Mapping the type here
 				}
-				if mi.goModule != nil {
-					item.Version = mi.goModule.Version
-					item.PackageURL = mi.goModule.Path
+				if mi.GoModule != nil {
+					item.Version = mi.GoModule.Version
+					item.PackageURL = mi.GoModule.Path
 				}
 				output = append(output, item)
 			}
@@ -482,19 +483,19 @@ func cmdListModules(fl Flags) (int, error) {
 	}
 
 	// Logic for Text output (Fallback)
-	printModuleInfo := func(mi moduleInfo) {
-		fmt.Print(mi.caddyModuleID)
-		if versions && mi.goModule != nil {
-			fmt.Print(" " + mi.goModule.Version)
+	printModuleInfo := func(mi plugins.Module) {
+		fmt.Print(mi.ID)
+		if versions && mi.GoModule != nil {
+			fmt.Print(" " + mi.GoModule.Version)
 		}
-		if packages && mi.goModule != nil {
-			fmt.Print(" " + mi.goModule.Path)
-			if mi.goModule.Replace != nil {
-				fmt.Print(" => " + mi.goModule.Replace.Path)
+		if packages && mi.GoModule != nil {
+			fmt.Print(" " + mi.GoModule.Path)
+			if mi.GoModule.Replace != nil {
+				fmt.Print(" => " + mi.GoModule.Replace.Path)
 			}
 		}
-		if mi.err != nil {
-			fmt.Printf(" [%v]", mi.err)
+		if mi.Err != nil {
+			fmt.Printf(" [%v]", mi.Err)
 		}
 		fmt.Println()
 	}
@@ -1102,10 +1103,4 @@ func configFileWithRespectToDefault(logger *zap.Logger, configFile string) (stri
 
 	// default config file does not exist or is irrelevant
 	return configFile, nil
-}
-
-type moduleInfo struct {
-	caddyModuleID string
-	goModule      *debug.Module
-	err           error
 }
