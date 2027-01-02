@@ -1,7 +1,13 @@
 package acmeserver
 
 import (
+	"bufio"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +18,9 @@ import (
 	bolterrors "go.etcd.io/bbolt/errors"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/caddyserver/caddy/v2"
+	_ "github.com/caddyserver/caddy/v2/modules/filestorage"
 )
 
 func TestHandler_warnIfPolicyAllowsAll(t *testing.T) {
@@ -135,5 +144,87 @@ func TestHandler_openDatabaseLocked(t *testing.T) {
 	}
 	if _, err := databasePool.Delete(key); err != nil {
 		t.Errorf("cleaning up database pool: %v", err)
+	}
+}
+
+func TestDatabaseStaysOpenForRequests(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	load := func(handler string) error {
+		return caddy.Load(fmt.Appendf(nil, `{
+			"admin": {"disabled": true},
+			"storage": {"module": "file_system", "root": %q},
+			"apps": {
+				"http": {"servers": {"srv": {
+					"listen": [%q],
+					"automatic_https": {"disable": true},
+					"routes": [{"handle": [%s]}]
+				}}},
+				"pki": {"certificate_authorities": {"local": {"install_trust": false}}}
+			}
+		}`, dataDir, addr, handler), true)
+	}
+	if err := load(`{"handler": "acme_server"}`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = caddy.Stop() })
+
+	// a config that fails to load must not close the database of the current one
+	if err := load(`{"handler": "acme_server", "lifetime": "99999h"}`); err == nil {
+		t.Fatal("expected an error because of the lifetime")
+	}
+	resp, err := http.Head("http://" + addr + "/acme/local/new-nonce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("after a failed reload: got status %d, want 200", resp.StatusCode)
+	}
+
+	// neither must a reload without the ACME server, as long as it has requests
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg": "ES256", "nonce": "unknown", "kid": "x", "url": "x"}`))
+	body := fmt.Sprintf(`{"protected": %q, "payload": "", "signature": "AA"}`, header)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(conn, "POST /acme/local/new-account HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n"+
+		"Content-Type: application/jose+json\r\nContent-Length: %d\r\n\r\n", len(body))
+	rd := bufio.NewReader(conn)
+	if line, err := rd.ReadString('\n'); err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatalf("handler did not read the body: %q (error: %v)", line, err)
+	}
+	_, _ = rd.ReadString('\n')
+	if err := load(`{"handler": "static_response"}`); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, body)
+	resp, err = http.ReadResponse(rd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(got), "badNonce") {
+		t.Errorf("during a reload: got status %d and %s, want 400 and badNonce", resp.StatusCode, got)
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, open := databasePool.References("local"); !open {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("database is still open after the last request")
+		}
 	}
 }

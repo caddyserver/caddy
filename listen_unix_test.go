@@ -25,8 +25,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestAbstractUnixSocketsDoNotUnlinkFilesystemPaths(t *testing.T) {
@@ -404,5 +407,152 @@ func TestUnixConnConcurrentCloseAndRelisten(t *testing.T) {
 		}
 
 		_ = newPc.Close()
+	}
+}
+
+func TestListenTCPSharesSocket(t *testing.T) {
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint(probe.Addr().(*net.TCPAddr).Port)
+	_ = probe.Close()
+
+	addr := NetworkAddress{Network: "tcp", Host: "127.0.0.1", StartPort: port, EndPort: port}
+	listen := func(config net.ListenConfig) net.Listener {
+		t.Helper()
+		ln, err := addr.Listen(context.Background(), 0, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ln.(net.Listener)
+	}
+	dial := func() net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", addr.JoinHostPort(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	// returns SO_KEEPALIVE and TCP_KEEPINTVL of the next connection
+	acceptKeepAlive := func(ln net.Listener) (enabled, interval int) {
+		t.Helper()
+		conn, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		raw, err := conn.(syscall.Conn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = raw.Control(func(fd uintptr) {
+			enabled, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_KEEPALIVE)
+			interval = 7
+			if runtime.GOOS == "linux" {
+				interval, _ = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, 5) // TCP_KEEPINTVL isn't defined everywhere
+			}
+		})
+		return enabled, interval
+	}
+
+	// connections which are waiting must survive when the old listener is closed
+	old := listen(net.ListenConfig{KeepAlive: -1})
+	dial()
+	if enabled, _ := acceptKeepAlive(old); enabled != 0 {
+		t.Error("keep-alive is not disabled")
+	}
+	for range 10 {
+		dial()
+	}
+	shared := listen(net.ListenConfig{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Interval: 7 * time.Second}})
+	_ = old.Close()
+	for range 10 {
+		if enabled, interval := acceptKeepAlive(shared); enabled == 0 || interval != 7 {
+			t.Fatalf("keep-alive: enabled %d, interval %d; want 1, 7", enabled, interval)
+		}
+	}
+
+	// listeners with their own socket options need their own socket
+	controlled := false
+	own := listen(net.ListenConfig{Control: func(string, string, syscall.RawConn) error {
+		controlled = true
+		return nil
+	}})
+	if !controlled {
+		t.Error("custom options were not applied")
+	}
+
+	// the shared socket must not stay open because of that one,
+	// since nobody would accept its connections
+	_ = shared.Close()
+	for range 20 {
+		dial()
+		if _, err := own.Accept(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared = listen(net.ListenConfig{})
+	_ = own.Close()
+
+	disabled := listen(net.ListenConfig{KeepAlive: -1})
+	_ = shared.Close()
+	dial()
+	if enabled, _ := acceptKeepAlive(disabled); enabled != 0 {
+		t.Error("keep-alive is not disabled for a shared socket")
+	}
+
+	// the socket must be closed along with its last listener
+	_ = disabled.Close()
+	if usage := ListenerUsage("tcp", addr.JoinHostPort(0)); usage != 0 {
+		t.Errorf("listener is still used %d times", usage)
+	}
+	if conn, err := net.Dial("tcp", addr.JoinHostPort(0)); err == nil {
+		conn.Close()
+		t.Error("port is still open")
+	}
+}
+
+func TestCanShareTCPSocket(t *testing.T) {
+	enabled := net.ListenConfig{KeepAliveConfig: net.KeepAliveConfig{Enable: true}}
+	control := func(string, string, syscall.RawConn) error { return nil }
+	for i, tc := range []struct {
+		network, address string
+		config           net.ListenConfig
+		want             bool
+	}{
+		{"tcp", ":443", enabled, true},
+		{"tcp4", "192.0.2.1:443", enabled, true},
+		{"tcp", "[2001:db8::1]:443", enabled, true},
+		{"tcp", "127.0.0.1:443", net.ListenConfig{KeepAlive: -1}, true},
+		{"tcp", "127.0.0.1:0", enabled, false},
+		{"tcp", "example.com:443", enabled, false},
+		{"tcp", "[fe80::1%eth0]:443", enabled, false},
+		{"udp", "127.0.0.1:443", enabled, false},
+		{"tcp", ":443", net.ListenConfig{Control: control}, false},
+		{"tcp", ":443", net.ListenConfig{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: -1}}, false},
+	} {
+		if got := canShareTCPSocket(tc.network, tc.address, tc.config); got != tc.want {
+			t.Errorf("Test %d: got %t, want %t", i, got, tc.want)
+		}
+	}
+}
+
+// Otherwise, listeners that use the same socket could get stuck in Accept.
+func TestDupSocketStaysNonBlocking(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	file, err := dupSocket(ln.(syscall.Conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0); err != nil || flags&unix.O_NONBLOCK == 0 {
+		t.Errorf("socket is blocking (flags %#x, error: %v)", flags, err)
 	}
 }

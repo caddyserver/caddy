@@ -112,6 +112,8 @@ type Handler struct {
 	acmeClient    acme.Client
 	acmeLinker    acme.Linker
 	acmeEndpoints http.Handler
+
+	closeInCleanup bool // whether Cleanup has to close the database
 }
 
 // CaddyModule returns the Caddy module information.
@@ -165,6 +167,12 @@ func (ash *Handler) Provision(ctx caddy.Context) error {
 	database, err := ash.openDatabase()
 	if err != nil {
 		return err
+	}
+	if server, ok := ctx.Value(caddyhttp.ServerCtxKey).(*caddyhttp.Server); ok {
+		// active requests still need the database after Cleanup
+		server.RegisterOnStop(func(context.Context) error { return ash.closeDatabase() })
+	} else {
+		ash.closeInCleanup = true
 	}
 
 	authorityConfig := caddypki.AuthorityConfig{
@@ -259,8 +267,17 @@ func (ash Handler) getDatabaseKey() string {
 	return keyCleaner.ReplaceAllLiteralString(key, "")
 }
 
-// Cleanup implements caddy.CleanerUpper and closes any idle databases.
+// Cleanup implements caddy.CleanerUpper and closes the
+// database if that isn't done when the server has stopped.
 func (ash Handler) Cleanup() error {
+	if !ash.closeInCleanup {
+		return nil
+	}
+	return ash.closeDatabase()
+}
+
+// closeDatabase closes the database if no other handler uses it.
+func (ash Handler) closeDatabase() error {
 	key := ash.getDatabaseKey()
 	deleted, err := databasePool.Delete(key)
 	if deleted {

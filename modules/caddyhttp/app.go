@@ -23,6 +23,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -518,6 +519,13 @@ func (app *App) Start() error {
 		// this TLS config is used by the std lib to choose the actual TLS config for connections
 		// by looking through the connection policies to find the first one that matches
 		tlsCfg := srv.TLSConnPolicies.TLSConfig(app.ctx)
+		srv.RegisterConnState(srv.trackNewConns)
+		srv.RegisterConnContext(func(ctx context.Context, conn net.Conn) context.Context {
+			if !reflect.ValueOf(conn).Comparable() {
+				return ctx
+			}
+			return context.WithValue(ctx, newConnCtxKey{}, conn)
+		})
 		srv.configureServer(srv.server)
 
 		for lnIndex, lnAddr := range srv.Listen {
@@ -551,6 +559,8 @@ func (app *App) Start() error {
 				if h1ok || h2ok && useTLS || h2cok {
 					// create the listener for this socket
 					lnAny, err := listenAddr.Listen(app.ctx, portOffset, net.ListenConfig{
+						// only turned off if this is negative, too
+						KeepAlive: min(0, time.Duration(srv.KeepAliveInterval)),
 						KeepAliveConfig: net.KeepAliveConfig{
 							Enable:   srv.KeepAliveInterval >= 0,
 							Interval: time.Duration(srv.KeepAliveInterval),
@@ -607,10 +617,14 @@ func (app *App) Start() error {
 						zap.Bool("tls", useTLS),
 						zap.Bool("http3", srv.h3server != nil))
 
+					// stopServer closes it before the HTTP server does
+					ln = onceCloseListener{ln, sync.OnceValue(ln.Close)}
 					srv.listeners = append(srv.listeners, ln)
 
-					//nolint:errcheck
-					go srv.server.Serve(ln)
+					srv.acceptLoops.Go(func() {
+						//nolint:errcheck
+						srv.server.Serve(ln)
+					})
 				}
 
 				if h2ok && !useTLS {
@@ -772,12 +786,19 @@ func (app *App) stop(exiting bool) error {
 	// these will run in goroutines
 	stopServer := func(server *Server) {
 		defer finishedShutdown.Done()
-		startedShutdown.Done()
 
 		// possible if server failed to Start
 		if server.server == nil {
+			startedShutdown.Done()
 			return
 		}
+
+		// Shutdown closes connections without an answer if their first
+		// request arrives after it was called, so call it only once all
+		// the connections that we have accepted have sent a request
+		server.stopAccepting(ctx)
+		startedShutdown.Done()
+		server.waitForNewConns(ctx)
 
 		if err := server.server.Shutdown(ctx); err != nil {
 			if cause := context.Cause(ctx); cause != nil && errors.Is(err, context.DeadlineExceeded) {
@@ -861,6 +882,7 @@ func (app *App) stop(exiting bool) error {
 	pendingServerShutdowns.Store(shutdownDone, struct{}{})
 	go func() {
 		finishedShutdown.Wait()
+		app.afterShutdown(exiting)
 		close(shutdownDone)
 		pendingServerShutdowns.Delete(shutdownDone)
 	}()
@@ -877,7 +899,7 @@ func (app *App) stop(exiting bool) error {
 	// reloads with long grace periods for a sustained length of time
 	// may deplete resources)
 	if exiting {
-		finishedShutdown.Wait()
+		<-shutdownDone
 
 		// Responses from earlier configurations must finish before the process exits.
 		pendingServerShutdowns.Range(func(done, _ any) bool {
@@ -891,15 +913,6 @@ func (app *App) stop(exiting bool) error {
 		})
 	}
 
-	// run stop callbacks now that the server shutdowns are complete
-	for name, s := range app.Servers {
-		for _, stopHook := range s.onStopFuncs {
-			if err := stopHook(ctx); err != nil {
-				app.logger.Error("server stop hook", zap.String("server", name), zap.Error(err))
-			}
-		}
-	}
-
 	// flush and shut down the OTLP metrics exporter (if configured) so any
 	// last data point reaches the collector before the process exits
 	if err := app.Metrics.shutdown(ctx); err != nil {
@@ -908,6 +921,34 @@ func (app *App) stop(exiting bool) error {
 
 	app.stopped = true
 	return nil
+}
+
+// afterShutdown runs the stop hooks once the servers are done with all requests.
+func (app *App) afterShutdown(exiting bool) {
+	// the servers don't wait for handlers of upgraded connections, or those that
+	// are still running after the grace period; when exiting, there's no point in
+	// waiting, and upgraded connections may only be closed after this app has stopped
+	for _, s := range app.Servers {
+		for s.activeRequests.Load() > 0 && !exiting && !caddy.Exiting() {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	ctx := context.Background()
+	if app.GracePeriod > 0 {
+		// the one for requests may have ended already, so they get their own
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(app.GracePeriod))
+		defer cancel()
+	}
+
+	for name, s := range app.Servers {
+		for _, stopHook := range s.onStopFuncs {
+			if err := stopHook(ctx); err != nil {
+				app.logger.Error("server stop hook", zap.String("server", name), zap.Error(err))
+			}
+		}
+	}
 }
 
 // Cleanup will close remaining listeners if they still remain
@@ -956,6 +997,14 @@ const (
 	defaultReadIdleTimeout  = caddy.Duration(time.Minute)
 	defaultWriteIdleTimeout = caddy.Duration(time.Minute)
 )
+
+// onceCloseListener is a listener that can be closed more than once.
+type onceCloseListener struct {
+	net.Listener
+	close func() error
+}
+
+func (l onceCloseListener) Close() error { return l.close() }
 
 // Reloads outlive their app, so termination must track shutdowns across configurations.
 var pendingServerShutdowns sync.Map

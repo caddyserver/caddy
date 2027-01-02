@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -451,6 +452,12 @@ type Server struct {
 	connContextFuncs []func(ctx context.Context, c net.Conn) context.Context
 	onShutdownFuncs  []func()
 	onStopFuncs      []func(context.Context) error // TODO: Experimental (Nov. 2023)
+
+	acceptLoops sync.WaitGroup
+	newConns    sync.Map // when connections without a request so far were accepted (net.Conn -> time.Time)
+	stopping    atomic.Bool
+
+	activeRequests atomic.Int64
 }
 
 // aliasPrefixRule pairs a canonical allowed prefix (underscore- or
@@ -600,6 +607,15 @@ var (
 
 // ServeHTTP is the entry point for all HTTP requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.activeRequests.Add(1)
+	defer s.activeRequests.Add(-1)
+	s.newConns.Delete(r.Context().Value(newConnCtxKey{}))
+	if r.ProtoMajor == 2 && s.stopping.Load() {
+		// net/http sends a GOAWAY frame for this, so that
+		// the client's next request uses the new config
+		w.Header().Set("Connection", "close")
+		w = goAwayWriter{&ResponseWriterWrapper{ResponseWriter: w}}
+	}
 	start := time.Now()
 
 	// Opaque URIs have no routable path but can override the serialized target
@@ -1364,10 +1380,88 @@ func (s *Server) RegisterOnShutdown(f func()) {
 }
 
 // RegisterOnStop registers f to be invoked after the server has shut down completely.
+// Then, no more requests use the config. So handlers can release resources here which
+// active requests still need, since Cleanup is called right away when the config changes.
+// Unless the process is exiting, f runs in the background, even for [caddy.Stop].
+// The server is in the context of Provision, with ServerCtxKey.
 //
 // EXPERIMENTAL: Subject to change or removal.
 func (s *Server) RegisterOnStop(f func(context.Context) error) {
 	s.onStopFuncs = append(s.onStopFuncs, f)
+}
+
+// newConnCtxKey is the context key for the connection in s.newConns.
+type newConnCtxKey struct{}
+
+// goAwayWriter removes the Connection header from informational responses. net/http
+// only does so for final ones, but HTTP/2 clients must reject responses that have it.
+type goAwayWriter struct{ *ResponseWriterWrapper }
+
+func (w goAwayWriter) WriteHeader(status int) {
+	if status < 200 {
+		w.Header().Del("Connection")
+		defer w.Header().Set("Connection", "close")
+	}
+	w.ResponseWriterWrapper.WriteHeader(status)
+}
+
+// trackNewConns keeps track of connections that are waiting for their first
+// request. ServeHTTP removes them as well.
+func (s *Server) trackNewConns(conn net.Conn, state http.ConnState) {
+	if !reflect.ValueOf(conn).Comparable() {
+		return // a plugin's type that can't be a map key
+	}
+	switch state {
+	case http.StateNew:
+		s.newConns.Store(conn, time.Now())
+	case http.StateHijacked, http.StateClosed:
+		s.newConns.Delete(conn)
+	case http.StateActive, http.StateIdle:
+		// ServeHTTP is more precise
+	}
+}
+
+// stopAccepting closes the listeners for HTTP/1 and HTTP/2, and
+// waits until no more connections are accepted.
+func (s *Server) stopAccepting(ctx context.Context) {
+	for _, ln := range s.listeners {
+		_ = ln.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.acceptLoops.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(time.Second): // some listeners don't stop right away
+	}
+}
+
+// waitForNewConns waits until all connections have sent their first request, or were
+// accepted 5 seconds ago, since clients may open connections without using them.
+func (s *Server) waitForNewConns(ctx context.Context) {
+	// established connections should use the new config;
+	// for HTTP/2, ServeHTTP has to take care of that
+	s.stopping.Store(true)
+	s.server.SetKeepAlivesEnabled(false)
+
+	for {
+		waiting := false
+		s.newConns.Range(func(_, accepted any) bool {
+			waiting = time.Since(accepted.(time.Time)) < 5*time.Second
+			return !waiting
+		})
+		if !waiting {
+			return
+		}
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // HTTPErrorConfig determines how to handle errors
