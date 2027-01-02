@@ -395,6 +395,7 @@ type Server struct {
 	listenerWrappers    []caddy.ListenerWrapper
 	packetConnWrappers  []caddy.PacketConnWrapper
 	listeners           []net.Listener
+	unservedListeners   []net.Listener       // bound, but the server is not accepting from them yet
 	quicListeners       []http3.QUICListener // http3 now leave the quic.Listener management to us
 
 	tlsApp       *caddytls.TLS
