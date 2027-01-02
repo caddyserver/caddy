@@ -291,6 +291,8 @@ func (lec *LogEncoderConfig) ZapcoreEncoderConfig() zapcore.EncoderConfig {
 		levelFormatter = zapcore.CapitalLevelEncoder
 	case "color":
 		levelFormatter = zapcore.CapitalColorLevelEncoder
+	default:
+		levelFormatter = zapcore.LowercaseLevelEncoder
 	}
 	cfg.EncodeLevel = levelFormatter
 
