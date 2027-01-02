@@ -156,7 +156,8 @@ jobs:
 
   spec-test:
     name: test (Hurl specs)
-    runs-on: ubuntu-latest
+    # Hurl needs libxml2.so.2, which newer versions of Ubuntu don't have
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -202,7 +203,7 @@ jobs:
 
     - name: Print Caddy's log
       if: failure()
-      run: cat caddy.log
+      run: cat caddy.log || true
 
   s390x-test:
     name: test (s390x on IBM Z)
