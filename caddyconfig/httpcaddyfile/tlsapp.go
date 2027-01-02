@@ -422,8 +422,14 @@ func (st ServerType) buildTLSApp(
 	if !slices.Contains(autoHTTPS, "off") && !slices.Contains(autoHTTPS, "disable_certs") {
 		for h := range httpsHostsSharedWithHostlessKey {
 			al = append(al, h)
-			if !certmagic.SubjectQualifiesForPublicCert(h) {
+			if certmagic.SubjectQualifiesForPublicCert(h) {
+				continue
+			}
+			// if its site block has a policy for it already, a second one would be ambiguous
+			if ap := automationPolicyForSubject(tlsApp.Automation, h); ap == nil {
 				internalAP.SubjectsRaw = append(internalAP.SubjectsRaw, h)
+			} else if len(ap.Issuers) == 0 {
+				ap.IssuersRaw = internalAP.IssuersRaw
 			}
 		}
 	}
@@ -452,7 +458,7 @@ func (st ServerType) buildTLSApp(
 			// adapting would fail outright. The name still belongs in the
 			// automate loader, since a site block served only over HTTP does
 			// not get its certificate managed by auto-HTTPS.
-			if automationPolicyExistsForSubject(tlsApp.Automation, name) {
+			if automationPolicyForSubject(tlsApp.Automation, name) != nil {
 				continue
 			}
 			if certmagic.SubjectQualifiesForPublicCert(name) {
@@ -951,17 +957,19 @@ func appendUniqueStrings(existing []string, additions ...string) []string {
 	return existing
 }
 
-// automationPolicyExistsForSubject reports whether some automation policy
-// already names subject. Subjects are compared exactly, which is the same
-// comparison the adapter uses to reject overlapping policies; a catch-all
-// policy names no subjects and so never matches.
-func automationPolicyExistsForSubject(automation *caddytls.AutomationConfig, subject string) bool {
-	if automation == nil {
-		return false
+// automationPolicyForSubject returns the automation policy that names
+// subject, if any. It is an exact match on purpose, the same comparison the
+// adapter uses to reject overlapping policies; a catch-all policy names no
+// subjects and so never matches.
+func automationPolicyForSubject(automation *caddytls.AutomationConfig, subject string) *caddytls.AutomationPolicy {
+	if automation != nil {
+		for _, ap := range automation.Policies {
+			if slices.Contains(ap.SubjectsRaw, subject) {
+				return ap
+			}
+		}
 	}
-	return slices.ContainsFunc(automation.Policies, func(ap *caddytls.AutomationPolicy) bool {
-		return slices.Contains(ap.SubjectsRaw, subject)
-	})
+	return nil
 }
 
 // automationPolicyCoversName reports whether some automation policy with

@@ -160,3 +160,23 @@ func TestConsolidateAutomationPoliciesKeepsShadowed(t *testing.T) {
 		t.Errorf("expected the policy for foo.example.com first, got %d policies, the first one for %v", len(aps), aps[0].SubjectsRaw)
 	}
 }
+
+func TestLocalNameWithCatchAll(t *testing.T) {
+	for i, tc := range []struct {
+		block, want string
+	}{
+		{block: "respond ok", want: `[{"subjects":["localhost"],"issuers":[{"module":"internal"}]}]`},
+		{block: "tls {\n key_type p384\n}", want: `[{"subjects":["localhost"],"issuers":[{"module":"internal"}],"key_type":"p384"}]`},
+		{block: "tls {\n ca https://ca.internal/directory\n}", want: `[{"subjects":["localhost"],"issuers":[{"ca":"https://ca.internal/directory","module":"acme"}]}]`},
+	} {
+		input := "localhost, :443 {\n" + tc.block + "\n}\n"
+		result, _, err := caddyfile.Adapter{ServerType: ServerType{}}.Adapt([]byte(input), nil)
+		if err != nil {
+			t.Errorf("Test %d: adapting Caddyfile: %v", i, err)
+			continue
+		}
+		if !strings.Contains(string(result), `"policies":`+tc.want) {
+			t.Errorf("Test %d: expected the policies %s, got %s", i, tc.want, result)
+		}
+	}
+}
