@@ -1,8 +1,7 @@
-# Specificity ordering places "foo.example.com, e.com" before "*.example.com"
-# despite the wildcard policy having more subjects (issue #8300). The two acme
-# policies then sit adjacent ahead of the wildcard policy and merge without
-# violating precedence. force_automate makes foo.example.com get its own
-# certificate.
+# The *.example.com policy has more subjects than the foo.example.com policy,
+# but must still come after it, so that the wildcard does not cover
+# foo.example.com and change its issuer (see issue #8300).
+# force_automate makes foo.example.com get its own certificate.
 a.example.com, b.example.com, c.example.com {
 	tls {
 		issuer acme
@@ -89,11 +88,11 @@ foo.example.com, e.com {
 				"policies": [
 					{
 						"subjects": [
-							"e.com",
-							"foo.example.com",
 							"a.example.com",
 							"b.example.com",
-							"c.example.com"
+							"c.example.com",
+							"e.com",
+							"foo.example.com"
 						],
 						"issuers": [
 							{
