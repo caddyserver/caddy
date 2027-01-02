@@ -53,7 +53,7 @@ func TestWebTransport_EchoHandlerBidi(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	caddytest.NewTester(t).InitServer(wtJSON(`"srv0": `+wtH3Server(":9443", `{"handler": "webtransport"}`)), "json")
+	newWTTester(t).InitServer(wtJSON(`"srv0": `+wtH3Server(":9443", `{"handler": "webtransport"}`)), "json")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -74,7 +74,7 @@ func TestWebTransport_ReverseProxyEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	caddytest.NewTester(t).InitServer(wtJSON(
+	newWTTester(t).InitServer(wtJSON(
 		`"proxy": `+wtH3Server(":9443", wtReverseProxyHandler(`"upstreams": [{"dial": "127.0.0.1:9444"}]`))+
 			`, "upstream": `+wtH3Server(":9444", `{"handler": "webtransport"}`),
 	), "json")
@@ -314,7 +314,7 @@ func TestWebTransport_ReverseProxyAccessLogStatus(t *testing.T) {
   }
 }`, logFile, wtReverseProxyHandler(fmt.Sprintf(`"upstreams": [{"dial": "127.0.0.1:%d"}]`, upstreamAddr.Port)))
 
-	caddytest.NewTester(t).InitServer(cfg, "json")
+	newWTTester(t).InitServer(cfg, "json")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -683,7 +683,7 @@ func TestWebTransport_EternalGraceKeepsActiveSession(t *testing.T) {
 	})
 	t.Cleanup(stopUpstream)
 
-	tester := caddytest.NewTester(t)
+	tester := newWTTester(t)
 	tester.InitServer(wtJSONEternalGrace(`"proxy": `+wtH3Server(":9443",
 		wtReverseProxyHandler(fmt.Sprintf(`"upstreams": [{"dial": "127.0.0.1:%d"}]`, upstreamAddr.Port)))), "json")
 
@@ -725,7 +725,7 @@ func TestWebTransport_GracePeriodClosesSession(t *testing.T) {
 	t.Cleanup(stopUpstream)
 
 	grace := time.Second
-	tester := caddytest.NewTester(t)
+	tester := newWTTester(t)
 	tester.InitServer(wtJSONWithHTTPPrefix(
 		`"proxy": `+wtH3Server(":9443",
 			wtReverseProxyHandler(fmt.Sprintf(`"upstreams": [{"dial": "127.0.0.1:%d"}]`, upstreamAddr.Port))),
@@ -792,7 +792,7 @@ func TestWebTransport_ShutdownDrainsPlainHTTP3(t *testing.T) {
 		wtReverseProxyHandler(fmt.Sprintf(`"upstreams": [{"dial": "127.0.0.1:%d"}]`, wtUpstream.Port)))
 
 	grace := 2 * time.Second
-	tester := caddytest.NewTester(t)
+	tester := newWTTester(t)
 	tester.InitServer(wtJSONWithHTTPPrefix(
 		`"proxy": `+wtH3ServerRoutes(":9443", routes),
 		fmt.Sprintf(`"grace_period": %d,`, grace.Nanoseconds()),
@@ -910,7 +910,7 @@ func TestWebTransport_IdleHTTP3DoesNotPinConfig(t *testing.T) {
 		t.Skip()
 	}
 
-	tester := caddytest.NewTester(t)
+	tester := newWTTester(t)
 	tester.InitServer(wtJSONEternalGrace(`"proxy": `+wtH3Server(":9443",
 		`{"handler":"static_response","body":"ok"}`)), "json")
 
@@ -966,7 +966,7 @@ func TestWebTransport_FallbackRequestSurvivesReload(t *testing.T) {
 
 	grace := 3 * time.Second
 	graceJSON := fmt.Sprintf(`"grace_period": %d,`, grace.Nanoseconds())
-	tester := caddytest.NewTester(t)
+	tester := newWTTester(t)
 	tester.InitServer(wtJSONWithHTTPPrefix(
 		`"proxy": `+h3ServerNoWebTransport(":9443", `{"handler":"static_response","body":"plain"}`),
 		graceJSON,
@@ -1072,9 +1072,20 @@ func wtH3ServerRoutes(listen, routesJSON string) string {
 }`, listen, routesJSON)
 }
 
+// newWTTester returns a tester for a config that enables WebTransport. It stops
+// the servers of the previous test first: a reused QUIC listener keeps the
+// options it was created with, so it might not support WebTransport.
+func newWTTester(t *testing.T) *caddytest.Tester {
+	t.Helper()
+	tester := caddytest.NewTester(t)
+	tester.InitServer(`{"admin": {"listen": "localhost:2999"}}`, "json")
+	waitForUDPPortFree(t, 9443)
+	return tester
+}
+
 func startWTProxy(t *testing.T, handlerJSON string) {
 	t.Helper()
-	caddytest.NewTester(t).InitServer(wtJSON(`"proxy": `+wtH3Server(":9443", handlerJSON)), "json")
+	newWTTester(t).InitServer(wtJSON(`"proxy": `+wtH3Server(":9443", handlerJSON)), "json")
 }
 
 func wtJSON(serversJSON string) string {
