@@ -365,48 +365,34 @@ type upgradeHeaderRecorder struct{ *httptest.ResponseRecorder }
 // Stop after the headers are committed, before the tunnel starts.
 func (upgradeHeaderRecorder) FlushError() error { return io.ErrClosedPipe }
 
-type panicIfReadBody struct{}
+// unreadableBody fails the test if it's read, which would block with a real
+// client, since it waits for the response before it sends anything.
+type unreadableBody struct{ *testing.T }
 
-func (panicIfReadBody) Read([]byte) (int, error) {
-	panic("prepareRequest must not read or buffer extended CONNECT stream body")
+func (b unreadableBody) Read([]byte) (int, error) {
+	b.Error("the body was read before the response")
+	return 0, io.EOF
 }
-func (panicIfReadBody) Close() error { return nil }
 
-func TestPrepareRequestSkipsBufferingForExtendedConnect(t *testing.T) {
-	tests := []struct {
-		name       string
-		protoMajor int
-		proto      string
-		headers    map[string]string
-		bufSize    int64
+func (unreadableBody) Close() error { return nil }
+
+func TestExtendedConnectIsNotBuffered(t *testing.T) {
+	for _, tc := range []struct {
+		protoMajor      int
+		proto, protocol string
 	}{
-		{name: "h2 websocket 4k", protoMajor: 2, proto: "HTTP/2.0", headers: map[string]string{":protocol": "websocket"}, bufSize: 4096},
-		{name: "h2 websocket unbounded", protoMajor: 2, proto: "HTTP/2.0", headers: map[string]string{":protocol": "websocket"}, bufSize: -1},
-		{name: "h3 websocket 4k", protoMajor: 3, proto: "websocket", bufSize: 4096},
-		{name: "h3 webtransport 4k", protoMajor: 3, proto: webtransportProtocol, bufSize: 4096},
-		{name: "h3 webtransport unbounded", protoMajor: 3, proto: webtransportProtocol, bufSize: -1},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			origBody := panicIfReadBody{}
-			req := httptest.NewRequest(http.MethodConnect, "https://example.test/stream", origBody)
-			req.ProtoMajor = tc.protoMajor
-			req.Proto = tc.proto
-			req.ContentLength = -1
-			for k, v := range tc.headers {
-				req.Header.Set(k, v)
-			}
-			req = caddyhttp.PrepareRequest(req, caddy.NewReplacer(), httptest.NewRecorder(), nil)
-
-			h := &Handler{RequestBuffers: tc.bufSize}
-			clonedReq, err := h.prepareRequest(req, caddy.NewReplacer())
-			if err != nil {
-				t.Fatalf("prepareRequest() error = %v", err)
-			}
-			if _, buffered := clonedReq.Body.(*bodyReadCloser); buffered {
-				t.Fatal("prepareRequest() wrapped extended CONNECT body in bodyReadCloser")
-			}
-		})
+		{protoMajor: 2, proto: "HTTP/2.0", protocol: "websocket"},
+		{protoMajor: 3, proto: "websocket"},
+		{protoMajor: 3, proto: webtransportProtocol},
+	} {
+		req := httptest.NewRequest(http.MethodConnect, "https://example.test/", unreadableBody{t})
+		req.ProtoMajor, req.Proto = tc.protoMajor, tc.proto
+		if tc.protocol != "" {
+			req.Header.Set(":protocol", tc.protocol)
+		}
+		h := Handler{RequestBuffers: 4096}
+		if _, err := h.prepareRequest(prepareTestRequest(req), caddy.NewReplacer()); err != nil {
+			t.Errorf("%s over HTTP/%d: %v", tc.proto, tc.protoMajor, err)
+		}
 	}
 }

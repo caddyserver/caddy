@@ -1052,9 +1052,8 @@ func (h Handler) prepareRequest(req *http.Request, repl *caddy.Replacer) (*http.
 	// feature if absolutely required, if read timeouts are
 	// set, and if body size is limited
 	//
-	// Never buffer bidirectional extended CONNECT streams (WebSocket /
-	// WebTransport): clients wait for the upgrade response before sending
-	// stream data, so buffering deadlocks the request.
+	// WebSocket and WebTransport streams are never buffered, since the
+	// client waits for the response before it sends anything
 	if h.RequestBuffers != 0 && req.Body != nil && !caddyhttp.IsIncremental(req.Header) &&
 		!isExtendedConnectWebsocket(req) && !isWebTransportExtendedConnect(req) {
 		var readBytes int64
