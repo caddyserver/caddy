@@ -27,6 +27,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/internal/placeholder"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -187,7 +188,18 @@ func (rewr Rewrite) Rewrite(r *http.Request, repl *caddy.Replacer) bool {
 		pathStart, qsStart, fragStart := -1, -1, -1
 		pathEnd, qsEnd := -1, -1
 	loop:
-		for i, ch := range uri {
+		for i := 0; i < len(uri); i++ {
+			ch := uri[i]
+			if ch == '{' && (i == 0 || uri[i-1] != '\\') {
+				_, n, err := placeholder.Parse(uri[i:])
+				if err == nil && n > 0 {
+					if pathStart < 0 && qsStart < 0 {
+						pathStart = i
+					}
+					i += n - 1
+					continue
+				}
+			}
 			switch {
 			case ch == '?' && qsStart < 0:
 				pathEnd, qsStart = i, i+1
@@ -364,9 +376,9 @@ func replacePathPlaceholders(path string, r *http.Request, repl *caddy.Replacer)
 	// Decoded path fields must remain path data, not URI delimiters or a second
 	// layer of percent-encoding. Whole-URI and explicitly escaped placeholders
 	// retain their URI syntax; query components are escaped by buildQueryString.
-	result, _ := repl.ReplaceFunc(path, func(name string, val any) (any, error) {
+	escape := func(name string, val any) any {
 		if name == "http.request.uri.path" {
-			return r.URL.EscapedPath(), nil
+			return r.URL.EscapedPath()
 		}
 		decodedPath := name == "http.request.orig_uri.path" ||
 			strings.HasPrefix(name, "http.request.uri.path.") ||
@@ -377,11 +389,48 @@ func replacePathPlaceholders(path string, r *http.Request, repl *caddy.Replacer)
 			// and their names don't say which value they were captured from
 			strings.HasPrefix(name, "http.regexp.")
 		if decodedPath && !strings.HasSuffix(name, "_escaped") {
-			return escapePathPreservingSlashes(caddy.ToString(val)), nil
+			return escapePathPreservingSlashes(caddy.ToString(val))
 		}
-		return val, nil
+		return val
+	}
+	if strings.Contains(path, ":-") {
+		// Escape path-valued leaves before composing a configured default.
+		// A final callback cannot distinguish those bytes from literal URI
+		// delimiters supplied by the operator in a composite default.
+		local := caddy.NewEmptyReplacer()
+		local.Map(func(key string) (any, bool) {
+			val, found := repl.Get(key)
+			if found || key == "http.request.uri.path" {
+				return escape(key, val), true
+			}
+			return val, false
+		})
+		return local.ReplaceAll(path, "")
+	}
+	result, _ := repl.ReplaceFunc(path, func(name string, val any) (any, error) {
+		return escape(name, val), nil
 	})
 	return result
+}
+
+// queryComponentEnd finds the next configured separator outside references.
+func queryComponentEnd(input string, wroteVal bool) (int, bool) {
+	for i := 0; i < len(input); i++ {
+		if input[i] == '{' && (i == 0 || input[i-1] != '\\') {
+			_, n, err := placeholder.Parse(input[i:])
+			if err == nil && n > 0 {
+				i += n - 1
+				continue
+			}
+		}
+		if input[i] == '&' {
+			return i, true
+		}
+		if input[i] == '=' && wroteVal {
+			return i, false
+		}
+	}
+	return len(input), false
 }
 
 func escapePathPreservingSlashes(path string) string {
@@ -401,22 +450,9 @@ func buildQueryString(qs string, repl *caddy.Replacer) string {
 	wroteVal := true
 
 	for len(qs) > 0 {
-		// determine the end of this component, which will be at
-		// the next equal sign or ampersand, whichever comes first
-		nextEq, nextAmp := strings.Index(qs, "="), strings.Index(qs, "&")
-		if !wroteVal {
-			// we are consuming a value, and '=' only delimits a key from
-			// its value; any further '=' bytes are literal data, such as
-			// base64 padding in a signature. only '&' ends a value.
-			nextEq = -1
-		}
-		ampIsNext := nextAmp >= 0 && (nextAmp < nextEq || nextEq < 0)
-		end := len(qs) // assume no delimiter remains...
-		if ampIsNext {
-			end = nextAmp // ...unless ampersand is first...
-		} else if nextEq >= 0 && (nextEq < nextAmp || nextAmp < 0) {
-			end = nextEq // ...or unless equal is first.
-		}
+		// Delimiters in configured defaults are part of the value, not
+		// separators between query components. Parse before selecting values.
+		end, ampIsNext := queryComponentEnd(qs, wroteVal)
 
 		// consume the component and write the result
 		comp := qs[:end]
