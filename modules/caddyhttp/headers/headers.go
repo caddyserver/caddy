@@ -163,6 +163,9 @@ func (ops *HeaderOps) Provision(_ caddy.Context) error {
 	}
 	for fieldName, replacements := range ops.Replace {
 		for i, r := range replacements {
+			if r.Search == "" && r.SearchRegexp == "" {
+				return fmt.Errorf("replacement %d for header field '%s': the text to search for cannot be empty", i, fieldName)
+			}
 			if r.SearchRegexp == "" {
 				continue
 			}
@@ -325,10 +328,14 @@ func (ops *HeaderOps) ApplyTo(hdr http.Header, repl *caddy.Replacer) {
 			re := r.re
 			if re == nil && r.SearchRegexp != "" {
 				var err error
-				re, err = regexp.Compile(repl.ReplaceKnown(r.SearchRegexp, ""))
+				search = repl.ReplaceKnown(r.SearchRegexp, "")
+				re, err = regexp.Compile(search)
 				if err != nil {
 					continue
 				}
+			}
+			if r.re == nil && search == "" {
+				continue // would match between every character
 			}
 			for hdrFieldName, vals := range hdr {
 				// see issue #4330 for why we don't simply use hdr[fieldName]

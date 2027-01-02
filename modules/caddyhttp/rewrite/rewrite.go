@@ -124,6 +124,11 @@ func (Rewrite) CaddyModule() caddy.ModuleInfo {
 func (rewr *Rewrite) Provision(ctx caddy.Context) error {
 	rewr.logger = ctx.Logger()
 
+	for i, rep := range rewr.URISubstring {
+		if rep.Find == "" {
+			return fmt.Errorf("uri replacement %d: the text to search for cannot be empty", i)
+		}
+	}
 	for i, rep := range rewr.PathRegexp {
 		if rep.Find == "" {
 			return fmt.Errorf("path_regexp find cannot be empty")
@@ -138,7 +143,7 @@ func (rewr *Rewrite) Provision(ctx caddy.Context) error {
 		for _, replacementOp := range rewr.Query.Replace {
 			err := replacementOp.Provision(ctx)
 			if err != nil {
-				return fmt.Errorf("compiling regular expression %s in query rewrite replace operation: %v", replacementOp.SearchRegexp, err)
+				return err
 			}
 		}
 	}
@@ -584,8 +589,9 @@ type substrReplacer struct {
 
 // do performs the substring replacement on r.
 func (rep substrReplacer) do(r *http.Request, repl *caddy.Replacer) {
-	if rep.Find == "" {
-		return
+	find := repl.ReplaceAll(rep.Find, "")
+	if find == "" {
+		return // would match between every character
 	}
 
 	lim := rep.Limit
@@ -593,7 +599,6 @@ func (rep substrReplacer) do(r *http.Request, repl *caddy.Replacer) {
 		lim = -1
 	}
 
-	find := repl.ReplaceAll(rep.Find, "")
 	replace := repl.ReplaceAll(rep.Replace, "")
 
 	mergeSlashes := !strings.Contains(rep.Find, "//")
@@ -708,6 +713,9 @@ type queryOps struct {
 
 // Provision compiles the query replace operation regex.
 func (replacement *queryOpsReplacement) Provision(_ caddy.Context) error {
+	if replacement.Search == "" && replacement.SearchRegexp == "" {
+		return fmt.Errorf("replacement for query field '%s': the text to search for cannot be empty", replacement.Key)
+	}
 	if replacement.SearchRegexp != "" {
 		re, err := regexp.Compile(replacement.SearchRegexp)
 		if err != nil {
@@ -758,6 +766,9 @@ func (q *queryOps) do(r *http.Request, repl *caddy.Replacer) {
 	for _, replaceParam := range q.Replace {
 		key := repl.ReplaceAll(replaceParam.Key, "")
 		search := repl.ReplaceKnown(replaceParam.Search, "")
+		if replaceParam.re == nil && search == "" {
+			continue // would match between every character
+		}
 		replace := repl.ReplaceKnown(replaceParam.Replace, "")
 
 		// replace all query keys...

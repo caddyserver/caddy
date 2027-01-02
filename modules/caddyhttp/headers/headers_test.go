@@ -516,3 +516,30 @@ func TestReplaceDoesNotMutateSharedValues(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceEmptySearch(t *testing.T) {
+	ops := HeaderOps{Replace: map[string][]Replacement{"Foo": {{Replace: "-"}}}}
+	if err := ops.Provision(caddy.Context{}); err == nil {
+		t.Error("expected an error if there is nothing to search for")
+	}
+
+	// placeholders can still be empty during a request
+	repl := caddy.NewReplacer()
+	repl.Set("empty", "")
+	for i, r := range []Replacement{
+		{Search: "{empty}", Replace: "-"},
+		{SearchRegexp: "{empty}", Replace: "-"},
+	} {
+		for _, field := range []string{"Foo", "*"} {
+			ops := HeaderOps{Replace: map[string][]Replacement{field: {r}}}
+			if err := ops.Provision(caddy.Context{}); err != nil {
+				t.Fatal(err)
+			}
+			hdr := http.Header{"Foo": {"abc"}}
+			ops.ApplyTo(hdr, repl)
+			if actual := hdr.Get("Foo"); actual != "abc" {
+				t.Errorf("Test %d: field %s: expected the value to stay the same, got %q", i, field, actual)
+			}
+		}
+	}
+}

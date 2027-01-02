@@ -1152,3 +1152,29 @@ func TestRewriteEscapesRegexpCaptures(t *testing.T) {
 		})
 	}
 }
+
+func TestReplaceEmptySearch(t *testing.T) {
+	for i, rewr := range []Rewrite{
+		{URISubstring: []substrReplacer{{Replace: "-"}}},
+		{Query: &queryOps{Replace: []*queryOpsReplacement{{Key: "q", Replace: "-"}}}},
+	} {
+		if err := rewr.Provision(caddy.Context{}); err == nil {
+			t.Errorf("Test %d: expected an error if there is nothing to search for", i)
+		}
+	}
+
+	// placeholders can still be empty during a request
+	repl := caddy.NewReplacer()
+	repl.Set("empty", "")
+	for i, rewr := range []Rewrite{
+		{URISubstring: []substrReplacer{{Find: "{empty}", Replace: "-"}}},
+		{Query: &queryOps{Replace: []*queryOpsReplacement{{Key: "q", Search: "{empty}", Replace: "-"}}}},
+		{Query: &queryOps{Replace: []*queryOpsReplacement{{Key: "*", Search: "{empty}", Replace: "-"}}}},
+	} {
+		req := newRequest(t, http.MethodGet, "/foo?q=abc")
+		rewr.Rewrite(req, repl)
+		if actual := req.URL.String(); actual != "/foo?q=abc" {
+			t.Errorf("Test %d: expected the URI to stay the same, got %s", i, actual)
+		}
+	}
+}
