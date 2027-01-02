@@ -81,9 +81,11 @@ func (t LoggableTLSConnState) MarshalLogObject(enc zapcore.ObjectEncoder) error 
 	if t.CurveID != 0 {
 		enc.AddUint16("curve", uint16(t.CurveID))
 	}
-	if len(t.PeerCertificates) > 0 {
+	if len(t.PeerCertificates) > 0 && t.PeerCertificates[0] != nil {
 		enc.AddString("client_common_name", t.PeerCertificates[0].Subject.CommonName)
-		enc.AddString("client_serial", t.PeerCertificates[0].SerialNumber.String())
+		if t.PeerCertificates[0].SerialNumber != nil {
+			enc.AddString("client_serial", t.PeerCertificates[0].SerialNumber.String())
+		}
 	}
 	return nil
 }

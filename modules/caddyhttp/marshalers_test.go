@@ -16,6 +16,9 @@ package caddyhttp
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"testing"
 
 	"go.uber.org/zap/zapcore"
@@ -40,5 +43,52 @@ func TestLoggableTLSConnStateCurve(t *testing.T) {
 		if actual := enc.Fields["curve"]; actual != tc.expected {
 			t.Errorf("curve %d: expected %v (%T), got %v (%T)", tc.curve, tc.expected, tc.expected, actual, actual)
 		}
+	}
+}
+
+func TestLoggableTLSConnStatePeerCertificates(t *testing.T) {
+	tests := []struct {
+		name       string
+		certs      []*x509.Certificate
+		wantCN     any
+		wantSerial any
+	}{
+		{
+			name:  "nil peer certificate entry",
+			certs: []*x509.Certificate{nil},
+		},
+		{
+			name: "nil serial number",
+			certs: []*x509.Certificate{
+				{Subject: pkix.Name{CommonName: "client.example"}},
+			},
+			wantCN: "client.example",
+		},
+		{
+			name: "valid certificate",
+			certs: []*x509.Certificate{
+				{
+					Subject:      pkix.Name{CommonName: "client.example"},
+					SerialNumber: big.NewInt(42),
+				},
+			},
+			wantCN:     "client.example",
+			wantSerial: "42",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := zapcore.NewMapObjectEncoder()
+			if err := LoggableTLSConnState(tls.ConnectionState{PeerCertificates: tc.certs}).MarshalLogObject(enc); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := enc.Fields["client_common_name"]; got != tc.wantCN {
+				t.Errorf("client_common_name = %v, want %v", got, tc.wantCN)
+			}
+			if got := enc.Fields["client_serial"]; got != tc.wantSerial {
+				t.Errorf("client_serial = %v, want %v", got, tc.wantSerial)
+			}
+		})
 	}
 }
