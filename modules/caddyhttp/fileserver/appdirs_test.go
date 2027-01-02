@@ -719,18 +719,40 @@ func TestAppDirsLinkChanges(t *testing.T) {
 // The links have to be read again even if they lead nowhere, or else the name would
 // not be known when the directory appears.
 func TestAppDirsDanglingLinkChanges(t *testing.T) {
+	// Windows only creates a directory symlink when the target directory exists
+	// at link creation time; create and remove it so the link is a dangling
+	// directory symlink (as with an unmounted volume) rather than a file symlink.
+	makeDanglingDirLink := func(t *testing.T, base, name, target string, replace bool) {
+		t.Helper()
+		targetPath := testPath(base, strings.TrimPrefix(target, "/"))
+		if err := os.MkdirAll(targetPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if replace {
+			moveTestLink(t, base, name, target)
+		} else {
+			makeTestLink(t, base, name, target)
+		}
+		if err := os.Remove(targetPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for _, dir := range []string{testDataDir, testConfigDir} {
 		t.Run(dir, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				base := newAppDirsTree(t)
 				writeTestFiles(t, base, "vol/pub.txt", "unmounted/secret")
-				makeTestLink(t, base, dir, "/vol/old")
+				makeDanglingDirLink(t, base, dir, "/vol/old", false)
 				fsrv := provisionTestServer(t, &FileServer{Root: testPath(base, "vol")})
 
-				moveTestLink(t, base, dir, "/vol/new")
+				makeDanglingDirLink(t, base, dir, "/vol/new", true)
 				time.Sleep(appDirsMaxAge)
 				expectStatus(t, fsrv, "/pub.txt", http.StatusOK)
 				moveTestDir(t, base, "unmounted", "vol/new")
+				if _, err := os.Stat(testPath(base, dir+"/secret")); err != nil {
+					t.Fatalf("test setup: %v", err)
+				}
 				expectStatus(t, fsrv, "/new/secret", http.StatusNotFound)
 			})
 		})
