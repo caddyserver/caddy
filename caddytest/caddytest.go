@@ -374,6 +374,10 @@ func AssertLoadError(t *testing.T, rawConfig string, configType string, expected
 	tc := NewTester(t)
 
 	err := tc.initServer(rawConfig, configType)
+	if err == nil {
+		t.Errorf("expected error \"%s\" but the config loaded", expectedError)
+		return
+	}
 	if !strings.Contains(err.Error(), expectedError) {
 		t.Errorf("expected error \"%s\" but got \"%s\"", expectedError, err.Error())
 	}

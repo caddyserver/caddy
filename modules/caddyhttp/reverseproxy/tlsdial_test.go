@@ -42,8 +42,9 @@ import (
 
 // testTLSUpstream is an upstream that records the connections to it.
 type testTLSUpstream struct {
-	addr string
-	cert *x509.Certificate
+	addr   string
+	h3Addr string // for HTTP/3
+	cert   *x509.Certificate
 
 	mu          sync.Mutex
 	serverNames []string // of each TLS handshake
@@ -66,11 +67,11 @@ func newTestTLSUpstream(t *testing.T) *testTLSUpstream {
 	}
 	srv.TLS.GetConfigForClient = record
 
-	// HTTP/3 on the same port
-	udp, err := net.ListenPacket("udp", u.addr)
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	u.h3Addr = udp.LocalAddr().String()
 	h3 := &http3.Server{
 		Handler:   srv.Config.Handler,
 		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: srv.TLS.Certificates, GetConfigForClient: record}),
@@ -246,12 +247,16 @@ func TestDynamicServerName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := newTestTLSUpstream(t)
 			h := newDynamicServerNameTransport(t, tc.version, tc.proxy, upstream.cert, proxyCert)
+			addr := upstream.addr
+			if tc.version == "3" {
+				addr = upstream.h3Addr
+			}
 
 			// the certificate of the upstream is valid for both
 			names := []string{"example.com", "www.example.com"}
 			for range 2 {
 				for _, name := range names {
-					req := newDynamicServerNameRequest(t, upstream.addr, name)
+					req := newDynamicServerNameRequest(t, addr, name)
 					resp, err := h.RoundTrip(req)
 					if err != nil {
 						t.Fatal(err)
@@ -264,7 +269,7 @@ func TestDynamicServerName(t *testing.T) {
 					if !strings.HasPrefix(resp.Proto, "HTTP/"+tc.version) {
 						t.Errorf("got %s, want HTTP/%s", resp.Proto, tc.version)
 					}
-					if resp.Request != req || req.URL.Host != upstream.addr {
+					if resp.Request != req || req.URL.Host != addr {
 						t.Errorf("request was changed: %v", req.URL)
 					}
 				}

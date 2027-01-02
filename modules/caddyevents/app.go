@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -28,7 +30,7 @@ import (
 )
 
 func init() {
-	caddy.RegisterModule(App{})
+	caddy.RegisterModule(new(App))
 }
 
 // App implements a global eventing system within Caddy.
@@ -76,12 +78,16 @@ type App struct {
 	// namespaces.
 	Subscriptions []*Subscription `json:"subscriptions,omitempty"`
 
-	// Map of event name to map of module ID/namespace to handlers
-	subscriptions map[string]map[caddy.ModuleID][]Handler
+	// Other apps and health checks may emit events while subscriptions
+	// are still being added, so the map must not be modified in place.
+	subscriptions atomic.Pointer[subscriptionMap]
 
 	logger  *zap.Logger
 	started bool
 }
+
+// subscriptionMap maps event names to module IDs/namespaces to handlers.
+type subscriptionMap map[string]map[caddy.ModuleID][]Handler
 
 // Subscription represents binding of one or more handlers to
 // one or more events.
@@ -110,7 +116,7 @@ type Subscription struct {
 }
 
 // CaddyModule returns the Caddy module information.
-func (App) CaddyModule() caddy.ModuleInfo {
+func (*App) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "events",
 		New: func() caddy.Module { return new(App) },
@@ -120,7 +126,7 @@ func (App) CaddyModule() caddy.ModuleInfo {
 // Provision sets up the app.
 func (app *App) Provision(ctx caddy.Context) error {
 	app.logger = ctx.Logger()
-	app.subscriptions = make(map[string]map[caddy.ModuleID][]Handler)
+	app.subscriptions.Store(new(subscriptionMap))
 
 	for _, sub := range app.Subscriptions {
 		if sub.HandlersRaw == nil {
@@ -177,14 +183,20 @@ func (app *App) Subscribe(s *Subscription) error {
 		s.Modules = []caddy.ModuleID{""}
 	}
 
+	// change a copy, then swap it in
+	subscriptions := make(subscriptionMap)
+	for eventName, modules := range *app.subscriptions.Load() {
+		subscriptions[eventName] = maps.Clone(modules)
+	}
 	for _, eventName := range s.Events {
-		if app.subscriptions[eventName] == nil {
-			app.subscriptions[eventName] = make(map[caddy.ModuleID][]Handler)
+		if subscriptions[eventName] == nil {
+			subscriptions[eventName] = make(map[caddy.ModuleID][]Handler)
 		}
 		for _, originModule := range s.Modules {
-			app.subscriptions[eventName][originModule] = append(app.subscriptions[eventName][originModule], s.Handlers...)
+			subscriptions[eventName][originModule] = append(subscriptions[eventName][originModule], s.Handlers...)
 		}
 	}
+	app.subscriptions.Store(&subscriptions)
 
 	return nil
 }
@@ -205,8 +217,9 @@ func (app *App) On(eventName string, handler Handler) error {
 // before calling Emit can use it to skip that work; it is the same question
 // Emit answers internally, exported so callers do not have to guess.
 func (app *App) ShouldEmit(eventName string) bool {
-	return app.subscriptions[eventName] != nil ||
-		app.subscriptions[""] != nil ||
+	subscriptions := *app.subscriptions.Load()
+	return subscriptions[eventName] != nil ||
+		subscriptions[""] != nil ||
 		app.logger.Core().Enabled(zapcore.DebugLevel)
 }
 
@@ -284,6 +297,8 @@ func (app *App) Emit(ctx caddy.Context, eventName string, data map[string]any) c
 
 	logger.Debug("event")
 
+	subscriptions := *app.subscriptions.Load()
+
 	// invoke handlers bound to the event by name and also all events; this for loop
 	// iterates twice at most: once for the event name, once for "" (all events)
 	for {
@@ -291,11 +306,11 @@ func (app *App) Emit(ctx caddy.Context, eventName string, data map[string]any) c
 
 		// implement propagation up the module tree (i.e. start with "a.b.c" then "a.b" then "a" then "")
 		for {
-			if app.subscriptions[eventName] == nil {
+			if subscriptions[eventName] == nil {
 				break // shortcut if event not bound at all
 			}
 
-			for _, handler := range app.subscriptions[eventName][moduleID] {
+			for _, handler := range subscriptions[eventName][moduleID] {
 				select {
 				case <-ctx.Done():
 					logger.Error("context canceled; event handling stopped")
