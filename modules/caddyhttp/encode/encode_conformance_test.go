@@ -13,7 +13,10 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp/encode"
 )
 
 const conformanceContentType = "text/plain"
@@ -68,6 +71,58 @@ func TestEncodeIfNoneMatch(t *testing.T) {
 						t.Errorf("status = %d, want %d", w.Code, tc.status)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestEncodeIfMatch verifies that the upstream gets its own ETag back when a client
+// updates a resource that it got encoded, so that the update isn't refused.
+func TestEncodeIfMatch(t *testing.T) {
+	encodings := caddy.ModuleMap{}
+	for _, encCase := range standardEncoderCases(t) {
+		encodings[encCase.encoding.AcceptEncoding()] = caddyconfig.JSON(encCase.encoding, nil)
+	}
+	enc := &encode.Encode{EncodingsRaw: encodings, MinLength: 1}
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: t.Context()})
+	defer cancel()
+	if err := enc.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		acceptEncoding string
+		values         []string
+		want           string
+	}{
+		{"same encoding", "gzip", []string{`"response-gzip"`}, `"response"`},
+		{"other encoding", "gzip", []string{`"response-zstd"`}, `"response"`},
+		{"no encoding accepted", "", []string{`"response-zstd"`}, `"response"`},
+		{"list", "gzip", []string{`"a,b-gzip", "response-zstd", "c"`}, `"a,b", "response", "c"`},
+		{"multiple lines", "gzip", []string{`"a-gzip"`, `"response-zstd"`}, `"a", "response"`},
+		{"only the last encoding is ours", "gzip", []string{`"response-gzip-zstd"`}, `"response-gzip"`},
+		{"encoding of the upstream", "gzip", []string{`"response--gzip"`}, `"response--gzip"`},
+		{"encoding inside tag", "gzip", []string{`"response-gzip-2"`}, `"response-gzip-2"`},
+		{"not encoded", "gzip", []string{`"response"`}, `"response"`},
+		{"wildcard", "gzip", []string{`*`}, `*`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/", nil)
+			r.Header.Set("Accept-Encoding", tc.acceptEncoding)
+			r.Header["If-Match"] = tc.values
+			r.Header.Set("If-Range", `"response-gzip"`)
+			next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				if got := r.Header["If-Match"]; !slices.Equal(got, []string{tc.want}) {
+					t.Errorf("If-Match = %q, want %q", got, tc.want)
+				}
+				if got, want := r.Header.Get("If-Range"), `"response-gzip"`; got != want {
+					t.Errorf("If-Range = %s, want %s", got, want)
+				}
+				return nil
+			})
+			if err := enc.ServeHTTP(httptest.NewRecorder(), r, next); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
