@@ -268,16 +268,18 @@ func wrapUnbracedSite(tokens []Token) []Token {
 	}
 
 	openBrace := Token{
-		File: tokens[addrLineEndIdx].File,
-		Line: tokens[addrLineEndIdx].Line,
-		Text: "{",
-		raw:  "{",
+		File:    tokens[addrLineEndIdx].File,
+		Line:    tokens[addrLineEndIdx].Line,
+		endLine: tokens[addrLineEndIdx].Line,
+		Text:    "{",
+		raw:     "{",
 	}
 	closeBrace := Token{
-		File: tokens[len(tokens)-1].File,
-		Line: tokens[len(tokens)-1].Line + fmtNumLineBreaks(tokens[len(tokens)-1]) + 1,
-		Text: "}",
-		raw:  "}",
+		File:    tokens[len(tokens)-1].File,
+		Line:    tokens[len(tokens)-1].endLine + 1,
+		endLine: tokens[len(tokens)-1].endLine + 1,
+		Text:    "}",
+		raw:     "}",
 	}
 
 	wrapped := make([]Token, 0, len(tokens)+2)
@@ -444,22 +446,11 @@ func hasMessyContinuationFraming(raw string) bool {
 	return len(rest) > 0 && rest[0] != '\n' && rest[0] != '\r'
 }
 
-// fmtNumLineBreaks returns how many physical line breaks a token spans, for use
-// in format-mode vertical-spacing decisions. For quoted tokens (double-quote,
-// backtick, and heredoc) it counts the newlines in the verbatim source (Raw)
-// rather than deriving the count from the processed Text. Raw is the exact
-// physical span, so this correctly handles an empty-bodied heredoc ("<<E\nE",
-// which Token.NumLineBreaks over-counts by always adding two) and a quoted token
-// whose Raw carries a leading line-continuation newline (e.g. "\\\n`...`", which
-// Token.NumLineBreaks under-counts); both otherwise place a following token on
-// the wrong line and break idempotency. Unquoted tokens keep Token.NumLineBreaks
-// (their Raw may carry "\"+newline continuation framing whose newline belongs to
-// the token's anchoring Line, not to its span).
+// fmtNumLineBreaks returns how many line breaks lie between the token's Line and
+// the physical line it ends on. This includes the line continuations before it,
+// because the lexer only adds those to Line after the next real line break.
 func fmtNumLineBreaks(t Token) int {
-	if t.wasQuoted != 0 {
-		return strings.Count(t.Raw(), "\n")
-	}
-	return t.NumLineBreaks()
+	return t.endLine - t.Line
 }
 
 // fmtNextOnNewLine mirrors isNextOnNewLine but uses fmtNumLineBreaks so that
@@ -506,6 +497,9 @@ func formatTokens(tokens []Token) []byte {
 	// comment. A structural "{" must never fold onto a line whose last token is
 	// a comment, since "#" runs to end of line and would comment the brace out.
 	prevWasComment := false
+	// lineHasArgs tracks whether the current output line, including its
+	// continuations, has a token that isn't a comment.
+	lineHasArgs := false
 	// prevWasClose tracks whether the last non-whitespace token emitted was a
 	// structural "}". A token that shared the source line with that "}" (other
 	// than another "}" or a trailing comment) must break to its own indented
@@ -590,7 +584,13 @@ func formatTokens(tokens []Token) []byte {
 		case isClose:
 			// A closing brace always goes on its own line, and dedents.
 			if wrote && !atLineStart {
-				breaks = 1
+				if breaks > 0 && tokens[i-1].continued && lineHasArgs {
+					// keep a blank line after a comment ending in a backslash,
+					// or the brace would become an argument of the directive
+					breaks = 2
+				} else {
+					breaks = 1
+				}
 			}
 			if nesting > 0 {
 				nesting--
@@ -640,8 +640,16 @@ func formatTokens(tokens []Token) []byte {
 			foldedOpenAt = i + 1
 		}
 
+		// The token after a comment ending in a backslash is on the same line for
+		// the parser, but there is only a directive to continue if the line has
+		// more than comments.
+		if prevWasComment && tk.continuation && breaks == 0 && !lineHasArgs {
+			breaks = 1
+		}
+
 		// Emit the vertical spacing.
 		for breaks > 0 {
+			lineHasArgs = false
 			newline()
 			breaks--
 		}
@@ -657,7 +665,10 @@ func formatTokens(tokens []Token) []byte {
 		// indentation) as a prefix, so it is stripped and re-emitted normalized.
 		body := tk.Raw()
 		if tk.continuation && !atLineStart {
-			out.WriteString(" \\\n")
+			if !prevWasComment { // a comment has its own backslash
+				out.WriteString(" \\")
+			}
+			out.WriteByte('\n')
 			for range min(nesting+1, maxIndent) {
 				out.WriteByte('\t')
 			}
@@ -687,6 +698,7 @@ func formatTokens(tokens []Token) []byte {
 		wrote = true
 		atLineStart = false
 		prevWasComment = tk.isComment
+		lineHasArgs = lineHasArgs || !tk.isComment
 		prevWasClose = isClose
 
 		// Structural bookkeeping after emitting. Vertical spacing after a
