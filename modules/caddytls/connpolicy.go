@@ -270,7 +270,8 @@ type ConnectionPolicy struct {
 	ClientAuthentication *ClientAuthentication `json:"client_authentication,omitempty"`
 
 	// DefaultSNI becomes the ServerName in a ClientHello if there
-	// is no policy configured for the empty SNI value.
+	// is no policy configured for the empty SNI value. Supports
+	// global placeholders, such as `{env.*}`.
 	DefaultSNI string `json:"default_sni,omitempty"`
 
 	// FallbackSNI becomes the ServerName in a ClientHello if
@@ -281,6 +282,7 @@ type ConnectionPolicy struct {
 	// a certificate with the origin's hostname instead, then
 	// you would set this to your origin's hostname. Note that
 	// Caddy must be managing a certificate for this name.
+	// Supports global placeholders, such as `{env.*}`.
 	//
 	// This feature is EXPERIMENTAL and subject to change or removal.
 	FallbackSNI string `json:"fallback_sni,omitempty"`
@@ -326,6 +328,10 @@ func (p *ConnectionPolicy) buildStandardTLSConfig(ctx caddy.Context) error {
 	}
 	tlsApp := tlsAppIface.(*TLS)
 
+	repl := caddy.NewReplacer()
+	defaultSNI := repl.ReplaceAll(p.DefaultSNI, "")
+	fallbackSNI := repl.ReplaceAll(p.FallbackSNI, "")
+
 	// fill in some "easy" default values, but for other values
 	// (such as slices), we should ensure that they start empty
 	// so the user-provided config can fill them in; then we will
@@ -354,8 +360,8 @@ func (p *ConnectionPolicy) buildStandardTLSConfig(ctx caddy.Context) error {
 				// value underlying it is nil (sigh)
 				cfg.CertSelection = p.CertSelection
 			}
-			cfg.DefaultServerName = p.DefaultSNI
-			cfg.FallbackServerName = p.FallbackSNI
+			cfg.DefaultServerName = defaultSNI
+			cfg.FallbackServerName = fallbackSNI
 
 			// TODO: experimental: if a handshake context module is configured, allow it
 			// to modify the context before passing it into CertMagic's GetCertificate
