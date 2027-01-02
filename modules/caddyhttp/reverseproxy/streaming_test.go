@@ -783,7 +783,7 @@ func TestWriteCloseControlSkipsConnectionsWithoutWriteDeadline(t *testing.T) {
 
 func TestExtendedConnectReadWriteCloserSetWriteDeadline(t *testing.T) {
 	rw := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
-	rwc := extendedConnectReadWriteCloser{io.NopCloser(strings.NewReader("")), rw}
+	rwc := extendedConnectReadWriteCloser{io.NopCloser(strings.NewReader("")), rw, new(sync.Mutex)}
 	deadline := time.Now().Add(time.Second)
 	if err := rwc.SetWriteDeadline(deadline); err != nil {
 		t.Fatal(err)
@@ -794,7 +794,7 @@ func TestExtendedConnectReadWriteCloserSetWriteDeadline(t *testing.T) {
 
 	// Writers without deadline support report ErrNotSupported, which
 	// writeCloseControl treats as a reason to skip the close message.
-	plain := extendedConnectReadWriteCloser{io.NopCloser(strings.NewReader("")), httptest.NewRecorder()}
+	plain := extendedConnectReadWriteCloser{io.NopCloser(strings.NewReader("")), httptest.NewRecorder(), new(sync.Mutex)}
 	if err := plain.SetWriteDeadline(deadline); !errors.Is(err, http.ErrNotSupported) {
 		t.Errorf("SetWriteDeadline on a plain recorder = %v, want ErrNotSupported", err)
 	}
@@ -1217,4 +1217,34 @@ type closeRecorder struct {
 func (c closeRecorder) Close() error {
 	*c.events = append(*c.events, "closed "+c.side)
 	return nil
+}
+
+// The close message is sent while the tunnel is still open, but response
+// writers can't be used concurrently, which the race detector would notice.
+func TestExtendedConnectCloseMessageWhileCopying(t *testing.T) {
+	rw := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	rwc := extendedConnectReadWriteCloser{http.NoBody, rw, new(sync.Mutex)}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 1000 {
+			rwc.Write([]byte("data")) //nolint:errcheck
+		}
+	})
+	for range 1000 {
+		if err := writeCloseControl(rwc, false, time.Now()); err != nil {
+			t.Error(err)
+		}
+	}
+	wg.Wait()
+
+	// a write that is still in progress may be blocked, so don't wait for it
+	rwc.writeMu.Lock()
+	written := rw.Body.Len()
+	if err := writeCloseControl(rwc, false, time.Now()); err != nil {
+		t.Error(err)
+	}
+	if rw.Body.Len() != written {
+		t.Error("the close message was sent during another write")
+	}
 }

@@ -44,9 +44,16 @@ import (
 type extendedConnectReadWriteCloser struct {
 	io.ReadCloser
 	http.ResponseWriter
+
+	// The response writer can't be used concurrently, but the close
+	// message is sent while the tunnel may still be copying data.
+	writeMu *sync.Mutex
 }
 
 func (rwc extendedConnectReadWriteCloser) Write(p []byte) (n int, err error) {
+	rwc.writeMu.Lock()
+	defer rwc.writeMu.Unlock()
+
 	n, err = rwc.ResponseWriter.Write(p)
 	if err != nil {
 		return 0, err
@@ -61,8 +68,14 @@ func (rwc extendedConnectReadWriteCloser) Write(p []byte) (n int, err error) {
 }
 
 // SetWriteDeadline bounds writes to the extended CONNECT stream, so a peer
-// that stopped reading cannot block the close message forever.
+// that stopped reading cannot block the close message forever. It fails if a
+// write is still in progress, since that may already be blocked.
 func (rwc extendedConnectReadWriteCloser) SetWriteDeadline(deadline time.Time) error {
+	if !rwc.writeMu.TryLock() {
+		return http.ErrNotSupported
+	}
+	defer rwc.writeMu.Unlock()
+
 	//nolint:bodyclose
 	return http.NewResponseController(rwc.ResponseWriter).SetWriteDeadline(deadline)
 }
@@ -174,7 +187,7 @@ func (h *Handler) handleUpgradeResponse(logger *zap.Logger, rw http.ResponseWrit
 			}
 			return
 		}
-		conn = extendedConnectReadWriteCloser{req.Body, rw}
+		conn = extendedConnectReadWriteCloser{req.Body, rw, new(sync.Mutex)}
 		// bufio is not needed, use minimal buffer
 		brw = bufio.NewReadWriter(bufio.NewReaderSize(conn, 1), bufio.NewWriterSize(conn, 1))
 	} else {
