@@ -85,7 +85,7 @@ func fcgiResponder(t *testing.T, respond func(*streamWriter) error) (string, <-c
 		for rec.fill(conn) == nil && (rec.h.Type != Stdin || rec.h.ContentLength > 0) {
 			_, _ = io.Copy(io.Discard, &rec)
 		}
-		_ = respond(&streamWriter{c: &client{rwc: conn, reqID: 1}, buf: new(bytes.Buffer)})
+		_ = respond(&streamWriter{c: &client{reqID: 1}, out: conn, buf: new(bytes.Buffer)})
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 	return ln.Addr().String(), closed

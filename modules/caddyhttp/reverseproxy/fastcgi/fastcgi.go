@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.uber.org/zap"
@@ -452,11 +453,8 @@ func (t Transport) buildEnv(r *http.Request) (envVars, error) {
 			env["SSL_PROTOCOL"] = v
 		}
 		// and pass the cipher suite in a manner compatible with apache's mod_ssl
-		for _, cs := range caddytls.SupportedCipherSuites() {
-			if cs.ID == r.TLS.CipherSuite {
-				env["SSL_CIPHER"] = cs.Name
-				break
-			}
+		if name, ok := tlsCipherSuiteNames[r.TLS.CipherSuite]; ok {
+			env["SSL_CIPHER"] = name
 		}
 	}
 
@@ -474,9 +472,7 @@ func (t Transport) buildEnv(r *http.Request) (envVars, error) {
 			continue
 		}
 
-		header := strings.ToUpper(field)
-		header = headerNameReplacer.Replace(header)
-		env["HTTP_"+header] = strings.Join(val, ", ")
+		env[headerEnvName(field)] = strings.Join(val, ", ")
 	}
 
 	// Add env variables from config (with support for placeholders in values)
@@ -591,7 +587,24 @@ var tlsProtocolStrings = map[uint16]string{
 	tls.VersionTLS13: "TLSv1.3",
 }
 
-var headerNameReplacer = strings.NewReplacer("-", "_")
+// tlsCipherSuiteNames maps supported cipher suites to their names.
+var tlsCipherSuiteNames = func() map[uint16]string {
+	names := make(map[uint16]string)
+	for _, cs := range caddytls.SupportedCipherSuites() {
+		names[cs.ID] = cs.Name
+	}
+	return names
+}()
+
+// headerEnvName returns the name of the CGI variable for the HTTP header field.
+func headerEnvName(field string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '-' {
+			return '_'
+		}
+		return unicode.ToUpper(r)
+	}, "HTTP_"+field)
+}
 
 // Interface guards
 var (

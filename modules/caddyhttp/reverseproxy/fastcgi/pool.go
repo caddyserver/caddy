@@ -15,6 +15,7 @@
 package fastcgi
 
 import (
+	"bufio"
 	"bytes"
 	"sync"
 )
@@ -22,5 +23,21 @@ import (
 var bufPool = sync.Pool{
 	New: func() any {
 		return new(bytes.Buffer)
+	},
+}
+
+// connWriterPool holds buffers that fit the params of most requests.
+var connWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, 8*1024)
+	},
+}
+
+const copyBufSize = 32 * 1024
+
+// copyBufPool holds buffers for copying request bodies.
+var copyBufPool = sync.Pool{
+	New: func() any {
+		return new([copyBufSize]byte)
 	},
 }
