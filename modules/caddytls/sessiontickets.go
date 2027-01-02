@@ -15,7 +15,9 @@
 package caddytls
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -48,14 +50,14 @@ type SessionTicketService struct {
 	Disabled bool `json:"disabled,omitempty"`
 
 	keySource   STEKProvider
-	configs     map[*tls.Config]struct{}
+	configs     map[*tls.Config]string // value is the scope of the keys
 	stopChan    chan struct{}
 	currentKeys [][32]byte
 	mu          *sync.Mutex
 }
 
 func (s *SessionTicketService) provision(ctx caddy.Context) error {
-	s.configs = make(map[*tls.Config]struct{})
+	s.configs = make(map[*tls.Config]string)
 	s.mu = new(sync.Mutex)
 
 	// establish sane defaults
@@ -137,8 +139,8 @@ func (s *SessionTicketService) stayUpdated() {
 		case newKeys := <-keysChan:
 			s.mu.Lock()
 			s.currentKeys = newKeys
-			for cfg := range s.configs {
-				cfg.SetSessionTicketKeys(newKeys)
+			for cfg, scope := range s.configs {
+				cfg.SetSessionTicketKeys(scopedSTEKs(newKeys, scope))
 			}
 			s.mu.Unlock()
 		case <-s.stopChan:
@@ -161,13 +163,16 @@ func (s *SessionTicketService) stop() {
 // called first. If session tickets are disabled
 // or if ticket key rotation is disabled, this
 // function is a no-op.
-func (s *SessionTicketService) register(cfg *tls.Config) {
+//
+// A ticket is only accepted by configs that were registered
+// with the same scope as the config that issued it.
+func (s *SessionTicketService) register(cfg *tls.Config, scope string) {
 	if s.Disabled || s.DisableRotation {
 		return
 	}
 	s.mu.Lock()
-	cfg.SetSessionTicketKeys(s.currentKeys)
-	s.configs[cfg] = struct{}{}
+	cfg.SetSessionTicketKeys(scopedSTEKs(s.currentKeys, scope))
+	s.configs[cfg] = scope
 	s.mu.Unlock()
 }
 
@@ -182,6 +187,22 @@ func (s *SessionTicketService) unregister(cfg *tls.Config) {
 	s.mu.Lock()
 	delete(s.configs, cfg)
 	s.mu.Unlock()
+}
+
+// scopedSTEKs derives the keys for a scope. The same keys and scope always give
+// the same result, so instances that share their keys accept each other's tickets.
+// The keys are returned as they are if the scope is empty.
+func scopedSTEKs(keys [][32]byte, scope string) [][32]byte {
+	if scope == "" {
+		return keys
+	}
+	scoped := make([][32]byte, len(keys))
+	for i, key := range keys {
+		mac := hmac.New(sha256.New, key[:])
+		mac.Write([]byte(scope))
+		mac.Sum(scoped[i][:0])
+	}
+	return scoped
 }
 
 // RotateSTEKs rotates the keys in keys by producing a new key and eliding

@@ -378,8 +378,21 @@ func (p *ConnectionPolicy) buildStandardTLSConfig(ctx caddy.Context) error {
 	if tlsApp.SessionTickets != nil {
 		cfg.SessionTicketsDisabled = tlsApp.SessionTickets.Disabled
 
+		// Certificates are not checked when a session is resumed, so a policy
+		// that selects certificates must not accept the tickets of policies
+		// that may have used other ones. Without a selection, the certificate
+		// only depends on the server name, and is the same for all policies.
+		var scope string
+		if p.CertSelection != nil {
+			selection, err := json.Marshal(p.CertSelection)
+			if err != nil {
+				return fmt.Errorf("encoding certificate selection: %v", err)
+			}
+			scope = string(selection)
+		}
+
 		// session ticket key rotation
-		tlsApp.SessionTickets.register(cfg)
+		tlsApp.SessionTickets.register(cfg, scope)
 		ctx.OnCancel(func() {
 			// do cleanup when the context is canceled because,
 			// though unlikely, it is possible that a context

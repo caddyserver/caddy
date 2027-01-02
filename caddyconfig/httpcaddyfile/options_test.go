@@ -291,3 +291,22 @@ func TestMergeACMEIssuers(t *testing.T) {
 		t.Fatalf("expected base roots to remain unchanged, got %v", base.TrustedRootsPEMFiles)
 	}
 }
+
+func TestSessionTicketsOptionErrors(t *testing.T) {
+	for _, option := range []string{
+		"session_tickets",
+		"session_tickets on",
+		"session_tickets off off",
+		"session_tickets off {\n max_keys 2\n}",
+		"session_tickets {\n max_keys 0\n}",
+		"session_tickets {\n max_keys 2 3\n}",
+		"session_tickets {\n rotation_interval 0s\n}",
+		"session_tickets {\n rotation_interval\n}",
+		"session_tickets {\n key_source missing\n}",
+		"session_tickets {\n unknown 1\n}",
+	} {
+		if st, err := parseOptSessionTickets(caddyfile.NewTestDispenser(option), nil); err == nil {
+			t.Errorf("%q: expected an error, got %+v", option, st)
+		}
+	}
+}

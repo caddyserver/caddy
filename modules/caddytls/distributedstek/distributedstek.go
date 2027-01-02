@@ -36,6 +36,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
 )
 
@@ -91,6 +93,37 @@ func (s *Provider) Provision(ctx caddy.Context) error {
 		s.storage = ctx.Storage()
 	}
 
+	return nil
+}
+
+// UnmarshalCaddyfile sets up the provider from Caddyfile tokens. Syntax:
+//
+//	distributed {
+//	    storage <module> ...
+//	}
+func (s *Provider) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // consume provider name
+	if d.NextArg() {
+		return d.ArgErr()
+	}
+	for d.NextBlock(0) {
+		if d.Val() != "storage" {
+			return d.Errf("unrecognized option for distributed session ticket keys: %s", d.Val())
+		}
+		if !d.NextArg() {
+			return d.ArgErr()
+		}
+		name := d.Val()
+		modID := "caddy.storage." + name
+		unm, err := caddyfile.UnmarshalModule(d, modID)
+		if err != nil {
+			return err
+		}
+		if _, ok := unm.(caddy.StorageConverter); !ok {
+			return d.Errf("module %s is not a caddy.StorageConverter", modID)
+		}
+		s.Storage = caddyconfig.JSONModuleObject(unm, "module", name, nil)
+	}
 	return nil
 }
 
@@ -248,5 +281,8 @@ const (
 	stekFileName = "stek/stek.bin"
 )
 
-// Interface guard
-var _ caddytls.STEKProvider = (*Provider)(nil)
+// Interface guards
+var (
+	_ caddytls.STEKProvider = (*Provider)(nil)
+	_ caddyfile.Unmarshaler = (*Provider)(nil)
+)

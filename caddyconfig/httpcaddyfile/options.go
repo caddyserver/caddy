@@ -68,6 +68,7 @@ func init() {
 	RegisterGlobalOption("tls_automate_names", parseOptAutomateNames)
 	RegisterGlobalOption("ech", parseOptECH)
 	RegisterGlobalOption("renewal_window_ratio", parseOptRenewalWindowRatio)
+	RegisterGlobalOption("session_tickets", parseOptSessionTickets)
 }
 
 func parseOptTrue(d *caddyfile.Dispenser, _ any) (any, error) { return true, nil }
@@ -658,6 +659,74 @@ func parseOptECH(d *caddyfile.Dispenser, _ any) (any, error) {
 	}
 
 	return ech, nil
+}
+
+// parseOptSessionTickets parses the session_tickets option. Syntax:
+//
+//	session_tickets off
+//	session_tickets {
+//	    key_source        <module> ...
+//	    rotation_interval <duration>
+//	    max_keys          <number>
+//	}
+func parseOptSessionTickets(d *caddyfile.Dispenser, _ any) (any, error) {
+	d.Next() // consume option name
+
+	st := new(caddytls.SessionTicketService)
+	if d.NextArg() {
+		if d.Val() != "off" || d.NextArg() || d.NextBlock(0) {
+			return nil, d.Err("session_tickets must be 'off' or have a block")
+		}
+		st.Disabled = true
+		return st, nil
+	}
+
+	var hasOptions bool
+	for d.NextBlock(0) {
+		hasOptions = true
+		opt := d.Val()
+		if !d.NextArg() {
+			return nil, d.ArgErr()
+		}
+		val := d.Val()
+
+		if opt == "key_source" {
+			modID := "tls.stek." + val
+			unm, err := caddyfile.UnmarshalModule(d, modID)
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := unm.(caddytls.STEKProvider); !ok {
+				return nil, d.Errf("module %s (%T) is not a source of session ticket keys", modID, unm)
+			}
+			st.KeySource = caddyconfig.JSONModuleObject(unm, "provider", val, nil)
+			continue
+		}
+
+		if d.NextArg() {
+			return nil, d.ArgErr()
+		}
+		switch opt {
+		case "rotation_interval":
+			interval, err := caddy.ParseDuration(val)
+			if err != nil || interval <= 0 {
+				return nil, d.Errf("rotation_interval must be a positive duration: %s", val)
+			}
+			st.RotationInterval = caddy.Duration(interval)
+		case "max_keys":
+			maxKeys, err := strconv.Atoi(val)
+			if err != nil || maxKeys <= 0 {
+				return nil, d.Errf("max_keys must be a positive number: %s", val)
+			}
+			st.MaxKeys = maxKeys
+		default:
+			return nil, d.Errf("unrecognized session_tickets option: %s", opt)
+		}
+	}
+	if !hasOptions {
+		return nil, d.Err("session_tickets must be 'off' or have a block")
+	}
+	return st, nil
 }
 
 func parseOptRenewalWindowRatio(d *caddyfile.Dispenser, _ any) (any, error) {
