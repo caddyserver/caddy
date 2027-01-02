@@ -365,23 +365,50 @@ func replacePathPlaceholders(path string, r *http.Request, repl *caddy.Replacer)
 	// layer of percent-encoding. Whole-URI and explicitly escaped placeholders
 	// retain their URI syntax; query components are escaped by buildQueryString.
 	result, _ := repl.ReplaceFunc(path, func(name string, val any) (any, error) {
-		if name == "http.request.uri.path" {
-			return r.URL.EscapedPath(), nil
-		}
-		decodedPath := name == "http.request.orig_uri.path" ||
-			strings.HasPrefix(name, "http.request.uri.path.") ||
-			strings.HasPrefix(name, "http.request.orig_uri.path.") ||
-			name == "http.matchers.file.relative" ||
-			name == "http.matchers.file.remainder" ||
-			// regexp captures usually come from the decoded path (path_regexp),
-			// and their names don't say which value they were captured from
-			strings.HasPrefix(name, "http.regexp.")
-		if decodedPath && !strings.HasSuffix(name, "_escaped") {
-			return escapePathPreservingSlashes(caddy.ToString(val)), nil
-		}
-		return val, nil
+		return escapePathPlaceholder(name, val, r), nil
 	})
 	return result
+}
+
+// pathReplacements expands the placeholders in replace for the escaped path. The
+// returned function does it for decoded text, with the same values: they may be
+// different or have side effects if a placeholder is evaluated again.
+func pathReplacements(replace string, r *http.Request, repl *caddy.Replacer) (escaped string, decoded func() string) {
+	if !strings.ContainsAny(replace, "{}") {
+		return replace, func() string { return replace }
+	}
+	var vals []any
+	escaped, _ = repl.ReplaceFunc(replace, func(name string, val any) (any, error) {
+		vals = append(vals, val)
+		return escapePathPlaceholder(name, val, r), nil
+	})
+	return escaped, func() string {
+		i := -1
+		// an empty replacer finds the same placeholders, but doesn't evaluate them
+		result, _ := caddy.NewEmptyReplacer().ReplaceFunc(replace, func(string, any) (any, error) {
+			i++
+			return vals[i], nil
+		})
+		return result
+	}
+}
+
+func escapePathPlaceholder(name string, val any, r *http.Request) any {
+	if name == "http.request.uri.path" {
+		return r.URL.EscapedPath()
+	}
+	decodedPath := name == "http.request.orig_uri.path" ||
+		strings.HasPrefix(name, "http.request.uri.path.") ||
+		strings.HasPrefix(name, "http.request.orig_uri.path.") ||
+		name == "http.matchers.file.relative" ||
+		name == "http.matchers.file.remainder" ||
+		// regexp captures usually come from the decoded path (path_regexp),
+		// and their names don't say which value they were captured from
+		strings.HasPrefix(name, "http.regexp.")
+	if decodedPath && !strings.HasSuffix(name, "_escaped") {
+		return escapePathPreservingSlashes(caddy.ToString(val))
+	}
+	return val
 }
 
 func escapePathPreservingSlashes(path string) string {
@@ -574,7 +601,8 @@ type substrReplacer struct {
 	// A substring to find. Supports placeholders.
 	Find string `json:"find,omitempty"`
 
-	// The substring to replace with. Supports placeholders.
+	// The substring to replace with. Supports placeholders. In the path,
+	// their values are percent-encoded like in a URI rewrite.
 	Replace string `json:"replace,omitempty"`
 
 	// Maximum number of replacements per string.
@@ -594,19 +622,23 @@ func (rep substrReplacer) do(r *http.Request, repl *caddy.Replacer) {
 	}
 
 	find := repl.ReplaceAll(rep.Find, "")
-	replace := repl.ReplaceAll(rep.Replace, "")
+	pathReplace, decodedReplace := pathReplacements(rep.Replace, r, repl)
 
 	mergeSlashes := !strings.Contains(rep.Find, "//")
 
 	oldPath := r.URL.Path
-	changePath(r, func(pathOrRawPath string) string {
-		return strings.Replace(caddyhttp.CleanPath(pathOrRawPath, mergeSlashes), find, replace, lim)
+	changePathForms(r, func(escapedPath string) string {
+		return strings.Replace(caddyhttp.CleanPath(escapedPath, mergeSlashes), find, pathReplace, lim)
+	}, func(path string) string {
+		return strings.Replace(caddyhttp.CleanPath(path, mergeSlashes), find, decodedReplace(), lim)
 	})
 	if r.URL.Path != oldPath {
 		canonicalizePath(r)
 	}
 
-	r.URL.RawQuery = strings.Replace(r.URL.RawQuery, find, replace, lim)
+	if r.URL.RawQuery != "" || find == "" {
+		r.URL.RawQuery = strings.Replace(r.URL.RawQuery, find, decodedReplace(), lim)
+	}
 }
 
 // regexReplacer describes a replacement using a regular expression.
@@ -614,8 +646,9 @@ type regexReplacer struct {
 	// The regular expression to find.
 	Find string `json:"find,omitempty"`
 
-	// The substring to replace with. Supports placeholders and
-	// regular expression capture groups.
+	// The substring to replace with. Supports placeholders, which are
+	// percent-encoded like in a URI rewrite, and regular expression
+	// capture groups.
 	Replace string `json:"replace,omitempty"`
 
 	re *regexp.Regexp
@@ -625,13 +658,15 @@ func (rep regexReplacer) do(r *http.Request, repl *caddy.Replacer) {
 	if rep.Find == "" || rep.re == nil {
 		return
 	}
-	replace := repl.ReplaceAll(rep.Replace, "")
+	pathReplace, decodedReplace := pathReplacements(rep.Replace, r, repl)
 	// Match the same cleaned path that path guards and filesystem handlers use,
 	// before a replacement can change the depth at which dot segments resolve.
 	canonicalizePath(r)
 	oldPath := r.URL.Path
-	changePath(r, func(pathOrRawPath string) string {
-		return rep.re.ReplaceAllString(pathOrRawPath, replace)
+	changePathForms(r, func(escapedPath string) string {
+		return rep.re.ReplaceAllString(escapedPath, pathReplace)
+	}, func(path string) string {
+		return rep.re.ReplaceAllString(path, decodedReplace())
 	})
 	if r.URL.Path != oldPath {
 		canonicalizePath(r)
@@ -639,11 +674,17 @@ func (rep regexReplacer) do(r *http.Request, repl *caddy.Replacer) {
 }
 
 func changePath(req *http.Request, newVal func(pathOrRawPath string) string) {
-	req.URL.RawPath = newVal(req.URL.EscapedPath())
+	changePathForms(req, newVal, newVal)
+}
+
+// changePathForms applies newEscaped to the escaped path. If the result has invalid
+// percent-encoding or is empty, it applies newDecoded to the decoded path.
+func changePathForms(req *http.Request, newEscaped, newDecoded func(path string) string) {
+	req.URL.RawPath = newEscaped(req.URL.EscapedPath())
 	if p, err := url.PathUnescape(req.URL.RawPath); err == nil && p != "" {
 		req.URL.Path = p
 	} else {
-		req.URL.Path = newVal(req.URL.Path)
+		req.URL.Path = newDecoded(req.URL.Path)
 	}
 	// RawPath is only needed if it is a valid, non-canonical encoding of Path;
 	// (see #6578). Mirror net/url.URL.setPath by comparing against the default
