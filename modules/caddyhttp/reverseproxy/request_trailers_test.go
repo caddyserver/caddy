@@ -137,7 +137,7 @@ func TestRequestTrailersReadError(t *testing.T) {
 				req.Body = &trailerTestBody{Reader: strings.NewReader("partial"), err: readErr, finish: func() {
 					req.Trailer.Set("Content-Digest", "must not forward without EOF")
 				}}
-				out, err := (Handler{RequestBuffers: limit}).prepareRequest(req, caddy.NewReplacer())
+				out, err := (&Handler{RequestBuffers: limit}).prepareRequest(req, caddy.NewReplacer())
 				if err != nil {
 					t.Fatal(err)
 				}

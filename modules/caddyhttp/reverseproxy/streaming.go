@@ -425,7 +425,7 @@ func makeStreamLogFields(streamUUID string) []zap.Field {
 
 // flushInterval returns the p.FlushInterval value, conditionally
 // overriding its value for a specific request/response.
-func (h Handler) flushInterval(req *http.Request, res *http.Response, incremental bool) time.Duration {
+func (h *Handler) flushInterval(req *http.Request, res *http.Response, incremental bool) time.Duration {
 	// The upstream asked for the response to be forwarded incrementally.
 	// See RFC 10036: https://www.rfc-editor.org/rfc/rfc10036.html
 	if incremental || caddyhttp.IsIncremental(res.Header) {
@@ -449,7 +449,7 @@ func (h Handler) flushInterval(req *http.Request, res *http.Response, incrementa
 	return time.Duration(h.FlushInterval)
 }
 
-func (h Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInterval time.Duration, logger *zap.Logger) error {
+func (h *Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInterval time.Duration, logger *zap.Logger) error {
 	var w io.Writer = dst
 
 	if flushInterval != 0 {
@@ -475,8 +475,8 @@ func (h Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInter
 		w = mlw
 	}
 
-	buf := streamingBufPool.Get().(*[]byte)
-	defer streamingBufPool.Put(buf)
+	buf := newStreamBuffer(true)
+	defer buf.release()
 
 	var copyLogger *zap.Logger
 	if h.VerboseLogs {
@@ -485,7 +485,7 @@ func (h Handler) copyResponse(dst http.ResponseWriter, src io.Reader, flushInter
 		copyLogger = zap.NewNop()
 	}
 
-	_, err := h.copyBuffer(w, src, *buf, copyLogger)
+	_, err := h.copyBuffer(w, src, buf, copyLogger)
 	return err
 }
 
@@ -495,14 +495,12 @@ var errWritingDownstream = errors.New("writing")
 
 // copyBuffer returns any write errors or non-EOF read errors, and the amount
 // of bytes written.
-func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *zap.Logger) (int64, error) {
-	if len(buf) == 0 {
-		buf = make([]byte, defaultBufferSize)
-	}
+func (h *Handler) copyBuffer(dst io.Writer, src io.Reader, buf *streamBuffer, logger *zap.Logger) (int64, error) {
 	var written int64
 	for {
 		logger.Debug("waiting to read from upstream")
-		nr, rerr := src.Read(buf)
+		b := buf.bytes()
+		nr, rerr := src.Read(b)
 		if c := logger.Check(zapcore.DebugLevel, "read from upstream"); c != nil {
 			c.Write(zap.Int("read", nr), zap.Error(rerr))
 		}
@@ -522,7 +520,7 @@ func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *za
 			if c := logger.Check(zapcore.DebugLevel, "writing to downstream"); c != nil {
 				c.Write(zap.Int("read", nr))
 			}
-			nw, werr := dst.Write(buf[:nr])
+			nw, werr := dst.Write(b[:nr])
 			if nw > 0 {
 				written += int64(nw)
 			}
@@ -547,6 +545,7 @@ func (h Handler) copyBuffer(dst io.Writer, src io.Reader, buf []byte, logger *za
 			}
 			return written, fmt.Errorf("reading: %w", rerr)
 		}
+		buf.adapt(nr)
 	}
 }
 
@@ -898,88 +897,4 @@ func (m *maxLatencyWriter) stop() {
 	}
 }
 
-// switchProtocolCopier exists so goroutines proxying data back and
-// forth have nice names in stacks.
-type switchProtocolCopier struct {
-	user, backend io.ReadWriteCloser
-	wg            *sync.WaitGroup
-	bufferSize    int
-	// sent and received accumulate byte counts for each direction.
-	// They are written before wg.Done() and read after wg.Wait(), so no
-	// additional synchronization is needed beyond the WaitGroup barrier.
-	sent     *int64 // bytes copied to backend; must be non-nil
-	received *int64 // bytes copied from backend; must be non-nil
-}
-
-// errCopyDone is reported by a direction that ended at a clean EOF on a
-// connection whose write half cannot be closed, so the end of that direction
-// could not be propagated to the peer.
-var errCopyDone = errors.New("hijacked connection copy complete")
-
-func (c switchProtocolCopier) copyFromBackend(errc chan<- error) {
-	defer c.wg.Done()
-	n, err := c.copy(c.user, c.backend)
-	*c.received = n
-	if err != nil {
-		errc <- err
-		return
-	}
-
-	// backend conn has reached EOF so propagate close write to user conn
-	if wc, ok := c.user.(interface{ CloseWrite() error }); ok {
-		errc <- wc.CloseWrite()
-		return
-	}
-
-	errc <- errCopyDone
-}
-
-func (c switchProtocolCopier) copyToBackend(errc chan<- error) {
-	defer c.wg.Done()
-	n, err := c.copy(c.backend, c.user)
-	*c.sent = n
-	if err != nil {
-		errc <- err
-		return
-	}
-
-	// user conn has reached EOF so propagate close write to backend conn
-	if wc, ok := c.backend.(interface{ CloseWrite() error }); ok {
-		errc <- wc.CloseWrite()
-		return
-	}
-
-	errc <- errCopyDone
-}
-
-func (c switchProtocolCopier) copy(dst io.Writer, src io.Reader) (int64, error) {
-	if c.bufferSize > 0 {
-		// Expose only Read and Write so io.CopyBuffer uses the configured buffer.
-		return io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, c.buffer())
-	}
-	return io.CopyBuffer(dst, src, c.buffer())
-}
-
-func (c switchProtocolCopier) buffer() []byte {
-	size := c.bufferSize
-	if size <= 0 {
-		size = defaultBufferSize
-	}
-	return make([]byte, size)
-}
-
-var streamingBufPool = sync.Pool{
-	New: func() any {
-		// The Pool's New function should generally only return pointer
-		// types, since a pointer can be put into the return interface
-		// value without an allocation
-		// - (from the package docs)
-		b := make([]byte, defaultBufferSize)
-		return &b
-	},
-}
-
-const (
-	defaultBufferSize = 32 * 1024
-	wordSize          = int(unsafe.Sizeof(uintptr(0)))
-)
+const wordSize = int(unsafe.Sizeof(uintptr(0)))

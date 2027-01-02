@@ -1068,7 +1068,7 @@ func TestNormalizeEmptyHTTP3Body(t *testing.T) {
 		req := prepareTestRequest(httptest.NewRequest(http.MethodGet, "https://example.com/", io.NopCloser(strings.NewReader("hello"))))
 		req.ProtoMajor = 3
 		req.ContentLength = -1
-		if _, err := (Handler{}).prepareRequest(req, caddy.NewReplacer()); err != nil {
+		if _, err := (&Handler{}).prepareRequest(req, caddy.NewReplacer()); err != nil {
 			t.Fatal(err)
 		}
 		if body, err := io.ReadAll(req.Body); string(body) != "hello" || err != nil {

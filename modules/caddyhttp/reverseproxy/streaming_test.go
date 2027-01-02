@@ -181,14 +181,6 @@ func TestSwitchProtocolCopierErrorIsNotHalfClose(t *testing.T) {
 	}
 }
 
-func TestSwitchProtocolCopierDefaultBufferSize(t *testing.T) {
-	copier := switchProtocolCopier{}
-	buf := copier.buffer()
-	if got := len(buf); got != defaultBufferSize {
-		t.Fatalf("buffer len = %d, want %d", got, defaultBufferSize)
-	}
-}
-
 type nopReadWriteCloser struct {
 	io.Reader
 	io.Writer

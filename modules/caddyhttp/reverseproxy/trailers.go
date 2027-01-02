@@ -61,7 +61,7 @@ type trailerFilter struct {
 
 // newRequestTrailerFilter returns the filter for the trailers of req, which
 // must still have its original hop-by-hop headers.
-func (h Handler) newRequestTrailerFilter(req *http.Request, repl *caddy.Replacer) trailerFilter {
+func (h *Handler) newRequestTrailerFilter(req *http.Request, repl *caddy.Replacer) trailerFilter {
 	// Avoid the work for most requests, which can't have trailers: HTTP/1
 	// needs chunked framing for them, and HTTP/2 needs them to be announced.
 	if req.ContentLength >= 0 && len(req.Trailer) == 0 && req.ProtoMajor < 3 {

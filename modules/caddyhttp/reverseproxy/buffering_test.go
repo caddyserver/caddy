@@ -186,7 +186,7 @@ func TestBufferedBodyCloseOwnership(t *testing.T) {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			closeErr := errors.New("synthetic close error")
 			original := &bufferingTestBody{Reader: strings.NewReader(payload), err: closeErr}
-			body, _ := (Handler{}).bufferedBody(original, limit)
+			body, _ := new(Handler).bufferedBody(original, limit)
 			b := body.(*bodyReadCloser)
 			var wg sync.WaitGroup
 			for range 32 {
@@ -213,7 +213,7 @@ func TestBufferedBodyCloseOwnership(t *testing.T) {
 
 func TestBufferedBodyReplayOwnership(t *testing.T) {
 	const payload = "synthetic replay canary"
-	body, _ := (Handler{}).bufferedBody(io.NopCloser(strings.NewReader(payload)), -1)
+	body, _ := new(Handler).bufferedBody(io.NopCloser(strings.NewReader(payload)), -1)
 	owner := body.(*bodyReadCloser)
 	defer owner.Close()
 	first := &bufferedBodyReader{owner: owner}
@@ -239,7 +239,7 @@ func TestBufferedBodyConcurrentReadClose(t *testing.T) {
 	for _, limit := range []int64{-1, 4, 8} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			original := &bufferingTestBody{Reader: strings.NewReader("synthetic canary")}
-			body, _ := (Handler{}).bufferedBody(original, limit)
+			body, _ := new(Handler).bufferedBody(original, limit)
 			defer body.Close()
 			var reader io.ReadCloser = body
 			if limit == -1 {
@@ -292,7 +292,7 @@ func (b *blockingBufferingBody) Close() error {
 
 func TestBufferedBodyCloseUnblocksRead(t *testing.T) {
 	original := &blockingBufferingBody{started: make(chan struct{}), closed: make(chan struct{})}
-	body, _ := (Handler{}).bufferedBody(&struct {
+	body, _ := new(Handler).bufferedBody(&struct {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(strings.NewReader("abcd"), original), original}, 4)
@@ -487,9 +487,9 @@ func TestBufferedBodiesConcurrentCanaries(t *testing.T) {
 				payload := strings.Repeat(fmt.Sprintf("synthetic-%d-%d|", round, worker), 32)
 				// Exercise the shared request/response pool after repeated closes
 				// of a partially buffered body, while other leases remain active.
-				old, _ := (Handler{}).bufferedBody(io.NopCloser(strings.NewReader(payload)), 4)
+				old, _ := new(Handler).bufferedBody(io.NopCloser(strings.NewReader(payload)), 4)
 				old.Close()
-				body, _ := (Handler{}).bufferedBody(io.NopCloser(strings.NewReader(payload)), int64(len(payload)+worker%3-1))
+				body, _ := new(Handler).bufferedBody(io.NopCloser(strings.NewReader(payload)), int64(len(payload)+worker%3-1))
 				defer body.Close()
 				ready <- body.(*bodyReadCloser)
 				<-start
