@@ -2,6 +2,7 @@ package reverseproxy
 
 import (
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/headers"
 )
@@ -363,3 +365,68 @@ type upgradeHeaderRecorder struct{ *httptest.ResponseRecorder }
 
 // Stop after the headers are committed, before the tunnel starts.
 func (upgradeHeaderRecorder) FlushError() error { return io.ErrClosedPipe }
+
+// unreadableBody fails the test if it's read, which would block with a real
+// client, since it waits for the response before it sends anything.
+type unreadableBody struct{ *testing.T }
+
+func (b unreadableBody) Read([]byte) (int, error) {
+	b.Error("the body was read before the response")
+	return 0, io.EOF
+}
+
+func (unreadableBody) Close() error { return nil }
+
+func TestExtendedConnectIsNotBuffered(t *testing.T) {
+	for _, tc := range []struct {
+		protoMajor      int
+		proto, protocol string
+	}{
+		{protoMajor: 2, proto: "HTTP/2.0", protocol: "websocket"},
+		{protoMajor: 3, proto: "websocket"},
+		{protoMajor: 3, proto: webtransportProtocol},
+	} {
+		req := httptest.NewRequest(http.MethodConnect, "https://example.test/", unreadableBody{t})
+		req.ProtoMajor, req.Proto = tc.protoMajor, tc.proto
+		if tc.protocol != "" {
+			req.Header.Set(":protocol", tc.protocol)
+		}
+		h := Handler{RequestBuffers: 4096}
+		if _, err := h.prepareRequest(prepareTestRequest(req), caddy.NewReplacer()); err != nil {
+			t.Errorf("%s over HTTP/%d: %v", tc.proto, tc.protoMajor, err)
+		}
+	}
+}
+
+func TestConnectIsRejected(t *testing.T) {
+	for i, tc := range []struct {
+		protoMajor      int
+		proto, protocol string
+	}{
+		{protoMajor: 1, proto: "HTTP/1.1"},
+		{protoMajor: 2, proto: "HTTP/2.0"},
+		{protoMajor: 2, proto: "HTTP/2.0", protocol: "other"},
+		{protoMajor: 3, proto: "HTTP/3.0"},
+		{protoMajor: 3, proto: "WebSocket"},
+	} {
+		req := httptest.NewRequest(http.MethodConnect, "https://example.test/", unreadableBody{t})
+		req.ProtoMajor, req.Proto = tc.protoMajor, tc.proto
+		if tc.protocol != "" {
+			req.Header.Set(":protocol", tc.protocol)
+		}
+		transport := new(extendedConnectCaptureTransport)
+		h := Handler{
+			logger:        zap.NewNop(),
+			Transport:     transport,
+			Upstreams:     UpstreamPool{{Host: new(Host), Dial: "127.0.0.1:80"}},
+			LoadBalancing: &LoadBalancing{SelectionPolicy: new(RoundRobinSelection)},
+		}
+		err := h.ServeHTTP(httptest.NewRecorder(), prepareTestRequest(req), nil)
+		if herr, ok := errors.AsType[caddyhttp.HandlerError](err); !ok || herr.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("Test %d: expected status 405, got error: %v", i, err)
+		}
+		if transport.Snapshot().method != "" {
+			t.Errorf("Test %d: the request was sent to the upstream", i)
+		}
+	}
+}
