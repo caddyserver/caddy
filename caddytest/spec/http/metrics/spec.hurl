@@ -20,6 +20,7 @@ localhost {
 	respond /api "API" 200
 }
 ```
+HTTP 200
 
 # Metrics endpoint is accessible
 GET https://localhost:9443/metrics
@@ -95,6 +96,7 @@ localhost {
 	respond "OK" 200
 }
 ```
+HTTP 200
 
 # Custom metrics path works
 GET https://localhost:9443/custom-metrics
@@ -133,6 +135,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # Metrics work with disable_openmetrics
 GET https://localhost:9443/metrics
@@ -162,6 +165,7 @@ localhost {
 	respond "Default" 200
 }
 ```
+HTTP 200
 
 # Metrics accessible on specific route
 GET https://localhost:9443/internal/metrics

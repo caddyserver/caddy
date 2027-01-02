@@ -1,120 +1,82 @@
 # Caddy spec tests
 
-End-to-end HTTP tests for Caddy handlers, written in
-[Hurl](https://hurl.dev/). Each test drives a real Caddy process via the
-admin API on `:2019`, runs requests against `:9080` / `:9443`, and asserts
-on status, headers, and body. The Go integration suite under
-[`caddytest/integration`](../integration/) covers scenarios that need Go logic;
-this directory covers everything that is just "HTTP in, HTTP out."
-
-## Layout
+End-to-end tests for the HTTP directives of the Caddyfile, written in
+[Hurl](https://hurl.dev/). They run against a real Caddy process: each spec
+loads its configs through the admin API, then sends requests and checks the
+responses. Use the Go tests in [`caddytest/integration`](../integration/) for
+everything that needs more than "HTTP in, HTTP out".
 
 ```
 spec/
-├── README.md
-├── hurl_vars.properties      # Shared variables ({{indexed_root}}, etc.)
-└── http/
-    ├── <directive>/
-    │   ├── spec.hurl         # One spec per directive
-    │   └── assets/           # Optional fixtures (file_server, templates, …)
-    └── …
+├── hurl_vars.properties    # variables for all specs, like {{indexed_root}}
+├── setup.hurl              # has to run first, see below
+└── http/<directive>/
+    ├── spec.hurl
+    └── assets/             # optional files for the spec
 ```
-
-Each `spec.hurl` is self-contained: it `POST`s its own Caddyfile to
-`/load`, then issues the requests that validate the directive. Because
-`/load` replaces the entire config, blocks within a file don't interfere
-with each other.
-
-## Prerequisites
-
-- Hurl 7.x — `brew install hurl` on macOS, or the
-  [official install guide](https://hurl.dev/docs/installation.html).
-- A Caddy binary running with the admin API on `:2019`. For coverage,
-  build with `-cover`:
-  ```bash
-  cd cmd/caddy && go build -cover -tags nobadger,nopgx,nomysql -o caddy-coverage
-  ```
 
 ## Running
 
-Start Caddy in one terminal:
+You need [Hurl](https://hurl.dev/docs/installation.html) 8.x. Run all commands
+in the root of the repository, since the specs use relative paths.
+
+The specs use the default admin address, `localhost:2019`. If you already have
+Caddy running there, stop it first, or the specs will replace its config.
 
 ```bash
-mkdir -p /tmp/caddy-coverage
-GOCOVERDIR=/tmp/caddy-coverage ./cmd/caddy/caddy-coverage run
+go build -o cmd/caddy/caddy ./cmd/caddy
+./cmd/caddy/caddy start
+
+hurl --test --jobs 1 --delay 20 \
+  --variables-file caddytest/spec/hurl_vars.properties \
+  caddytest/spec/setup.hurl caddytest/spec/http/*/spec.hurl
+
+./cmd/caddy/caddy stop
 ```
 
-Run the suite from the repo root in another terminal:
+To run a single spec, replace the last path, but keep the rest:
 
-```bash
-hurl --test \
-     --variables-file caddytest/spec/hurl_vars.properties \
-     --retry 3 --retry-interval 500 \
-     caddytest/spec/http/**/spec.hurl
-```
+- `setup.hurl` gets the certificates. Caddy does that in the background, so when
+  a config needs a new certificate, TLS handshakes fail with an "internal error"
+  alert for a moment after the load. `setup.hurl` loads a config with all the
+  hostnames that the specs use, and retries until they work. From then on, Caddy
+  finds the certificates in its storage and has them ready right after a load.
+  If a spec needs a hostname other than `localhost` or `*.localhost`, add it to
+  `setup.hurl`.
+- `--jobs 1` is needed because all specs share one Caddy.
+- `--delay 20` waits 20 ms before each request. Caddy stops the old config in
+  the background, so a request right after a load can, in rare cases, still get
+  an answer from the old config.
 
-Run a single spec:
-
-```bash
-hurl --test \
-     --variables-file caddytest/spec/hurl_vars.properties \
-     caddytest/spec/http/file_server/spec.hurl
-```
-
-The CI workflow in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs the same command.
-
-`--retry 3 --retry-interval 500` is a safety net for the brief window after every `POST /load` when the TLS app is being re-provisioned and may not yet have a cert for `localhost`. It only fires on failure; passing requests pay nothing.
-
-## Coverage
-
-After the suite finishes, stop the daemon and convert the binary
-coverage profile:
-
-```bash
-./cmd/caddy/caddy-coverage stop
-go tool covdata textfmt -i=/tmp/caddy-coverage -o coverage.out
-go tool cover -html=coverage.out          # browser view
-go tool cover -func=coverage.out | less   # per-function summary
-```
-
-Filter to a specific package:
-
-```bash
-go tool cover -func=coverage.out | grep modules/caddyhttp/fileserver
-```
+With these, the specs need no retries. Don't add `--retry`, since it can hide
+wrong expectations.
 
 ## Writing a spec
 
-1. Create `http/<directive>/spec.hurl`.
-2. For each scenario, write a `POST /load` with a minimal Caddyfile,
-   then the request(s) that exercise it.
-3. Use real assertions on observable state — status, headers, body,
-   side-effect files. Avoid placeholder configs (e.g. routing logs to
-   `discard`); they prove only that the directive parses, not that it
-   works.
-4. If the directive has visible side effects you can't read from the
-   response, expose them with a sidecar site. For example, the `log`
-   spec writes to `/tmp/caddy-log-spec/*.log` and adds a `:9081
-   file_server` block so a follow-up GET can assert on the log
-   contents.
-5. Add reusable fixture paths to
-   [`hurl_vars.properties`](hurl_vars.properties) instead of hard-coding
-   them.
+- Start each test with a `POST http://localhost:2019/load` of a small
+  Caddyfile, and **always expect `HTTP 200`** for it. Otherwise Caddy may reject
+  the config, and the requests would test the previous one.
+- Check something that only works with the directive. To be sure, remove the
+  directive from the config and see the spec fail.
+- If the effect isn't visible in the response, make it visible with a second
+  site. For example, `log` and `push` serve a log file, and `abort` has a proxy
+  in front of the site.
+- Use port 9080 for HTTP, 9443 for HTTPS and 9081 for a second site, and set
+  `insecure: true` for HTTPS requests, since Caddy's local CA isn't trusted.
+- Hurl replaces `{{name}}` with a variable. Write `\{\{name}}` if the Caddyfile
+  needs the braces, for example for `templates`.
 
-### Conventions
+## Coverage
 
-- **Ports** — `9080` (HTTP), `9443` (HTTPS), `:9081` for sidecar
-  backends. Admin API is `:2019`. These are also what `--retry`
-  assumes.
-- **TLS** — always include `[Options]\ninsecure: true` on HTTPS
-  requests; the local CA is not trusted.
-- **Templating** — Hurl renders `{{name}}` as variable substitution. If
-  you need literal `{{` in a Caddyfile (e.g. a `templates` body), escape
-  it as `\{\{ ... \}\}`.
+Build Caddy with `-cover`, and set `GOCOVERDIR` to an existing directory when
+you start it. Caddy writes the data when it stops:
 
-## Resources
-
-- [Hurl manual](https://hurl.dev/docs/manual.html)
-- [Caddy admin API](https://caddyserver.com/docs/api)
-- [Caddyfile reference](https://caddyserver.com/docs/caddyfile)
-- [Go coverage tooling](https://go.dev/testing/coverage/)
+```bash
+go build -cover -o cmd/caddy/caddy ./cmd/caddy
+mkdir -p /tmp/caddy-coverage
+GOCOVERDIR=/tmp/caddy-coverage ./cmd/caddy/caddy start
+# run the specs, then:
+./cmd/caddy/caddy stop
+go tool covdata textfmt -i=/tmp/caddy-coverage -o /tmp/caddy-coverage.txt
+go tool cover -html=/tmp/caddy-coverage.txt
+```

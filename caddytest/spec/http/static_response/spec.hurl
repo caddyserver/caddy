@@ -14,6 +14,7 @@ localhost {
 	respond "Hello, World!"
 }
 ```
+HTTP 200
 
 GET https://localhost:9443
 [Options]
@@ -45,6 +46,7 @@ localhost {
 	respond "New text!"
 }
 ```
+HTTP 200
 
 GET https://localhost:9443
 [Options]
@@ -85,6 +87,7 @@ localhost {
 	respond {http.request.body}
 }
 ```
+HTTP 200
 
 # handler responds with the "application/json" if the response body is valid JSON
 POST https://localhost:9443

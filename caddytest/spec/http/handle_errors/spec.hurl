@@ -16,6 +16,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_errors catches file_server 404 errors
 GET https://localhost:9443/missing.txt
@@ -47,6 +48,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_errors matches specific 403 handler
 GET https://localhost:9443/forbidden
@@ -84,6 +86,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_errors has access to request context
 GET https://localhost:9443/test/missing.html
@@ -114,6 +117,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_errors matches 5xx errors
 GET https://localhost:9443/fail
@@ -141,6 +145,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_errors exposes error ID and message
 GET https://localhost:9443/test
@@ -171,6 +176,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_errors can rewrite and serve different file
 GET https://localhost:9443/nonexistent.txt
@@ -203,6 +209,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # multiple codes on one handle_errors block — first code
 GET https://localhost:9443/a
@@ -251,6 +258,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # mixed-range handle_errors matches the single code (500)
 GET https://localhost:9443/server
@@ -301,6 +309,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # 403 hits the first handler
 GET https://localhost:9443/forbidden
@@ -341,6 +350,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # specific handler still wins when declared before the catch-all
 GET https://localhost:9443/forbidden

@@ -13,6 +13,7 @@ localhost {
 	header "X-Custom-Header" "Custom-Value"
 }
 ```
+HTTP 200
 
 GET https://localhost:9443
 [Options]

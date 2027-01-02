@@ -13,6 +13,7 @@ localhost {
 	respond "Request path: \{\{.OriginalReq.URL.Path}}"
 }
 ```
+HTTP 200
 
 # templates processes template syntax
 GET https://localhost:9443/test/path
@@ -39,6 +40,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # templates doesn't process non-template files
 GET https://localhost:9443/index.txt
@@ -64,6 +66,7 @@ localhost {
 	respond "Method: \{\{.Req.Method}}, Host: \{\{.Req.Host}}"
 }
 ```
+HTTP 200
 
 # templates exposes request properties
 GET https://localhost:9443
@@ -98,6 +101,7 @@ localhost {
 	respond "\{\{upper \"hello world\"}}"
 }
 ```
+HTTP 200
 
 # templates provides utility functions
 GET https://localhost:9443
@@ -123,6 +127,7 @@ localhost {
 	respond "\{\{if eq .Req.Method \"GET\"}}GET method\{\{else}}Other method\{\{end}}"
 }
 ```
+HTTP 200
 
 # templates supports conditionals
 GET https://localhost:9443
@@ -157,6 +162,7 @@ localhost {
 	respond "Path: \{\{env \"PATH\"}}"
 }
 ```
+HTTP 200
 
 # templates can access environment variables
 GET https://localhost:9443

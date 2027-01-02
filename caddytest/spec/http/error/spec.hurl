@@ -13,6 +13,7 @@ localhost {
 	respond "OK"
 }
 ```
+HTTP 200
 
 # error directive triggers 403 for matching paths
 GET https://localhost:9443/forbidden/resource
@@ -47,6 +48,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # error with handle_errors shows custom error page
 GET https://localhost:9443/admin/panel
@@ -73,6 +75,7 @@ localhost {
 	respond "Public content"
 }
 ```
+HTTP 200
 
 # error with named matcher triggers on match
 GET https://localhost:9443/admin/users
@@ -106,6 +109,7 @@ localhost {
 	respond "GET OK"
 }
 ```
+HTTP 200
 
 # error blocks POST requests
 POST https://localhost:9443
@@ -140,6 +144,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # error message can use placeholders
 GET https://localhost:9443/error/test

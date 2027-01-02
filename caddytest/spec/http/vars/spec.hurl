@@ -14,6 +14,7 @@ localhost {
 	respond "{vars.my_var} {vars.another_var}"
 }
 ```
+HTTP 200
 
 # Variables are accessible in placeholders
 GET https://localhost:9443
@@ -40,6 +41,7 @@ localhost {
 	respond "Path: {vars.request_path}, Method: {vars.request_method}"
 }
 ```
+HTTP 200
 
 # Variables can be set from request placeholders
 GET https://localhost:9443/test/path
@@ -77,6 +79,7 @@ localhost {
 	respond "Not API"
 }
 ```
+HTTP 200
 
 # Variables are scoped to their route
 GET https://localhost:9443/api/users
@@ -115,6 +118,7 @@ localhost {
 	respond "{vars.my_var}"
 }
 ```
+HTTP 200
 
 # Later vars directives overwrite earlier ones
 GET https://localhost:9443

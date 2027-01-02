@@ -14,6 +14,7 @@ localhost {
 	respond "Not API"
 }
 ```
+HTTP 200
 
 # path matcher matches exact prefix
 GET https://localhost:9443/api/users
@@ -49,6 +50,7 @@ localhost {
 	respond "Other"
 }
 ```
+HTTP 200
 
 # multiple path patterns match any
 GET https://localhost:9443/v1/users
@@ -83,6 +85,7 @@ localhost {
 	respond "Other"
 }
 ```
+HTTP 200
 
 # path_regexp matcher matches regex patterns
 GET https://localhost:9443/user/123e4567-e89b-12d3-a456-426614174000
@@ -118,6 +121,7 @@ localhost {
 	respond "No API key"
 }
 ```
+HTTP 200
 
 # header matcher checks for header presence
 GET https://localhost:9443
@@ -154,6 +158,7 @@ localhost {
 	respond "Other format"
 }
 ```
+HTTP 200
 
 # header matcher matches exact value
 POST https://localhost:9443
@@ -197,6 +202,7 @@ localhost {
 	respond "Normal mode"
 }
 ```
+HTTP 200
 
 # query matcher checks for query parameter
 GET https://localhost:9443?debug=true
@@ -232,6 +238,7 @@ localhost {
 	respond "API"
 }
 ```
+HTTP 200
 
 # not matcher inverts the match result
 GET https://localhost:9443/other
@@ -270,6 +277,7 @@ localhost {
 	respond "No match"
 }
 ```
+HTTP 200
 
 # multiple conditions require all to match
 POST https://localhost:9443/api/users

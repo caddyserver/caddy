@@ -15,6 +15,7 @@ localhost {
 	respond "Desktop Site" 200
 }
 ```
+HTTP 200
 
 # Expression matcher matches mobile user agent
 GET https://localhost:9443/
@@ -62,6 +63,7 @@ localhost {
 	respond "Not API" 200
 }
 ```
+HTTP 200
 
 # Expression matches API path
 GET https://localhost:9443/api/users
@@ -98,6 +100,7 @@ localhost {
 	respond "Other Request" 200
 }
 ```
+HTTP 200
 
 # Expression matches both conditions (AND)
 POST https://localhost:9443/admin/users
@@ -143,6 +146,7 @@ localhost {
 	respond "Not Image" 200
 }
 ```
+HTTP 200
 
 # Expression matches first condition (OR)
 GET https://localhost:9443/photo.jpg
@@ -188,6 +192,7 @@ localhost {
 	respond "Other Handler" 200
 }
 ```
+HTTP 200
 
 # Expression matches exact header value
 POST https://localhost:9443/
@@ -232,6 +237,7 @@ localhost {
 	respond "Normal Mode" 200
 }
 ```
+HTTP 200
 
 # Expression matches query parameter
 GET https://localhost:9443/?debug=true
@@ -277,6 +283,7 @@ localhost {
 	respond "Write Operation" 200
 }
 ```
+HTTP 200
 
 # Expression matches GET method
 GET https://localhost:9443/
@@ -336,6 +343,7 @@ localhost {
 	respond "Admin Area" 200
 }
 ```
+HTTP 200
 
 # Expression with NOT matches non-admin path
 GET https://localhost:9443/public/page
@@ -372,6 +380,7 @@ Content-Type: text/caddyfile
 	respond "Web Host" 200
 }
 ```
+HTTP 200
 
 # Expression matches API subdomain
 GET https://api.localhost:9443/
@@ -408,6 +417,7 @@ localhost {
 	respond "No Match" 200
 }
 ```
+HTTP 200
 
 # Complex expression matches POST to API
 POST https://localhost:9443/api/data
@@ -463,6 +473,7 @@ localhost {
 	respond "Unversioned" 200
 }
 ```
+HTTP 200
 
 # Expression matches versioned path v1
 GET https://localhost:9443/v1/users

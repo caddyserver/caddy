@@ -16,6 +16,7 @@ localhost {
 	respond "Not API"
 }
 ```
+HTTP 200
 
 # route groups handlers and maintains order
 GET https://localhost:9443/api/users
@@ -56,6 +57,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # nested routes process sequentially
 GET https://localhost:9443/api/v1/users
@@ -93,6 +95,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # route stops at terminal handler (respond)
 GET https://localhost:9443
@@ -123,6 +126,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # route preserves exact handler order
 GET https://localhost:9443
@@ -152,6 +156,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # route applies matchers in sequence
 GET https://localhost:9443/api/test

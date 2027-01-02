@@ -14,6 +14,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # requests without specific file receive index file per
 # the default index list: index.html, index.txt
@@ -106,6 +107,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 GET https://localhost:9443
 [Options]
@@ -131,6 +133,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 GET https://localhost:9443
 [Options]

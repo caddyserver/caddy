@@ -17,6 +17,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_path strips the matched prefix before running its handlers
 GET https://localhost:9443/api/v1/users
@@ -73,6 +74,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # exact match strips the full prefix; Caddy normalizes the URI back to "/"
 GET https://localhost:9443/healthz
@@ -112,6 +114,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # directives inside the block run against the stripped path
 GET https://localhost:9443/admin/users/list
@@ -145,6 +148,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # the more-specific handle_path wins for matching paths
 GET https://localhost:9443/api/v2/users
@@ -181,6 +185,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # server-level directives still apply when handle_path matches
 GET https://localhost:9443/strip/deep/path

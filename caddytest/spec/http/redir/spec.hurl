@@ -12,6 +12,7 @@ localhost {
 	redir /old /new
 }
 ```
+HTTP 200
 
 # Basic redirect from /old to /new with default 302 status
 GET https://localhost:9443/old
@@ -44,6 +45,7 @@ localhost {
 	redir /old /new permanent
 }
 ```
+HTTP 200
 
 # Permanent redirect uses 301 status
 GET https://localhost:9443/old
@@ -72,6 +74,7 @@ localhost {
 	redir /old /new temporary
 }
 ```
+HTTP 200
 
 # temporary redirect uses 302 status (same as default; see issue #7348)
 GET https://localhost:9443/old
@@ -97,6 +100,7 @@ localhost {
 	redir https://example.com{uri}
 }
 ```
+HTTP 200
 
 # Full URL redirect preserves the URI
 GET https://localhost:9443/path?query=value
@@ -122,6 +126,7 @@ localhost {
 	redir /old /new html
 }
 ```
+HTTP 200
 
 # HTML redirect returns 200 with meta refresh
 GET https://localhost:9443/old
@@ -130,8 +135,7 @@ insecure: true
 HTTP 200
 [Asserts]
 header "Content-Type" contains "text/html"
-body contains "<meta http-equiv=\"refresh\""
-body contains "URL='/new'"
+body contains "<meta http-equiv=\"refresh\" content=\"0; url=/new\">"
 
 
 # Configure Caddy with status code redirect
@@ -148,6 +152,7 @@ localhost {
 	redir /old /new 303
 }
 ```
+HTTP 200
 
 # Custom status code redirect
 GET https://localhost:9443/old
@@ -173,6 +178,7 @@ localhost {
 	redir /old/* /new{uri}
 }
 ```
+HTTP 200
 
 # Wildcard path redirect preserves the rest of the URI
 GET https://localhost:9443/old/some/path

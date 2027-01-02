@@ -15,6 +15,7 @@ localhost {
 	respond "This is a test response that should not be compressed with gzip encoding."
 }
 ```
+HTTP 200
 
 # encode gzip compresses responses when client accepts gzip
 GET https://localhost:9443
@@ -55,6 +56,7 @@ localhost {
 	respond "This is a test response that should be compressed."
 }
 ```
+HTTP 200
 
 # encode prefers zstd when client accepts it
 GET https://localhost:9443
@@ -99,6 +101,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # encode only compresses matching content types
 GET https://localhost:9443/test.txt
@@ -127,6 +130,7 @@ localhost {
 	respond "short"
 }
 ```
+HTTP 200
 
 # encode respects minimum length (should not compress)
 GET https://localhost:9443
@@ -157,6 +161,7 @@ localhost {
 	respond "This response can be compressed with gzip."
 }
 ```
+HTTP 200
 
 # encode does not use a compression explicitly excluded by the client
 GET https://localhost:9443
@@ -186,6 +191,7 @@ localhost {
 	respond "This is a longer response that should definitely be compressed because it exceeds the minimum length."
 }
 ```
+HTTP 200
 
 # encode compresses when exceeding minimum length
 GET https://localhost:9443
@@ -214,6 +220,7 @@ localhost {
 	respond "This response can be compressed with zstd or gzip."
 }
 ```
+HTTP 200
 
 # encode picks the first listed encoder when the client accepts it
 GET https://localhost:9443

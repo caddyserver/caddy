@@ -17,6 +17,7 @@ localhost {
 	respond "Hello, World!"
 }
 ```
+HTTP 200
 
 # requests without `Authorization` header are rejected with 401
 GET https://localhost:9443

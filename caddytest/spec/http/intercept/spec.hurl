@@ -18,6 +18,7 @@ localhost {
 	respond "Original"
 }
 ```
+HTTP 200
 
 # intercept can add headers while passing the original body through
 GET https://localhost:9443
@@ -49,6 +50,7 @@ localhost {
 	respond "Original"
 }
 ```
+HTTP 200
 
 # intercept can completely replace response
 GET https://localhost:9443
@@ -60,9 +62,6 @@ body == "Intercepted response"
 
 
 # Configure Caddy with replace_status using an inline status code
-# NOTE: the next two scenarios document the intended behavior of replace_status
-# and currently fail due to an upstream bug in intercept's WriteHeader receiver.
-# Fixed in #7810
 POST http://localhost:2019/load
 Content-Type: text/caddyfile
 ```
@@ -79,6 +78,7 @@ localhost {
 	respond "Original" 200
 }
 ```
+HTTP 200
 
 # replace_status overrides the upstream status code while passing the body through
 GET https://localhost:9443/
@@ -110,6 +110,7 @@ localhost {
 	respond "ok" 200
 }
 ```
+HTTP 200
 
 # replace_status rewrites the status only when the matcher matches
 GET https://localhost:9443/boom

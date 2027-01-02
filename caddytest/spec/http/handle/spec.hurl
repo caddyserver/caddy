@@ -20,6 +20,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle matches first matching path
 GET https://localhost:9443/api/users
@@ -74,6 +75,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle evaluates named matchers correctly
 GET https://localhost:9443/api/users
@@ -124,6 +126,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle stops at first match (doesn't cascade)
 GET https://localhost:9443/foo
@@ -155,6 +158,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle can contain multiple directives
 GET https://localhost:9443/api/test
@@ -185,6 +189,7 @@ localhost {
 	}
 }
 ```
+HTTP 200
 
 # handle_path automatically strips prefix
 GET https://localhost:9443/api/v1/users

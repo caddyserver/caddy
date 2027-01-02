@@ -13,6 +13,7 @@ localhost {
 	respond {uri}
 }
 ```
+HTTP 200
 
 # strip_prefix removes the prefix from the URI
 GET https://localhost:9443/api/users
@@ -47,6 +48,7 @@ localhost {
 	respond {uri}
 }
 ```
+HTTP 200
 
 # strip_suffix removes the suffix from the URI
 GET https://localhost:9443/index.php
@@ -81,6 +83,7 @@ localhost {
 	respond {uri}
 }
 ```
+HTTP 200
 
 # replace substitutes all occurrences
 GET https://localhost:9443/old/path/old
@@ -106,6 +109,7 @@ localhost {
 	respond {uri}
 }
 ```
+HTTP 200
 
 # path_regexp replaces using regular expressions
 GET https://localhost:9443/123
@@ -131,6 +135,7 @@ localhost {
 	respond {query}
 }
 ```
+HTTP 200
 
 # query operations add parameters
 GET https://localhost:9443/?existing=value
@@ -156,6 +161,7 @@ localhost {
 	respond {query}
 }
 ```
+HTTP 200
 
 # query operations delete parameters
 GET https://localhost:9443/?keep=this&sensitive=secret
@@ -181,6 +187,7 @@ localhost {
 	respond {query}
 }
 ```
+HTTP 200
 
 # query operations rename parameters
 GET https://localhost:9443/?old=value

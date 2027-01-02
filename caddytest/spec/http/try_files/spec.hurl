@@ -14,6 +14,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # try_files tries the original path first
 GET https://localhost:9443/index.txt
@@ -58,6 +59,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # try_files uses final fallback when nothing matches
 GET https://localhost:9443/does-not-exist
@@ -83,6 +85,7 @@ localhost {
 	try_files {path} {path}/ =404
 }
 ```
+HTTP 200
 
 # try_files with =404 returns 404 when no files match
 GET https://localhost:9443/nonexistent
@@ -107,6 +110,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # try_files preserves query parameters
 GET https://localhost:9443/missing?param=value

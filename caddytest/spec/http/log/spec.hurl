@@ -6,13 +6,14 @@
 # `roll_disabled` keeps the writer as a plain os.File so writes are
 # visible to the next read without lumberjack rotation games.
 #
-# Files persist between runs; if you change a config block locally you
-# may want to `rm -rf /tmp/caddy-log-spec` before re-running. CI runners
-# start with a clean /tmp.
+# Each run has its own folder in /tmp/caddy-log-spec, so that it can't read the
+# logs of an earlier run.
 
 # Configure Caddy with the log directive writing to a real file
 POST http://localhost:2019/load
 Content-Type: text/caddyfile
+[Options]
+variable: run={{newUuid}}
 ```
 {
 	skip_install_trust
@@ -22,7 +23,7 @@ Content-Type: text/caddyfile
 }
 localhost {
 	log {
-		output file /tmp/caddy-log-spec/basic.log {
+		output file /tmp/caddy-log-spec/{{run}}/basic.log {
 			roll_disabled
 		}
 		format json
@@ -34,6 +35,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # Generate a logged request
 GET https://localhost:9443/from-basic
@@ -44,7 +46,7 @@ HTTP 200
 body == "Logged response"
 
 # The log file exists and contains a JSON entry for the request above
-GET http://localhost:9081/basic.log
+GET http://localhost:9081/{{run}}/basic.log
 HTTP 200
 [Asserts]
 body contains "\"uri\":\"/from-basic\""
@@ -63,7 +65,7 @@ Content-Type: text/caddyfile
 }
 localhost {
 	log {
-		output file /tmp/caddy-log-spec/skip.log {
+		output file /tmp/caddy-log-spec/{{run}}/skip.log {
 			roll_disabled
 		}
 		format json
@@ -76,6 +78,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # Requests we want logged and requests we want skipped
 GET https://localhost:9443/skip-api
@@ -89,7 +92,7 @@ insecure: true
 HTTP 200
 
 # Logged path appears, skipped path does not
-GET http://localhost:9081/skip.log
+GET http://localhost:9081/{{run}}/skip.log
 HTTP 200
 [Asserts]
 body contains "\"uri\":\"/skip-api\""
@@ -108,7 +111,7 @@ Content-Type: text/caddyfile
 }
 localhost {
 	log {
-		output file /tmp/caddy-log-spec/append.log {
+		output file /tmp/caddy-log-spec/{{run}}/append.log {
 			roll_disabled
 		}
 		format json
@@ -122,6 +125,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # Request that should produce a log entry with the appended fields
 GET https://localhost:9443/append-target
@@ -131,7 +135,7 @@ insecure: true
 HTTP 200
 
 # Both appended fields are present in the JSON log entry
-GET http://localhost:9081/append.log
+GET http://localhost:9081/{{run}}/append.log
 HTTP 200
 [Asserts]
 body contains "\"uri\":\"/append-target\""
@@ -151,13 +155,13 @@ Content-Type: text/caddyfile
 }
 localhost {
 	log api_log {
-		output file /tmp/caddy-log-spec/name_api.log {
+		output file /tmp/caddy-log-spec/{{run}}/name_api.log {
 			roll_disabled
 		}
 		format json
 	}
 	log static_log {
-		output file /tmp/caddy-log-spec/name_static.log {
+		output file /tmp/caddy-log-spec/{{run}}/name_static.log {
 			roll_disabled
 		}
 		format json
@@ -171,6 +175,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # Drive requests into each logger
 GET https://localhost:9443/api/probe
@@ -184,14 +189,14 @@ insecure: true
 HTTP 200
 
 # api_log only contains /api entries
-GET http://localhost:9081/name_api.log
+GET http://localhost:9081/{{run}}/name_api.log
 HTTP 200
 [Asserts]
 body contains "\"uri\":\"/api/probe\""
 body not contains "\"uri\":\"/static/style.css\""
 
 # static_log only contains /static entries
-GET http://localhost:9081/name_static.log
+GET http://localhost:9081/{{run}}/name_static.log
 HTTP 200
 [Asserts]
 body contains "\"uri\":\"/static/style.css\""
@@ -210,7 +215,7 @@ Content-Type: text/caddyfile
 }
 localhost {
 	log {
-		output file /tmp/caddy-log-spec/named_matcher.log {
+		output file /tmp/caddy-log-spec/{{run}}/named_matcher.log {
 			roll_disabled
 		}
 		format json
@@ -224,6 +229,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # One logged path and two skipped paths
 GET https://localhost:9443/named-api
@@ -242,7 +248,7 @@ insecure: true
 HTTP 200
 
 # Only the non-skipped path is present
-GET http://localhost:9081/named_matcher.log
+GET http://localhost:9081/{{run}}/named_matcher.log
 HTTP 200
 [Asserts]
 body contains "\"uri\":\"/named-api\""

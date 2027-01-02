@@ -20,11 +20,11 @@ http://localhost:9080 {
 	}
 }
 ```
+HTTP 200
 
 # forward_auth allows request when auth endpoint returns 2xx
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -53,11 +53,11 @@ http://localhost:9080 {
 	}
 }
 ```
+HTTP 200
 
 # forward_auth blocks request when auth endpoint returns 4xx
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 401
 
@@ -87,11 +87,11 @@ http://localhost:9080 {
 	}
 }
 ```
+HTTP 200
 
 # forward_auth copies specified headers from auth response
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -121,11 +121,11 @@ http://localhost:9080 {
 	}
 }
 ```
+HTTP 200
 
 # forward_auth can send custom headers to auth endpoint
 GET https://localhost:9443/test/path
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]

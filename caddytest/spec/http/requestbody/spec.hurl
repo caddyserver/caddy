@@ -22,11 +22,11 @@ http://localhost:8000 {
 	respond "{http.request.body}"
 }
 ```
+HTTP 200
 
 # request_body accepts a body exactly at the configured size limit
 POST https://localhost:9443
 [Options]
-delay: 1s
 insecure: true
 ```
 ok
@@ -38,7 +38,6 @@ body == "ok\n"
 # request_body rejects a body larger than the configured size limit
 POST https://localhost:9443
 [Options]
-delay: 1s
 insecure: true
 ```
 Hello

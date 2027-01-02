@@ -13,6 +13,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # Root directive sets the file root for file_server
 GET https://localhost:9443/index.txt
@@ -39,6 +40,7 @@ localhost {
 	respond {http.vars.root}
 }
 ```
+HTTP 200
 
 # Root is set conditionally based on path matcher
 GET https://localhost:9443/api/test
@@ -74,6 +76,7 @@ localhost {
 	file_server
 }
 ```
+HTTP 200
 
 # Root can use placeholders
 GET https://localhost:9443/index.txt

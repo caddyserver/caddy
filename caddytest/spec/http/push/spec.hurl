@@ -1,97 +1,79 @@
-# push initiates HTTP/2 PUSH_PROMISE frames; libcurl does not surface pushed
-# streams as headers, so we only validate that push configurations parse and
-# do not break the response.
+# libcurl doesn't support HTTP/2 server push, so these tests read Caddy's debug
+# log to see what the handler tries to push. A site on :9081 serves that log.
+# Each run has its own folder in /tmp/caddy-push-spec, so that it can't read the
+# log of an earlier run.
 
-# Configure Caddy with a single push target
+# Configure Caddy with push targets, one of them gated by a matcher
 POST http://localhost:2019/load
 Content-Type: text/caddyfile
+[Options]
+variable: run={{newUuid}}
 ```
 {
+	debug
+	log {
+		output file /tmp/caddy-push-spec/{{run}}/targets.log {
+			roll_disabled
+		}
+		format json
+		include http.handlers.push
+	}
 	skip_install_trust
 	http_port     9080
 	https_port    9443
 	local_certs
 }
 localhost {
-	root * {{indexed_root}}
-	push /style.css
+	@html path *.html
+	push * /style.css
+	push @html /script.js
+	respond "Main"
+}
+:9081 {
+	root * /tmp/caddy-push-spec
 	file_server
 }
 ```
 HTTP 200
 
-# push does not break the response
-GET https://localhost:9443/index.html
-[Options]
-insecure: true
-HTTP 200
-
-
-# Configure Caddy with multiple push targets
-POST http://localhost:2019/load
-Content-Type: text/caddyfile
-```
-{
-	skip_install_trust
-	http_port     9080
-	https_port    9443
-	local_certs
-}
-localhost {
-	root * {{indexed_root}}
-	push /index.txt
-	push /index.html
-	respond "Main"
-}
-```
-HTTP 200
-
-# multiple push targets do not break the response
-GET https://localhost:9443
+# push does not change the response
+GET https://localhost:9443/page.html
 [Options]
 insecure: true
 HTTP 200
 [Asserts]
 body == "Main"
 
+GET https://localhost:9443/page.txt
+[Options]
+insecure: true
+HTTP 200
+[Asserts]
+body == "Main"
 
-# Configure Caddy with conditional push gated by a matcher
+# /style.css is pushed for both pages, /script.js only for the matching one
+GET http://localhost:9081/{{run}}/targets.log
+HTTP 200
+[Asserts]
+body matches /"uri":"\/page\.html".*"push_target":"\/style\.css"/
+body matches /"uri":"\/page\.html".*"push_target":"\/script\.js"/
+body matches /"uri":"\/page\.txt".*"push_target":"\/style\.css"/
+body not matches /"uri":"\/page\.txt".*"push_target":"\/script\.js"/
+
+
+# Configure Caddy with push driven by the Link header of the response
 POST http://localhost:2019/load
 Content-Type: text/caddyfile
 ```
 {
-	skip_install_trust
-	http_port     9080
-	https_port    9443
-	local_certs
-}
-localhost {
-	root * {{indexed_root}}
-	@html path *.html
-	push @html /index.txt
-	file_server
-}
-```
-HTTP 200
-
-# matching path still serves correctly
-GET https://localhost:9443/index.html
-[Options]
-insecure: true
-HTTP 200
-
-# non-matching path also serves correctly
-GET https://localhost:9443/index.txt
-[Options]
-insecure: true
-HTTP 200
-
-
-# Configure Caddy with push driven by upstream Link header
-POST http://localhost:2019/load
-Content-Type: text/caddyfile
-```
-{
+	debug
+	log {
+		output file /tmp/caddy-push-spec/{{run}}/link.log {
+			roll_disabled
+		}
+		format json
+		include http.handlers.push
+	}
 	skip_install_trust
 	http_port     9080
 	https_port    9443
@@ -102,14 +84,25 @@ localhost {
 	header Link "</preload.css>; rel=preload; as=style"
 	respond "Linked"
 }
+:9081 {
+	root * /tmp/caddy-push-spec
+	file_server
+}
 ```
 HTTP 200
 
-# bare push parses and forwards the Link header to the client
-GET https://localhost:9443/
+# the client still gets the Link header
+GET https://localhost:9443
 [Options]
 insecure: true
 HTTP 200
 [Asserts]
 header "Link" contains "</preload.css>"
 body == "Linked"
+
+# bare push takes the resources from the Link header
+GET http://localhost:9081/{{run}}/link.log
+HTTP 200
+[Asserts]
+body contains "pushing Link resources"
+body contains "/preload.css"

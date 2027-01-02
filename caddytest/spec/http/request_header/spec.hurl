@@ -13,6 +13,7 @@ localhost {
 	respond "{header.X-Custom-Header}"
 }
 ```
+HTTP 200
 
 # request_header adds headers to request
 GET https://localhost:9443
@@ -38,6 +39,7 @@ localhost {
 	respond "UA: {header.User-Agent}"
 }
 ```
+HTTP 200
 
 # request_header can remove headers
 GET https://localhost:9443
@@ -64,6 +66,7 @@ localhost {
 	respond "Host: {host}"
 }
 ```
+HTTP 200
 
 # request_header can replace Host header
 GET https://localhost:9443
@@ -89,6 +92,7 @@ localhost {
 	respond "Path: {header.X-Original-Path}"
 }
 ```
+HTTP 200
 
 # request_header can use placeholders
 GET https://localhost:9443/test/path
@@ -115,6 +119,7 @@ localhost {
 	respond "API: {header.X-API}"
 }
 ```
+HTTP 200
 
 # request_header applies conditionally based on matcher
 GET https://localhost:9443/api/test
@@ -151,6 +156,7 @@ localhost {
 	respond "{header.X-First},{header.X-Second},{header.X-Third}"
 }
 ```
+HTTP 200
 
 # multiple request_header directives are applied
 GET https://localhost:9443
@@ -180,6 +186,7 @@ http://localhost:9450 {
 	respond "{header.X-Custom-Header}"
 }
 ```
+HTTP 200
 
 # request_header adds header before reverse_proxy
 GET https://localhost:9443

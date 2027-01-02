@@ -17,6 +17,7 @@ localhost {
 	respond "{my_var}"
 }
 ```
+HTTP 200
 
 # map directive maps /foo to "bar"
 GET https://localhost:9443/foo
@@ -65,6 +66,7 @@ localhost {
 	respond "{result}"
 }
 ```
+HTTP 200
 
 # map with wildcard matches prefix
 GET https://localhost:9443/api/v1/users
@@ -121,6 +123,7 @@ localhost {
 	respond "{result}"
 }
 ```
+HTTP 200
 
 # map can use multiple placeholders in source
 GET https://localhost:9443/api
@@ -158,6 +161,7 @@ localhost {
 	respond "{result}"
 }
 ```
+HTTP 200
 
 # map can extract capture groups
 GET https://localhost:9443/user/42

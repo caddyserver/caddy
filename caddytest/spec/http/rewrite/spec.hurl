@@ -14,6 +14,7 @@ localhost {
 	respond {uri}
 }
 ```
+HTTP 200
 
 # simple scenario: rewriting /from to /to produces expected result of seeing /to
 GET https://localhost:9443/from
@@ -56,6 +57,7 @@ localhost {
 	respond {uri}
 }
 ```
+HTTP 200
 
 # a rewrite with query parameters affects the parameters
 GET https://localhost:9443/from?query_param=value

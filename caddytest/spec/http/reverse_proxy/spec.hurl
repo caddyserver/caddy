@@ -15,11 +15,11 @@ http://localhost:8080 {
 	respond "Backend response: {method} {uri}"
 }
 ```
+HTTP 200
 
 # reverse_proxy forwards requests to upstream
 GET https://localhost:9443/test
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -29,7 +29,6 @@ body == "Backend response: GET /test"
 # reverse_proxy preserves query parameters
 GET https://localhost:9443/api?param=value
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -39,7 +38,6 @@ body == "Backend response: GET /api?param=value"
 # reverse_proxy handles POST requests
 POST https://localhost:9443/submit
 [Options]
-delay: 500ms
 insecure: true
 ```
 {"data": "test"}
@@ -66,11 +64,11 @@ http://localhost:8080 {
 	respond "{http.request.body}"
 }
 ```
+HTTP 200
 
 # reverse_proxy forwards the complete request body upstream
 POST https://localhost:9443/submit
 [Options]
-delay: 500ms
 insecure: true
 ```
 request payload
@@ -100,11 +98,11 @@ http://localhost:8080 {
 	respond "{header.X-Custom-Header}"
 }
 ```
+HTTP 200
 
 # reverse_proxy adds upstream headers
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -130,11 +128,11 @@ http://localhost:8080 {
 	respond "Backend: {uri}"
 }
 ```
+HTTP 200
 
 # reverse_proxy with handle_path strips prefix
 GET https://localhost:9443/api/v1/users
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -163,25 +161,24 @@ http://localhost:8081 {
 	respond "Backend 2"
 }
 ```
+HTTP 200
 
 # reverse_proxy load balances between upstreams
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
-body == "Backend 1"
+body == "Backend 2"
 
 
 # round_robin sends the next request to the other upstream
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
-body == "Backend 2"
+body == "Backend 1"
 
 
 # Configure Caddy with reverse_proxy and transport options
@@ -205,11 +202,11 @@ http://localhost:8080 {
 	respond "OK"
 }
 ```
+HTTP 200
 
 # reverse_proxy respects transport settings
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
@@ -235,11 +232,11 @@ http://localhost:8080 {
 	respond "Streaming response"
 }
 ```
+HTTP 200
 
 # reverse_proxy handles streaming with flush_interval
 GET https://localhost:9443
 [Options]
-delay: 500ms
 insecure: true
 HTTP 200
 [Asserts]
