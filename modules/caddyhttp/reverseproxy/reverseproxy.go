@@ -686,6 +686,12 @@ func isExtendedConnectWebsocket(r *http.Request) bool {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	// Only tunnels for WebSocket and WebTransport are supported, as in
+	// httputil.ReverseProxy, which doesn't support any.
+	if r.Method == http.MethodConnect && !isExtendedConnectWebsocket(r) && !isWebTransportExtendedConnect(r) {
+		return caddyhttp.Error(http.StatusMethodNotAllowed, errors.New("CONNECT is only supported for WebSocket and WebTransport"))
+	}
+
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	// prepare the request for proxying; this is needed only once
