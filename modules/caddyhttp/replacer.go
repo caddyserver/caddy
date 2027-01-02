@@ -504,114 +504,12 @@ func getTLSReplacement(state *tls.ConnectionState, key string) (any, bool) {
 
 	field := strings.ToLower(key[len(reqTLSReplPrefix):])
 
-	if strings.HasPrefix(field, "client.") {
-		cert := getTLSPeerCert(state)
-		if cert == nil {
-			// these are computed, so an empty certificate would give them a value
-			switch field {
-			case "client.fingerprint", "client.serial", "client.certificate_pem":
-				return "", true
-			}
+	if suffix, ok := strings.CutPrefix(field, "client."); ok {
+		return getTLSCertReplacement(getTLSPeerCert(state), suffix)
+	}
 
-			// Instead of returning (nil, false) here, we set it to a dummy
-			// value to fix #7530. This way, even if there is no client cert,
-			// evaluating placeholders with ReplaceKnown() will still remove
-			// the placeholder, which would be expected. It is not expected
-			// for the placeholder to sometimes get removed based on whether
-			// the client presented a cert. We also do not return true here
-			// because we probably should remain accurate about whether a
-			// placeholder is, in fact, known or not.
-			// (This allocation may be slightly inefficient.)
-			cert = new(x509.Certificate)
-		}
-
-		// subject alternate names (SANs)
-		if strings.HasPrefix(field, "client.san.") {
-			field = field[len("client.san."):]
-			var fieldName string
-			var fieldValue any
-			switch {
-			case strings.HasPrefix(field, "dns_names"):
-				fieldName = "dns_names"
-				fieldValue = cert.DNSNames
-			case strings.HasPrefix(field, "emails"):
-				fieldName = "emails"
-				fieldValue = cert.EmailAddresses
-			case strings.HasPrefix(field, "ips"):
-				fieldName = "ips"
-				fieldValue = cert.IPAddresses
-			case strings.HasPrefix(field, "uris"):
-				fieldName = "uris"
-				fieldValue = cert.URIs
-			default:
-				return nil, false
-			}
-			field = field[len(fieldName):]
-
-			// if no index was specified, return the whole list
-			if field == "" {
-				return fieldValue, true
-			}
-			if len(field) < 2 || field[0] != '.' {
-				return nil, false
-			}
-			field = field[1:] // trim '.' between field name and index
-
-			// get the numeric index
-			idx, err := strconv.Atoi(field)
-			if err != nil || idx < 0 {
-				return nil, false
-			}
-
-			// access the indexed element and return it
-			switch v := fieldValue.(type) {
-			case []string:
-				if idx >= len(v) {
-					return nil, true
-				}
-				return v[idx], true
-			case []net.IP:
-				if idx >= len(v) {
-					return nil, true
-				}
-				return v[idx], true
-			case []*url.URL:
-				if idx >= len(v) {
-					return nil, true
-				}
-				return v[idx], true
-			}
-		}
-
-		switch field {
-		case "client.fingerprint":
-			return fmt.Sprintf("%x", sha256.Sum256(cert.Raw)), true
-		case "client.public_key", "client.public_key_sha256":
-			if cert.PublicKey == nil {
-				return nil, true
-			}
-			pubKeyBytes, err := marshalPublicKey(cert.PublicKey)
-			if err != nil {
-				return nil, true
-			}
-			if strings.HasSuffix(field, "_sha256") {
-				return fmt.Sprintf("%x", sha256.Sum256(pubKeyBytes)), true
-			}
-			return fmt.Sprintf("%x", pubKeyBytes), true
-		case "client.issuer":
-			return cert.Issuer, true
-		case "client.serial":
-			return cert.SerialNumber, true
-		case "client.subject":
-			return cert.Subject, true
-		case "client.certificate_pem":
-			block := pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}
-			return pem.EncodeToMemory(&block), true
-		case "client.certificate_der_base64":
-			return base64.StdEncoding.EncodeToString(cert.Raw), true
-		default:
-			return nil, false
-		}
+	if suffix, ok := strings.CutPrefix(field, "server."); ok {
+		return getTLSCertReplacement(getTLSLocalCert(state), suffix)
 	}
 
 	switch field {
@@ -657,6 +555,126 @@ func marshalPublicKey(pubKey any) ([]byte, error) {
 	return nil, fmt.Errorf("unrecognized public key type: %T", pubKey)
 }
 
+// getTLSCertReplacement resolves certificate placeholder fields (without the
+// "client." or "server." prefix) from cert. If cert is nil, known fields still
+// return an empty value with ok=true so ReplaceKnown does not leave literals.
+func getTLSCertReplacement(cert *x509.Certificate, field string) (any, bool) {
+	// subject alternate names (SANs)
+	if sanField, ok := strings.CutPrefix(field, "san."); ok {
+		var fieldName string
+		var fieldValue any
+		switch {
+		case strings.HasPrefix(sanField, "dns_names"):
+			fieldName = "dns_names"
+			if cert != nil {
+				fieldValue = cert.DNSNames
+			}
+		case strings.HasPrefix(sanField, "emails"):
+			fieldName = "emails"
+			if cert != nil {
+				fieldValue = cert.EmailAddresses
+			}
+		case strings.HasPrefix(sanField, "ips"):
+			fieldName = "ips"
+			if cert != nil {
+				fieldValue = cert.IPAddresses
+			}
+		case strings.HasPrefix(sanField, "uris"):
+			fieldName = "uris"
+			if cert != nil {
+				fieldValue = cert.URIs
+			}
+		default:
+			return nil, false
+		}
+		sanField = sanField[len(fieldName):]
+
+		// if no index was specified, return the whole list
+		if sanField == "" {
+			return fieldValue, true
+		}
+		if len(sanField) < 2 || sanField[0] != '.' {
+			return nil, false
+		}
+		sanField = sanField[1:] // trim '.' between field name and index
+
+		// get the numeric index
+		idx, err := strconv.Atoi(sanField)
+		if err != nil || idx < 0 {
+			return nil, false
+		}
+
+		// access the indexed element and return it
+		switch v := fieldValue.(type) {
+		case []string:
+			if idx >= len(v) {
+				return nil, true
+			}
+			return v[idx], true
+		case []net.IP:
+			if idx >= len(v) {
+				return nil, true
+			}
+			return v[idx], true
+		case []*url.URL:
+			if idx >= len(v) {
+				return nil, true
+			}
+			return v[idx], true
+		default:
+			return nil, true
+		}
+	}
+
+	switch field {
+	case "fingerprint":
+		if cert == nil {
+			return "", true
+		}
+		return fmt.Sprintf("%x", sha256.Sum256(cert.Raw)), true
+	case "public_key", "public_key_sha256":
+		if cert == nil || cert.PublicKey == nil {
+			return nil, true
+		}
+		pubKeyBytes, err := marshalPublicKey(cert.PublicKey)
+		if err != nil {
+			return nil, true
+		}
+		if strings.HasSuffix(field, "_sha256") {
+			return fmt.Sprintf("%x", sha256.Sum256(pubKeyBytes)), true
+		}
+		return fmt.Sprintf("%x", pubKeyBytes), true
+	case "issuer":
+		if cert == nil {
+			return "", true
+		}
+		return cert.Issuer, true
+	case "serial":
+		if cert == nil {
+			return "", true
+		}
+		return cert.SerialNumber, true
+	case "subject":
+		if cert == nil {
+			return "", true
+		}
+		return cert.Subject, true
+	case "certificate_pem":
+		if cert == nil {
+			return "", true
+		}
+		block := pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}
+		return pem.EncodeToMemory(&block), true
+	case "certificate_der_base64":
+		if cert == nil {
+			return "", true
+		}
+		return base64.StdEncoding.EncodeToString(cert.Raw), true
+	default:
+		return nil, false
+	}
+}
+
 // getTLSPeerCert retrieves the first peer certificate from a TLS session.
 // Returns nil if no peer cert is in use.
 func getTLSPeerCert(cs *tls.ConnectionState) *x509.Certificate {
@@ -664,6 +682,20 @@ func getTLSPeerCert(cs *tls.ConnectionState) *x509.Certificate {
 		return nil
 	}
 	return cs.PeerCertificates[0]
+}
+
+// getTLSLocalCert retrieves the leaf certificate presented by the server
+// during the TLS handshake. Returns nil if no local certificate is recorded
+// (e.g., on resumed TLS sessions) or if it cannot be parsed.
+func getTLSLocalCert(cs *tls.ConnectionState) *x509.Certificate {
+	if len(cs.LocalCertificate) == 0 {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(cs.LocalCertificate[0])
+	if err != nil {
+		return nil
+	}
+	return cert
 }
 
 type requestID struct {

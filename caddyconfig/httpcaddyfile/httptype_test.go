@@ -657,3 +657,24 @@ func TestAmbiguousSites(t *testing.T) {
 		}
 	}
 }
+
+func TestTLSServerCertShorthands(t *testing.T) {
+	repl := NewShorthandReplacer()
+	for _, tc := range []struct {
+		shorthand string
+		full      string
+	}{
+		{"{tls_server_fingerprint}", "{http.request.tls.server.fingerprint}"},
+		{"{tls_server_issuer}", "{http.request.tls.server.issuer}"},
+		{"{tls_server_serial}", "{http.request.tls.server.serial}"},
+		{"{tls_server_subject}", "{http.request.tls.server.subject}"},
+		{"{tls_server_certificate_pem}", "{http.request.tls.server.certificate_pem}"},
+		{"{tls_server_certificate_der_base64}", "{http.request.tls.server.certificate_der_base64}"},
+	} {
+		seg := caddyfile.Segment{{Text: tc.shorthand}}
+		repl.ApplyToSegment(&seg)
+		if seg[0].Text != tc.full {
+			t.Errorf("shorthand %s expanded to %s, want %s", tc.shorthand, seg[0].Text, tc.full)
+		}
+	}
+}
