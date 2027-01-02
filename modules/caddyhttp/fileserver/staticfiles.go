@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -113,6 +114,11 @@ type FileServer struct {
 	// sanitize the request URI to prevent directory traversal, files (including
 	// links) within the site root may be directly accessed based on the request
 	// path. Files and folders within the root should be secure and trustworthy.
+	//
+	// Caddy's own data and config directories are not served, even if they are
+	// inside the root or are the root itself. To publish something from inside
+	// of them, such as the root certificate of the local CA, use the directory
+	// that contains it as the root.
 	Root string `json:"root,omitempty"`
 
 	// A list of files or folders to hide; the file server will pretend as if
@@ -188,6 +194,10 @@ type FileServer struct {
 	// true if no Hide entry needs the replacer, so Hide can be used as is
 	hideStatic bool
 
+	// Caddy's own directories are not served, which is logged as a warning once
+	appDirs     appDirs
+	appDirsWarn *sync.Once
+
 	logger *zap.Logger
 }
 
@@ -217,9 +227,13 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 		fsrv.IndexNames = defaultIndexNames
 	}
 
+	ownDirs := []string{caddy.AppDataDir(), caddy.AppConfigDir()}
+	fsrv.appDirs = newAppDirs(ownDirs...)
+	fsrv.appDirsWarn = new(sync.Once)
+
 	// a relative data or config directory sits under the working directory and
 	// holds private keys or the last saved configuration, so hide it
-	for _, dir := range []string{caddy.AppDataDir(), caddy.AppConfigDir()} {
+	for _, dir := range ownDirs {
 		if filepath.IsAbs(dir) {
 			continue
 		}
@@ -355,12 +369,25 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
 
+	// the root may contain Caddy's own directories, but they are not part of the
+	// site; check this before the response depends on anything inside of them
+	fsrv.appDirs.refreshNames()
+	if fsrv.appDirs.contain(fileSystem, root, filename, info) {
+		fsrv.logAppDirs(root, filename)
+		return fsrv.notFound(w, r, next)
+	}
+
 	// if the request mapped to a directory, see if
 	// there is an index file we can serve
 	var implicitIndexFile bool
 	if info.IsDir() && len(fsrv.IndexNames) > 0 {
 		for _, indexPage := range fsrv.IndexNames {
 			indexPage := repl.ReplaceAll(indexPage, "")
+			if runtime.GOOS == "windows" && (strings.Contains(indexPage, ":") || caddyhttp.HasWindowsShortName(indexPage)) {
+				// a placeholder can make this a part of the request, so what is
+				// rejected in its path must not get around file hiding here either
+				continue
+			}
 			indexPath := caddyhttp.SanitizedPathJoin(filename, indexPage)
 			if fileHidden(indexPath, filesToHide) {
 				// pretend this file doesn't exist
@@ -375,6 +402,13 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 			indexInfo, err := fs.Stat(fileSystem, indexPath)
 			if err != nil {
+				continue
+			}
+
+			// the name of an index file can be a path, so it does not have to be
+			// in the directory that we checked above
+			if fsrv.appDirs.below(fileSystem, filename, indexPath, indexInfo) {
+				fsrv.logAppDirs(root, indexPath)
 				continue
 			}
 
@@ -500,6 +534,11 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 			}
 			continue
 		}
+		// like the name of an index file, the suffix can be a path
+		if fsrv.appDirs.below(fileSystem, filepath.Dir(filename), compressedFilename, compressedInfo) {
+			fsrv.logAppDirs(root, compressedFilename)
+			continue
+		}
 		if c := fsrv.logger.Check(zapcore.DebugLevel, "opening compressed sidecar file"); c != nil {
 			c.Write(zap.String("filename", compressedFilename), zap.Error(err))
 		}
@@ -521,7 +560,7 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 
 		// try to get the etag from pre computed files if an etag suffix list was provided
 		if etag == "" && fsrv.EtagFileExtensions != nil {
-			etag, err = fsrv.getEtagFromFile(fileSystem, compressedFilename)
+			etag, err = fsrv.getEtagFromFile(fileSystem, root, compressedFilename)
 			if err != nil {
 				return err
 			}
@@ -555,7 +594,7 @@ func (fsrv *FileServer) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 		defer file.Close()
 		// try to get the etag from pre computed files if an etag suffix list was provided
 		if etag == "" && fsrv.EtagFileExtensions != nil {
-			etag, err = fsrv.getEtagFromFile(fileSystem, filename)
+			etag, err = fsrv.getEtagFromFile(fileSystem, root, filename)
 			if err != nil {
 				return err
 			}
@@ -830,6 +869,21 @@ func foldCase(s string) string {
 	return strings.Map(func(r rune) rune { return unicode.ToLower(unicode.ToUpper(r)) }, s)
 }
 
+// logAppDirs logs that filename is treated as missing because it is in one of
+// Caddy's own directories. Nobody configured that, so the level is one that is
+// enabled by default, but only once, because clients can repeat the request at
+// will.
+func (fsrv *FileServer) logAppDirs(root, filename string) {
+	level := zapcore.DebugLevel
+	fsrv.appDirsWarn.Do(func() { level = zapcore.WarnLevel })
+	if c := fsrv.logger.Check(level, "not serving Caddy's own data or config directory; to publish a part of it, use that part as the site root"); c != nil {
+		c.Write(
+			zap.String("filename", filename),
+			zap.String("site_root", root),
+		)
+	}
+}
+
 // notFound returns a 404 error or, if pass-thru is enabled,
 // it calls the next handler in the chain.
 func (fsrv *FileServer) notFound(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
@@ -877,10 +931,17 @@ func calculateEtag(d os.FileInfo) string {
 	return string(b)
 }
 
-// Finds the first corresponding etag file for a given file in the file system and return its content
-func (fsrv *FileServer) getEtagFromFile(fileSystem fs.FS, filename string) (string, error) {
+// Finds the first corresponding etag file for a given file in the file system and return its content.
+// Etag files in Caddy's own directories are skipped; the given file itself must have been checked already.
+func (fsrv *FileServer) getEtagFromFile(fileSystem fs.FS, root, filename string) (string, error) {
 	for _, suffix := range fsrv.EtagFileExtensions {
 		etagFilename := filename + suffix
+		// the info of the given file is of no use for this, because the file system
+		// can be an overlay that has the etag file from somewhere else
+		if fsrv.appDirs.contain(fileSystem, root, etagFilename, nil) {
+			fsrv.logAppDirs(root, etagFilename)
+			continue
+		}
 		etag, err := fs.ReadFile(fileSystem, etagFilename)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
