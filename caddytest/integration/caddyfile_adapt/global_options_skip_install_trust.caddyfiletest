@@ -147,12 +147,6 @@ acme-bar.example.com {
 				"policies": [
 					{
 						"subjects": [
-							"acme-bar.example.com",
-							"acme.example.com"
-						]
-					},
-					{
-						"subjects": [
 							"a.example.com"
 						],
 						"issuers": [

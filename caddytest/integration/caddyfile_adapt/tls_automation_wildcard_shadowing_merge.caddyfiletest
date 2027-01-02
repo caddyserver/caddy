@@ -1,7 +1,8 @@
-# Identical policies for "a.example.com, b.example.com" and "*.api.example.com"
-# must not be merged: the wildcard would move before the policy for
-# "foo.api.example.com" and match that name first. force_automate makes
-# foo.api.example.com get its own certificate instead of using the wildcard's.
+# Specificity ordering places "foo.api.example.com" before "*.api.example.com"
+# and keeps the server-block order ahead of "a.example.com, b.example.com", so
+# the two trailing acme policies sit adjacent and merge without shadowing
+# foo.api.example.com. force_automate makes foo.api.example.com get its own
+# certificate instead of using the wildcard's.
 a.example.com, b.example.com {
 	tls {
 		issuer acme
@@ -84,17 +85,6 @@ foo.api.example.com {
 				"policies": [
 					{
 						"subjects": [
-							"a.example.com",
-							"b.example.com"
-						],
-						"issuers": [
-							{
-								"module": "acme"
-							}
-						]
-					},
-					{
-						"subjects": [
 							"foo.api.example.com"
 						],
 						"issuers": [
@@ -105,6 +95,8 @@ foo.api.example.com {
 					},
 					{
 						"subjects": [
+							"a.example.com",
+							"b.example.com",
 							"*.api.example.com"
 						],
 						"issuers": [
