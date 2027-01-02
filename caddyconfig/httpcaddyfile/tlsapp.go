@@ -404,6 +404,11 @@ func (st ServerType) buildTLSApp(
 		tlsApp.Automation.StorageCleanInterval = storageCleanInterval
 	}
 
+	// set how often manually loaded certificate files are checked for changes
+	if certReloadInterval, ok := options["cert_reload_interval"].(caddy.Duration); ok {
+		tlsApp.CertReloadInterval = certReloadInterval
+	}
+
 	// set the expired certificates renew interval if configured
 	if renewCheckInterval, ok := options["renew_interval"].(caddy.Duration); ok {
 		if tlsApp.Automation == nil {

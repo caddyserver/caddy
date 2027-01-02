@@ -42,6 +42,7 @@ func init() {
 	RegisterGlobalOption("storage", parseOptStorage)
 	RegisterGlobalOption("storage_check", parseStorageCheck)
 	RegisterGlobalOption("storage_clean_interval", parseStorageCleanInterval)
+	RegisterGlobalOption("cert_reload_interval", parseCertReloadInterval)
 	RegisterGlobalOption("renew_interval", parseOptDuration)
 	RegisterGlobalOption("ocsp_interval", parseOptDuration)
 	RegisterGlobalOption("acme_ca", parseOptSingleString)
@@ -213,6 +214,25 @@ func parseStorageCheck(d *caddyfile.Dispenser, _ any) (any, error) {
 		return "", d.Errf("storage_check must be 'off'")
 	}
 	return val, nil
+}
+
+func parseCertReloadInterval(d *caddyfile.Dispenser, _ any) (any, error) {
+	d.Next() // consume option name
+	if !d.NextArg() {
+		return nil, d.ArgErr()
+	}
+	val := d.Val()
+	if d.NextArg() {
+		return nil, d.ArgErr()
+	}
+	if val == "off" {
+		return caddy.Duration(-1), nil
+	}
+	dur, err := caddy.ParseDuration(val)
+	if err != nil {
+		return nil, d.Errf("cert_reload_interval must be a duration or 'off': %v", err)
+	}
+	return caddy.Duration(dur), nil
 }
 
 func parseStorageCleanInterval(d *caddyfile.Dispenser, _ any) (any, error) {

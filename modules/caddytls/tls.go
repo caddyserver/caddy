@@ -114,6 +114,14 @@ type TLS struct {
 	// EXPERIMENTAL. Subject to change.
 	DisableStorageClean bool `json:"disable_storage_clean,omitempty"`
 
+	// How often to check whether manually loaded certificate files
+	// (from `load_files` and `load_folders`, and from `load_storage`
+	// if it has `reload` enabled) have changed, and load them again
+	// if so. If a file is missing or invalid, its current certificate
+	// stays in use. A negative value disables the checks.
+	// Default: 10m
+	CertReloadInterval caddy.Duration `json:"cert_reload_interval,omitempty"`
+
 	// Enable Encrypted ClientHello (ECH). ECH protects the server name
 	// (SNI) and other sensitive parameters of a normally-plaintext TLS
 	// ClientHello during a handshake.
@@ -151,7 +159,14 @@ type TLS struct {
 	// set of subjects with managed certificates,
 	// and hashes of manually-loaded certificates
 	// (managing's value is an optional issuer key, for distinction)
-	managing, loaded map[string]string
+	managing map[string]string
+	loaded   map[string]loadedCert
+
+	// guards loaded, certFiles and cleanedUp once the app is started
+	loadedMu    *sync.Mutex
+	certFiles   map[string]loadedCertFile
+	cleanedUp   bool
+	loadedMagic *certmagic.Config
 }
 
 // CaddyModule returns the Caddy module information.
@@ -172,9 +187,11 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 	t.ctx = ctx
 	t.logger = ctx.Logger()
 	repl := caddy.NewReplacer()
-	t.managing, t.loaded = make(map[string]string), make(map[string]string)
+	t.managing, t.loaded = make(map[string]string), make(map[string]loadedCert)
 	t.serverNames = make(map[string]serverNameRegistration)
 	t.serverNamesMu = new(sync.Mutex)
+	t.loadedMu = new(sync.Mutex)
+	t.certFiles = make(map[string]loadedCertFile)
 
 	// set up default DNS module, if any, and make sure it implements all the
 	// common libdns interfaces, since it could be used for a variety of things
@@ -273,17 +290,28 @@ func (t *TLS) Provision(ctx caddy.Context) error {
 		DisableStorageCheck: t.DisableStorageCheck,
 	})
 	certCacheMu.RUnlock()
+	t.loadedMagic = magic
 	for _, loader := range t.certificateLoaders {
+		isFiles, err := eachCertFile(loader, func(file certFile) error {
+			if _, err := t.reloadCertFile(ctx, file); err != nil {
+				return fmt.Errorf("%s: %w", file.name, err)
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("loading certificates: %v", err)
+		}
+		if isFiles {
+			continue
+		}
 		certs, err := loader.LoadCertificates()
 		if err != nil {
 			return fmt.Errorf("loading certificates: %v", err)
 		}
 		for _, cert := range certs {
-			hash, err := magic.CacheUnmanagedTLSCertificate(ctx, cert.Certificate, cert.Tags)
-			if err != nil {
+			if _, err := t.cacheLoadedCert(ctx, cert); err != nil {
 				return fmt.Errorf("caching unmanaged certificate: %v", err)
 			}
-			t.loaded[hash] = ""
 		}
 	}
 
@@ -507,6 +535,8 @@ func (t *TLS) Start() error {
 		}(t.bgCtx)
 	}
 
+	t.keepCertFilesReloaded()
+
 	if !t.DisableStorageClean {
 		// start the storage cleaner goroutine and ticker,
 		// which cleans out expired certificates and more
@@ -537,17 +567,27 @@ func (t *TLS) Cleanup() error {
 		t.SessionTickets.stop()
 	}
 
+	// remove manually loaded certificates that no other config uses
+	if t.loadedMu != nil {
+		t.loadedMu.Lock()
+		t.cleanedUp = true
+		for hash, cert := range t.loaded {
+			releaseCert(cert.id, hash, cert.count)
+		}
+		clear(t.loaded)
+		t.loadedMu.Unlock()
+	}
+
 	// if a new TLS app was loaded, remove certificates from the cache that are no longer
-	// being managed or loaded by the new config; if there is no more TLS app running,
+	// being managed by the new config; if there is no more TLS app running,
 	// then stop cert maintenance and let the cert cache be GC'ed
 	if nextTLS, err := caddy.ActiveContext().AppIfConfigured("tls"); err == nil && nextTLS != nil {
 		nextTLSApp := nextTLS.(*TLS)
 
-		// compute which certificates were managed or loaded into the cert cache by this
-		// app instance (which is being stopped) that are not managed or loaded by the
+		// compute which certificates were managed by this
+		// app instance (which is being stopped) that are not managed by the
 		// new app instance (which just started), and remove them from the cache
 		var noLongerManaged []certmagic.SubjectIssuer
-		var noLongerLoaded []string
 		reManage := make(map[string]struct{})
 		for subj, currentIssuerKey := range t.managing {
 			// It's a bit nuanced: managed certs can sometimes be different enough that we have to
@@ -570,18 +610,12 @@ func (t *TLS) Cleanup() error {
 				}
 			}
 		}
-		for hash := range t.loaded {
-			if _, ok := nextTLSApp.loaded[hash]; !ok {
-				noLongerLoaded = append(noLongerLoaded, hash)
-			}
-		}
 
 		// remove the certs; and if this config failed to start,
 		// let the cache use the running app again
 		certCacheMu.RLock()
 		certCache.SetOptions(nextTLSApp.cacheOpts)
 		certCache.RemoveManaged(noLongerManaged)
-		certCache.Remove(noLongerLoaded)
 		certCacheMu.RUnlock()
 
 		// give the new TLS app a "kick" to manage certs that it is configured for
@@ -952,7 +986,7 @@ func (t *TLS) HasCertificateForSubject(subject string) bool {
 	certCacheMu.RUnlock()
 	for _, cert := range allMatchingCerts {
 		// check if the cert is manually loaded by this config
-		if _, ok := t.loaded[cert.Hash()]; ok {
+		if t.hasLoaded(cert.Hash()) {
 			return true
 		}
 		// check if the cert is automatically managed by this config

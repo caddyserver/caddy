@@ -80,39 +80,56 @@ type CertKeyFilePair struct {
 func (fl FileLoader) LoadCertificates() ([]Certificate, error) {
 	certs := make([]Certificate, 0, len(fl))
 	for _, pair := range fl {
-		certData, err := os.ReadFile(pair.Certificate)
+		cert, err := pair.load(os.ReadFile)
 		if err != nil {
 			return nil, err
 		}
-		keyData, err := os.ReadFile(pair.Key)
-		if err != nil {
-			return nil, err
-		}
-
-		var cert tls.Certificate
-		switch pair.Format {
-		case "":
-			fallthrough
-
-		case "pem":
-			// if the start of the key file looks like an encrypted private key,
-			// reject it with a helpful error message
-			if strings.Contains(string(keyData[:40]), "ENCRYPTED") {
-				return nil, fmt.Errorf("encrypted private keys are not supported; please decrypt the key first")
-			}
-
-			cert, err = tls.X509KeyPair(certData, keyData)
-
-		default:
-			return nil, fmt.Errorf("unrecognized certificate/key encoding format: %s", pair.Format)
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		certs = append(certs, Certificate{Certificate: cert, Tags: pair.Tags})
+		certs = append(certs, cert)
 	}
 	return certs, nil
+}
+
+func (pair CertKeyFilePair) load(readFile func(name string) ([]byte, error)) (Certificate, error) {
+	certData, keyData, err := pair.read(readFile)
+	if err != nil {
+		return Certificate{}, err
+	}
+	return pair.parse(certData, keyData)
+}
+
+func (pair CertKeyFilePair) read(readFile func(name string) ([]byte, error)) (certData, keyData []byte, err error) {
+	certData, err = readFile(pair.Certificate)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyData, err = readFile(pair.Key)
+	return certData, keyData, err
+}
+
+func (pair CertKeyFilePair) parse(certData, keyData []byte) (Certificate, error) {
+	var cert tls.Certificate
+	var err error
+	switch pair.Format {
+	case "":
+		fallthrough
+
+	case "pem":
+		// if the start of the key file looks like an encrypted private key,
+		// reject it with a helpful error message
+		if strings.Contains(string(keyData[:min(40, len(keyData))]), "ENCRYPTED") {
+			return Certificate{}, fmt.Errorf("encrypted private keys are not supported; please decrypt the key first")
+		}
+
+		cert, err = tls.X509KeyPair(certData, keyData)
+
+	default:
+		return Certificate{}, fmt.Errorf("unrecognized certificate/key encoding format: %s", pair.Format)
+	}
+	if err != nil {
+		return Certificate{}, err
+	}
+
+	return Certificate{Certificate: cert, Tags: pair.Tags}, nil
 }
 
 // Interface guard

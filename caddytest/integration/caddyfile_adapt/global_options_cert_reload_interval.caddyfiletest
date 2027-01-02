@@ -1,0 +1,35 @@
+{
+	cert_reload_interval 1h
+}
+
+https://example.com {
+}
+----------
+{
+	"apps": {
+		"http": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"host": [
+										"example.com"
+									]
+								}
+							],
+							"terminal": true
+						}
+					]
+				}
+			}
+		},
+		"tls": {
+			"cert_reload_interval": 3600000000000
+		}
+	}
+}
