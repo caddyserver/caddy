@@ -291,6 +291,14 @@ func (fsrv *FileServer) Provision(ctx caddy.Context) error {
 				return fmt.Errorf("only max 2 sort options are allowed, but got %d", idx+1)
 			}
 		}
+
+		switch fsrv.Browse.SortMethod {
+		case "":
+			fsrv.Browse.SortMethod = sortMethodNatural
+		case sortMethodNatural, sortMethodLexical:
+		default:
+			return fmt.Errorf("unknown sort method '%s'; must be %s or %s", fsrv.Browse.SortMethod, sortMethodNatural, sortMethodLexical)
+		}
 	}
 
 	return nil

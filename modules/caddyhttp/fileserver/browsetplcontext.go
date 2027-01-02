@@ -189,6 +189,9 @@ type browseTemplateContext struct {
 	// Sorting order
 	Order string `json:"order,omitempty"`
 
+	// How names are compared: natural or lexical
+	SortMethod string `json:"sort_method,omitempty"`
+
 	// Display format (list or grid)
 	Layout string `json:"layout,omitempty"`
 
@@ -238,28 +241,27 @@ func (l *browseTemplateContext) applySortAndLimit(sortParam, orderParam, limitPa
 		}
 	}
 
-	if l.Order == "desc" {
-		switch l.Sort {
-		case sortByName:
-			sort.Sort(sort.Reverse(byName(*l)))
-		case sortByNameDirFirst:
-			sort.Sort(sort.Reverse(byNameDirFirst(*l)))
-		case sortBySize:
-			sort.Sort(sort.Reverse(bySize(*l)))
-		case sortByTime:
-			sort.Sort(sort.Reverse(byTime(*l)))
+	natural := l.SortMethod != sortMethodLexical
+	var sorter sort.Interface
+	switch {
+	case l.Sort == sortByName && natural:
+		sorter = byNameNatural{byName(*l)}
+	case l.Sort == sortByName:
+		sorter = byName(*l)
+	case l.Sort == sortByNameDirFirst && natural:
+		sorter = byNameDirFirstNatural{byNameDirFirst(*l)}
+	case l.Sort == sortByNameDirFirst:
+		sorter = byNameDirFirst(*l)
+	case l.Sort == sortBySize:
+		sorter = bySize(*l)
+	case l.Sort == sortByTime:
+		sorter = byTime(*l)
+	}
+	if sorter != nil {
+		if l.Order == sortOrderDesc {
+			sorter = sort.Reverse(sorter)
 		}
-	} else {
-		switch l.Sort {
-		case sortByName:
-			sort.Sort(byName(*l))
-		case sortByNameDirFirst:
-			sort.Sort(byNameDirFirst(*l))
-		case sortBySize:
-			sort.Sort(bySize(*l))
-		case sortByTime:
-			sort.Sort(byTime(*l))
-		}
+		sort.Sort(sorter)
 	}
 
 	if offsetParam != "" {
@@ -345,6 +347,9 @@ type (
 	byNameDirFirst browseTemplateContext
 	bySize         browseTemplateContext
 	byTime         browseTemplateContext
+
+	byNameNatural         struct{ byName }
+	byNameDirFirstNatural struct{ byNameDirFirst }
 )
 
 func (l byName) Len() int      { return len(l.Items) }
@@ -363,6 +368,17 @@ func (l byNameDirFirst) Less(i, j int) bool {
 		return l.Items[i].nameLower < l.Items[j].nameLower
 	}
 	// sort dir ahead of file
+	return l.Items[i].IsDir
+}
+
+func (l byNameNatural) Less(i, j int) bool {
+	return naturalLess(l.Items[i].nameLower, l.Items[j].nameLower)
+}
+
+func (l byNameDirFirstNatural) Less(i, j int) bool {
+	if l.Items[i].IsDir == l.Items[j].IsDir {
+		return naturalLess(l.Items[i].nameLower, l.Items[j].nameLower)
+	}
 	return l.Items[i].IsDir
 }
 
@@ -402,4 +418,7 @@ const (
 
 	sortOrderAsc  = "asc"
 	sortOrderDesc = "desc"
+
+	sortMethodNatural = "natural"
+	sortMethodLexical = "lexical"
 )

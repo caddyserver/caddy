@@ -67,6 +67,12 @@ type Browse struct {
 	// The first option must be `sort_by` and the second option must be `order` (if exists).
 	SortOptions []string `json:"sort,omitempty"`
 
+	// How to compare names when sorting by name: `natural` compares numbers
+	// by value, so that "file2" comes before "file10"; `lexical` compares
+	// character by character. Visitors can override it with the
+	// `sort_method` query parameter. Default: natural
+	SortMethod string `json:"sort_method,omitempty"`
+
 	// FileLimit limits the number of up to n DirEntry values in directory order.
 	FileLimit int `json:"file_limit,omitempty"`
 
@@ -265,6 +271,12 @@ func (fsrv *FileServer) browseApplyQueryParams(w http.ResponseWriter, r *http.Re
 		case sortOrderAsc, sortOrderDesc:
 			orderParam = item
 		}
+	}
+
+	listing.SortMethod = fsrv.Browse.SortMethod
+	switch param := r.URL.Query().Get("sort_method"); param {
+	case sortMethodNatural, sortMethodLexical:
+		listing.SortMethod = param
 	}
 
 	layoutParam := r.URL.Query().Get("layout")

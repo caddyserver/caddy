@@ -59,6 +59,7 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 //	    browse        [<template_file>] {
 //	        reveal_symlinks
 //	        sort              <options...>
+//	        sort_method       natural|lexical
 //	        file_limit        <limit>
 //	        plain_time_format <layout>
 //	    }
@@ -138,6 +139,16 @@ func (fsrv *FileServer) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 						default:
 							return d.Errf("unknown sort option '%s'", dVal)
 						}
+					}
+				case "sort_method":
+					if fsrv.Browse.SortMethod != "" {
+						return d.Err("sort_method is already set")
+					}
+					if !d.Args(&fsrv.Browse.SortMethod) || d.NextArg() {
+						return d.ArgErr()
+					}
+					if m := fsrv.Browse.SortMethod; m != sortMethodNatural && m != sortMethodLexical {
+						return d.Errf("unknown sort method '%s'; must be %s or %s", m, sortMethodNatural, sortMethodLexical)
 					}
 				case "file_limit":
 					fileLimit := d.RemainingArgs()
