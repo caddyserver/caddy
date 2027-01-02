@@ -163,11 +163,8 @@ func (ops *HeaderOps) Provision(_ caddy.Context) error {
 	}
 	for fieldName, replacements := range ops.Replace {
 		for i, r := range replacements {
-			// an empty search would match between every character; this is
-			// checked here rather than in validate() because users of
-			// HeaderOps (e.g. reverse_proxy) call Provision but not Validate
 			if r.Search == "" && r.SearchRegexp == "" {
-				return fmt.Errorf("replacement %d for header field '%s': search or search_regexp must be set", i, fieldName)
+				return fmt.Errorf("replacement %d for header field '%s': the text to search for cannot be empty", i, fieldName)
 			}
 			if r.SearchRegexp == "" {
 				continue
@@ -218,9 +215,6 @@ func (ops HeaderOps) validate() error {
 // Replacement describes a string replacement,
 // either a simple and fast substring search
 // or a slower but more powerful regex search.
-// Exactly one of Search or SearchRegexp must be
-// set. If the search is empty after placeholders
-// are expanded, the replacement is skipped.
 type Replacement struct {
 	// The substring to search for.
 	Search string `json:"search,omitempty"`
