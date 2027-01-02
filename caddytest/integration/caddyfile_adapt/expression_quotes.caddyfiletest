@@ -55,7 +55,10 @@ abort @g
 											],
 											"match": [
 												{
-													"expression": "{http.error.status_code} == 400"
+													"expression": {
+														"expr": "{http.error.status_code} == 400",
+														"name": "a"
+													}
 												}
 											]
 										},
@@ -68,7 +71,10 @@ abort @g
 											],
 											"match": [
 												{
-													"expression": "{http.error.status_code} == \"401\""
+													"expression": {
+														"expr": "{http.error.status_code} == \"401\"",
+														"name": "b"
+													}
 												}
 											]
 										},
@@ -81,7 +87,10 @@ abort @g
 											],
 											"match": [
 												{
-													"expression": "{http.error.status_code} == `402`"
+													"expression": {
+														"expr": "{http.error.status_code} == `402`",
+														"name": "c"
+													}
 												}
 											]
 										},

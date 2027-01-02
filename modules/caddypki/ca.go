@@ -179,8 +179,15 @@ func (ca *CA) Provision(ctx caddy.Context, id string, log *zap.Logger) error {
 	}
 
 	ca.mu.Lock()
+	defer ca.mu.Unlock()
 	ca.root, ca.interChain, ca.interKey = rootCert, interCertChain, interKey
-	ca.mu.Unlock()
+
+	// the PKI app also does this when it starts, but the TLS app may start
+	// first and would use an expired intermediate; if it fails, the stored
+	// one may still be valid, and maintenance tries again
+	if err := ca.renewIntermediateIfNeeded(ca.log); err != nil {
+		ca.log.Error("renewing intermediate certificate", zap.Error(err))
+	}
 
 	return nil
 }

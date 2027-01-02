@@ -800,4 +800,36 @@ func TestMatchExpressionUnmarshalCaddyfileRepeated(t *testing.T) {
 	}
 }
 
+func TestMatchExpressionUnmarshalCaddyfileNamesRegexp(t *testing.T) {
+	for _, input := range []string{
+		"expression path_regexp('^/v([0-9]+)/') && {http.request.method} == 'GET'",
+		"expression `path_regexp('^/v([0-9]+)/') && {http.request.method} == 'GET'`",
+	} {
+		d := caddyfile.NewTestDispenser(input)
+		d.SetContext(caddyfile.MatcherNameCtxKey, "api")
+		m := new(MatchExpression)
+		if err := m.UnmarshalCaddyfile(d); err != nil {
+			t.Fatalf("UnmarshalCaddyfile() error = %v", err)
+		}
+
+		caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+		defer cancel()
+		if err := m.Provision(caddyCtx); err != nil {
+			t.Fatalf("Provision() error = %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/v2/users", nil)
+		repl := caddy.NewReplacer()
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		addHTTPVarsToReplacer(repl, req, httptest.NewRecorder())
+
+		if matches, err := m.MatchWithError(req); err != nil || !matches {
+			t.Fatalf("MatchWithError() = %v, %v, want a match (expression: %s)", matches, err, m.Expr)
+		}
+		if got, _ := repl.GetString("http.regexp.api.1"); got != "2" {
+			t.Errorf("http.regexp.api.1 = %q, want 2 (expression: %s)", got, m.Expr)
+		}
+	}
+}
+
 func boolPtr(b bool) *bool { return &b }

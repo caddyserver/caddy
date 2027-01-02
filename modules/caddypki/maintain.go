@@ -75,28 +75,33 @@ func (p *PKI) renewCertsForCA(ca *CA) error {
 		}
 	}
 
-	// only maintain the intermediate if it's not manually provided in the config
-	if ca.Intermediate == nil {
-		if ca.needsRenewal(ca.interChain[0]) {
-			log.Info("intermediate expires soon; renewing",
-				zap.Duration("time_remaining", time.Until(ca.interChain[0].NotAfter)),
-			)
+	return ca.renewIntermediateIfNeeded(log)
+}
 
-			rootCert, rootKey, err := ca.loadOrGenRoot()
-			if err != nil {
-				return fmt.Errorf("loading root key: %v", err)
-			}
-			interCert, interKey, err := ca.genIntermediate(rootCert, rootKey)
-			if err != nil {
-				return fmt.Errorf("generating new certificate: %v", err)
-			}
-			ca.interChain, ca.interKey = []*x509.Certificate{interCert}, interKey
-
-			log.Info("renewed intermediate",
-				zap.Time("new_expiration", ca.interChain[0].NotAfter),
-			)
-		}
+// renewIntermediateIfNeeded renews the intermediate if it expires soon or has
+// expired, unless it's manually provided in the config. ca.mu must be locked.
+func (ca *CA) renewIntermediateIfNeeded(log *zap.Logger) error {
+	if ca.Intermediate != nil || !ca.needsRenewal(ca.interChain[0]) {
+		return nil
 	}
+
+	log.Info("intermediate expires soon; renewing",
+		zap.Duration("time_remaining", time.Until(ca.interChain[0].NotAfter)),
+	)
+
+	rootCert, rootKey, err := ca.loadOrGenRoot()
+	if err != nil {
+		return fmt.Errorf("loading root key: %v", err)
+	}
+	interCert, interKey, err := ca.genIntermediate(rootCert, rootKey)
+	if err != nil {
+		return fmt.Errorf("generating new certificate: %v", err)
+	}
+	ca.interChain, ca.interKey = []*x509.Certificate{interCert}, interKey
+
+	log.Info("renewed intermediate",
+		zap.Time("new_expiration", ca.interChain[0].NotAfter),
+	)
 
 	return nil
 }

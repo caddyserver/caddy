@@ -15,12 +15,16 @@
 package caddy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2/internal"
 )
@@ -836,5 +840,76 @@ func TestListenQUICWebTransportCapability(t *testing.T) {
 				t.Errorf("second listener SupportsWebTransport() = %v, want %v (pool reuses first creator's config)", got, tc.want)
 			}
 		})
+	}
+}
+
+// A packet for an unknown connection must be answered with a stateless reset. Listeners
+// must not share tokens, or one can be used to reset another's live connections.
+func TestListenQUICSendsStatelessReset(t *testing.T) {
+	reset := func() []byte {
+		probe, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := uint(probe.LocalAddr().(*net.UDPAddr).Port)
+		_ = probe.Close()
+
+		na := NetworkAddress{Network: "udp", Host: "127.0.0.1", StartPort: port, EndPort: port}
+		ln, err := na.ListenQUIC(context.Background(), 0, net.ListenConfig{}, ListenQUICOptions{
+			TLSConfig: &tls.Config{}, //nolint:gosec // test listener; no client handshake
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		client, err := net.Dial("udp", na.JoinHostPort(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+		// a short header packet, like on an established connection
+		if _, err := client.Write(append([]byte{0x40}, make([]byte, 99)...)); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, 1500)
+		n, err := client.Read(reply)
+		if err != nil {
+			t.Fatalf("no stateless reset received: %v", err)
+		}
+		// it looks like a short header packet and ends with the 16 byte token
+		if n < 21 || reply[0]&0x80 != 0 {
+			t.Fatalf("reply of %d bytes starting with %#x is not a stateless reset", n, reply[0])
+		}
+		return reply[n-16 : n]
+	}
+
+	if first, second := reset(), reset(); bytes.Equal(first, second) {
+		t.Error("two listeners use the same token for the same connection ID")
+	}
+}
+
+func TestLoadQUICResetSecret(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "caddy", "quic_reset.key")
+	load := func() []byte {
+		t.Helper()
+		secret, err := loadQUICResetSecret(path)
+		if err != nil || len(secret) != 32 {
+			t.Fatalf("got %d bytes, error: %v", len(secret), err)
+		}
+		return secret
+	}
+
+	first := load()
+	if !bytes.Equal(load(), first) {
+		t.Error("the secret was not reused")
+	}
+	if err := os.WriteFile(path, first[:5], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if replaced := load(); !bytes.Equal(load(), replaced) {
+		t.Error("a damaged secret was not replaced")
 	}
 }

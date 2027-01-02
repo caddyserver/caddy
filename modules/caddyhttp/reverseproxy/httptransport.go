@@ -318,26 +318,24 @@ func (h *HTTPTransport) NewTransport(caddyCtx caddy.Context) (*http.Transport, e
 				return nil, fmt.Errorf("unexpected proxy protocol version")
 			}
 
-			// The src and dst have to be of the same address family. As we don't know the original
-			// dst address (it's kind of impossible to know) and this address is generally of very
-			// little interest, we just set it to all zeros.
-			var destAddr net.Addr
-			switch {
-			case proxyProtocolInfo.AddrPort.Addr().Is4():
-				destAddr = &net.TCPAddr{
-					IP: net.IPv4zero,
-				}
-			case proxyProtocolInfo.AddrPort.Addr().Is6():
-				destAddr = &net.TCPAddr{
-					IP: net.IPv6zero,
-				}
-			default:
+			srcAddr := proxyProtocolInfo.AddrPort.Addr()
+			if !srcAddr.IsValid() {
 				return nil, fmt.Errorf("unexpected remote addr type in proxy protocol info")
 			}
+			// The destination is the upstream, since receivers like Envoy need its port.
+			// If only one of the addresses is IPv4, the header has it as IPv4-mapped IPv6.
+			destAddr, ok := conn.RemoteAddr().(*net.TCPAddr)
+			if !ok {
+				// upstreams like Unix sockets have no address that the header could contain
+				destAddr = &net.TCPAddr{IP: net.IPv6zero}
+				if srcAddr.Is4() {
+					destAddr.IP = net.IPv4zero
+				}
+			}
 			sourceAddr := &net.TCPAddr{
-				IP:   proxyProtocolInfo.AddrPort.Addr().AsSlice(),
+				IP:   srcAddr.AsSlice(),
 				Port: int(proxyProtocolInfo.AddrPort.Port()),
-				Zone: proxyProtocolInfo.AddrPort.Addr().Zone(),
+				Zone: srcAddr.Zone(),
 			}
 			header := proxyproto.HeaderProxyFromAddrs(proxyv, sourceAddr, destAddr)
 
