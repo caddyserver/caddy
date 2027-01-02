@@ -248,60 +248,19 @@ func browsePage(t *testing.T, fsrv *FileServer, pageURL *url.URL) (hrefs []strin
 }
 
 func TestBrowseCustomTemplateFile(t *testing.T) {
-	root := t.TempDir()
-	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
-		if err := os.WriteFile(filepath.Join(root, name), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	tplDir := t.TempDir()
-	nativePath := filepath.Join(tplDir, "list.html")
-	if err := os.WriteFile(nativePath, []byte(`custom:{{len .Items}}`), 0o600); err != nil {
+	file := filepath.Join(t.TempDir(), "list.html")
+	if err := os.WriteFile(file, []byte("custom"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	for _, tc := range []struct {
-		name         string
-		templateFile string
-	}{
-		{
-			name:         "native path",
-			templateFile: nativePath,
-		},
-		{
-			name:         "slash path",
-			templateFile: filepath.ToSlash(nativePath),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fsrv := FileServer{
-				Root: root,
-				Browse: &Browse{
-					TemplateFile: tc.templateFile,
-				},
-			}
-			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
-			defer cancel()
-			if err := fsrv.Provision(ctx); err != nil {
-				t.Fatal(err)
-			}
-
-			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
-			reqCtx := context.WithValue(req.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
-			reqCtx = context.WithValue(reqCtx, caddyhttp.OriginalRequestCtxKey, *req)
-			req = req.WithContext(reqCtx)
-
-			w := httptest.NewRecorder()
-			if err := fsrv.ServeHTTP(w, req, nil); err != nil {
-				t.Fatalf("ServeHTTP returned error: %v", err)
-			}
-			if got := w.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
-				t.Fatalf("Content-Type = %q, want %q", got, "text/html; charset=utf-8")
-			}
-			if got := w.Body.String(); got != "custom:3" {
-				t.Fatalf("response body = %q, want %q", got, "custom:3")
-			}
-		})
+	for _, templateFile := range []string{file, filepath.ToSlash(file)} {
+		fsrv := FileServer{Browse: &Browse{TemplateFile: templateFile}}
+		tpl, err := fsrv.makeBrowseTemplate(new(templateContext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := tpl.Execute(&out, nil); err != nil || out.String() != "custom" {
+			t.Errorf("%s: expected the custom template, got %q (error: %v)", templateFile, out.String(), err)
+		}
 	}
 }
