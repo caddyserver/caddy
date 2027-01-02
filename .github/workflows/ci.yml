@@ -154,6 +154,77 @@ jobs:
     #     echo "step_test ${{ steps.step_test.outputs.status }}\n"
     #     exit 1
 
+  # The integration tests are skipped with -short, so they need their own run
+  integration-test:
+    name: test (integration)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      with:
+        egress-policy: audit
+
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '~1.27.0'
+        check-latest: true
+
+    # -p 1 because both packages use the same ports
+    - name: Run tests
+      env:
+        GODEBUG: http2xconnect=1
+      run: go test -race -p 1 ./caddytest/...
+
+  spec-test:
+    name: test (Hurl specs)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      with:
+        egress-policy: audit
+
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '~1.27.0'
+        check-latest: true
+
+    - name: Build Caddy
+      working-directory: ./cmd/caddy
+      env:
+        CGO_ENABLED: 0
+      run: go build -v
+
+    - name: Start Caddy
+      run: ./cmd/caddy/caddy start > caddy.log 2>&1
+
+    # See caddytest/spec/README.md. This uses the Docker image, because the
+    # packages of Hurl need a library that newer versions of Ubuntu don't have
+    - name: Run specs
+      env:
+        HURL_IMAGE: ghcr.io/orange-opensource/hurl:8.0.1@sha256:49a02dc39d7084e5a6e8c57e2d4754ef102e4ee3761a02ef6dc0e305ab1a832d
+      run: |
+        docker run --rm --network host -v "$PWD:/caddy:ro" -w /caddy "$HURL_IMAGE" \
+          --test --jobs 1 --delay 20 \
+          --variables-file caddytest/spec/hurl_vars.properties \
+          caddytest/spec/setup.hurl caddytest/spec/http/*.hurl
+
+    - name: Print Caddy's log
+      if: failure()
+      run: cat caddy.log || true
+
   s390x-test:
     name: test (s390x on IBM Z)
     permissions:

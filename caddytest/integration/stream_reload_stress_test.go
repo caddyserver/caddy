@@ -24,7 +24,8 @@ import (
 const (
 	defaultStressStreamCount = 1
 	defaultStressReloadCount = 1
-	defaultStressCloseDelay  = 500 * time.Millisecond
+	// long enough for the reload and a heap profile to finish first, also with -race
+	defaultStressCloseDelay = 2 * time.Second
 )
 
 func TestReverseProxyReloadStressUpgradedStreamsHeapProfiles(t *testing.T) {
