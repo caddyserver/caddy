@@ -171,6 +171,66 @@ func TestStaticResponseEscapesHTML(t *testing.T) {
 	}
 }
 
+func TestStaticResponseRejectsInvalidHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		value string
+		want  bool // true = expect error
+	}{
+		{"nul", "Location", "foo\x00bar", true},
+		{"soh", "Location", "foo\x01bar", true},
+		{"vt", "Location", "foo\x0bbar", true},
+		{"ff", "Location", "foo\x0cbar", true},
+		{"del", "Location", "foo\x7fbar", true},
+		{"crlf with nul", "Location", "foo\r\n\x00bar", true},
+		{"bad name", "Bad Name", "ok", true},
+		{"empty name", "", "ok", true},
+		{"htab allowed", "X-Tab", "foo\tbar", false},
+		{"cr allowed", "X-Cr", "foo\rbar", false},
+		{"lf allowed", "X-Lf", "foo\nbar", false},
+		{"crlf allowed", "Content-Security-Policy", "default-src 'self';\r\nscript-src 'self'", false},
+		{"percent encoded", "Location", "foo%00bar", false},
+		{"empty value", "X-Empty", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := fakeRequest()
+			repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+			repl.Set("field", tc.field)
+			repl.Set("to", tc.value)
+			w := httptest.NewRecorder()
+
+			s := StaticResponse{
+				StatusCode: WeakString(strconv.Itoa(http.StatusFound)),
+				Headers: http.Header{
+					"X-Valid": {"kept-only-when-all-valid"},
+					"{field}": {"{to}"},
+				},
+			}
+
+			err := s.ServeHTTP(w, r, nil)
+			if tc.want {
+				if err == nil {
+					t.Fatalf("expected error for %q=%q, got nil", tc.field, tc.value)
+				}
+				if he, ok := err.(HandlerError); !ok || he.StatusCode != http.StatusBadRequest {
+					t.Fatalf("expected 400 HandlerError, got %T: %v", err, err)
+				}
+				if len(w.Header()) != 0 {
+					t.Fatalf("expected no headers written on error, got %v", w.Header())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := w.Header().Get(tc.field); got != tc.value {
+				t.Fatalf("%s = %q, want %q", tc.field, got, tc.value)
+			}
+		})
+	}
+}
+
 func TestStaticResponseMinimalJSONContentType(t *testing.T) {
 	for _, tc := range []struct {
 		body string

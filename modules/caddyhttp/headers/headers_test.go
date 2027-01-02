@@ -516,3 +516,180 @@ func TestReplaceDoesNotMutateSharedValues(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderOpsRejectsInvalidHeaders(t *testing.T) {
+	invalidValues := []string{
+		"foo\x00bar",
+		"foo\x01bar",
+		"foo\x0bbar",
+		"foo\x0cbar",
+		"foo\x7fbar",
+		"foo\r\n\x00bar",
+	}
+
+	allowedValues := []string{
+		"foo\tbar",
+		"foo\rbar",
+		"foo\nbar",
+		"default-src 'self';\r\nscript-src 'self'",
+	}
+
+	for _, okVal := range allowedValues {
+		t.Run(fmt.Sprintf("immediate_response_allowed_%q", okVal), func(t *testing.T) {
+			repl := caddy.NewReplacer()
+			repl.Set("val", okVal)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+			rr := httptest.NewRecorder()
+			h := Handler{
+				Response: &RespHeaderOps{
+					HeaderOps: &HeaderOps{
+						Set: http.Header{"Content-Security-Policy": {"{val}"}},
+					},
+				},
+			}
+			nextCalled := false
+			err := h.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+				nextCalled = true
+				return nil
+			}))
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", okVal, err)
+			}
+			if !nextCalled {
+				t.Fatal("expected next handler to run")
+			}
+			if got := rr.Header().Get("Content-Security-Policy"); got != okVal {
+				t.Fatalf("Content-Security-Policy = %q, want %q", got, okVal)
+			}
+		})
+	}
+
+	for _, bad := range invalidValues {
+		t.Run(fmt.Sprintf("immediate_response_%q", bad), func(t *testing.T) {
+			repl := caddy.NewReplacer()
+			repl.Set("to", bad)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+			rr := httptest.NewRecorder()
+			h := Handler{
+				Response: &RespHeaderOps{
+					HeaderOps: &HeaderOps{
+						Set: http.Header{"Location": {"{to}"}},
+					},
+				},
+			}
+			err := h.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+				t.Fatal("next handler should not run when response header is invalid")
+				return nil
+			}))
+			if err == nil {
+				t.Fatalf("expected error for %q, got nil", bad)
+			}
+			if he, ok := err.(caddyhttp.HandlerError); !ok || he.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected 400 HandlerError, got %T: %v", err, err)
+			}
+			if got := rr.Header().Get("Location"); got != "" {
+				t.Fatalf("expected Location not to be set, got %q", got)
+			}
+		})
+	}
+
+	t.Run("immediate_request_invalid_value", func(t *testing.T) {
+		repl := caddy.NewReplacer()
+		repl.Set("val", "foo\x00bar")
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		rr := httptest.NewRecorder()
+		h := Handler{
+			Request: &HeaderOps{
+				Set: http.Header{"X-Test": {"{val}"}},
+			},
+		}
+		err := h.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+			t.Fatal("next handler should not run when request header is invalid")
+			return nil
+		}))
+		if he, ok := err.(caddyhttp.HandlerError); !ok || he.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 HandlerError, got %T: %v", err, err)
+		}
+		if got := req.Header.Get("X-Test"); got != "" {
+			t.Fatalf("expected X-Test not to be set, got %q", got)
+		}
+	})
+
+	t.Run("apply_to_skips_invalid_and_keeps_valid", func(t *testing.T) {
+		repl := caddy.NewReplacer()
+		repl.Set("bad", "foo\x00bar")
+		repl.Set("bad_name", "Bad Name")
+		ops := &HeaderOps{
+			Add: http.Header{
+				"X-Add":      {"ok", "{bad}"},
+				"{bad_name}": {"ignored"},
+			},
+			Set: http.Header{
+				"Location":                {"{bad}"},
+				"Set-Cookie":              {"a=1", "b={bad}"},
+				"X-Tab":                   {"foo\tbar"},
+				"Content-Security-Policy": {"default-src 'self';\nscript-src 'self'"},
+			},
+			Replace: map[string][]Replacement{
+				"X-Repl": {{Search: "ok", Replace: "{bad}"}},
+			},
+		}
+		hdr := http.Header{
+			"Location":   {"/safe"},
+			"Set-Cookie": {"old=1"},
+			"X-Repl":     {"ok"},
+		}
+		ops.ApplyTo(hdr, repl)
+
+		if got := hdr.Values("X-Add"); !reflect.DeepEqual(got, []string{"ok"}) {
+			t.Errorf("X-Add = %q, want [\"ok\"]", got)
+		}
+		if _, exists := hdr["Bad Name"]; exists {
+			t.Errorf("invalid header name was written: %v", hdr)
+		}
+		if got := hdr.Get("Location"); got != "/safe" {
+			t.Errorf("Location = %q, want %q", got, "/safe")
+		}
+		if got := hdr.Values("Set-Cookie"); !reflect.DeepEqual(got, []string{"old=1"}) {
+			t.Errorf("Set-Cookie = %q, want [\"old=1\"]", got)
+		}
+		if got := hdr.Get("X-Tab"); got != "foo\tbar" {
+			t.Errorf("X-Tab = %q, want %q", got, "foo\tbar")
+		}
+		if got := hdr.Get("Content-Security-Policy"); got != "default-src 'self';\nscript-src 'self'" {
+			t.Errorf("Content-Security-Policy = %q, want %q", got, "default-src 'self';\nscript-src 'self'")
+		}
+		if got := hdr.Get("X-Repl"); got != "ok" {
+			t.Errorf("X-Repl = %q, want %q", got, "ok")
+		}
+	})
+
+	t.Run("deferred_response_skips_invalid", func(t *testing.T) {
+		repl := caddy.NewReplacer()
+		repl.Set("to", "foo\x00bar")
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		rr := httptest.NewRecorder()
+		h := Handler{
+			Response: &RespHeaderOps{
+				Deferred: true,
+				HeaderOps: &HeaderOps{
+					Set: http.Header{"Location": {"{to}"}},
+				},
+			},
+		}
+		err := h.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := rr.Header().Get("Location"); got != "" {
+			t.Fatalf("expected invalid deferred Location to be skipped, got %q", got)
+		}
+	})
+}
