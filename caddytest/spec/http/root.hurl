@@ -72,7 +72,7 @@ Content-Type: text/caddyfile
 }
 localhost {
 	vars folder "indexed"
-	root * caddytest/spec/http/file_server/assets/{vars.folder}
+	root * caddytest/spec/assets/{vars.folder}
 	file_server
 }
 ```

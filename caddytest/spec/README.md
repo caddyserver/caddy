@@ -10,9 +10,8 @@ everything that needs more than "HTTP in, HTTP out".
 spec/
 ├── hurl_vars.properties    # variables for all specs, like {{indexed_root}}
 ├── setup.hurl              # has to run first, see below
-└── http/<directive>/
-    ├── spec.hurl
-    └── assets/             # optional files for the spec
+├── assets/                 # files that the specs serve
+└── http/<directive>.hurl
 ```
 
 ## Running
@@ -33,7 +32,7 @@ go build -o cmd/caddy/caddy ./cmd/caddy
 
 hurl --test --jobs 1 --delay 20 \
   --variables-file caddytest/spec/hurl_vars.properties \
-  caddytest/spec/setup.hurl caddytest/spec/http/*/spec.hurl
+  caddytest/spec/setup.hurl caddytest/spec/http/*.hurl
 
 ./cmd/caddy/caddy stop
 ```

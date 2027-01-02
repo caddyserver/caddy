@@ -192,7 +192,7 @@ jobs:
         docker run --rm --network host -v "$PWD:/caddy:ro" -w /caddy "$HURL_IMAGE" \
           --test --jobs 1 --delay 20 \
           --variables-file caddytest/spec/hurl_vars.properties \
-          caddytest/spec/setup.hurl caddytest/spec/http/*/spec.hurl
+          caddytest/spec/setup.hurl caddytest/spec/http/*.hurl
 
     - name: Print Caddy's log
       if: failure()
