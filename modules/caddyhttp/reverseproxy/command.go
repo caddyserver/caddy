@@ -60,9 +60,11 @@ If serving HTTPS:
     CA instead of attempting to issue a public certificate.
 
 For proxying:
-  --transport selects the upstream transport. Supported values are "http"
-    (the default) and "fastcgi". When "fastcgi" is used, --insecure and
-    scheme prefixes on --to addresses are rejected.
+  --transport sets the protocol for the upstream, either "http" (the default)
+    or "fastcgi". Use "fastcgi" for applications with a built-in FastCGI
+    server, such as those using Go's net/http/fcgi or a similar library for
+    another language. They get all requests, like an HTTP server would. To
+    run PHP scripts with PHP-FPM, use php_fastcgi in a Caddyfile instead.
   --header-up can be used to set a request header to send to the upstream.
   --header-down can be used to set a response header to send back to the client.
   --change-host-header sets the Host header on the request to the address
@@ -74,7 +76,7 @@ For proxying:
 		CobraFunc: func(cmd *cobra.Command) {
 			cmd.Flags().StringP("from", "f", "localhost", "Address on which to receive traffic")
 			cmd.Flags().StringSliceP("to", "t", []string{}, "Upstream address(es) to which traffic should be sent")
-			cmd.Flags().StringP("transport", "", "http", "Upstream transport: http or fastcgi")
+			cmd.Flags().StringP("transport", "", "http", "Protocol for the upstream: http or fastcgi")
 			cmd.Flags().BoolP("change-host-header", "c", false, "Set upstream Host header to address of upstream")
 			cmd.Flags().BoolP("insecure", "", false, "Disable TLS verification (WARNING: DISABLES SECURITY BY NOT VERIFYING TLS CERTIFICATES!)")
 			cmd.Flags().BoolP("disable-redirects", "r", false, "Disable HTTP->HTTPS redirects")
@@ -99,16 +101,12 @@ func cmdReverseProxy(fs caddycmd.Flags) (int, error) {
 	accessLog := fs.Bool("access-log")
 	debug := fs.Bool("debug")
 
-	transport := strings.ToLower(strings.TrimSpace(fs.String("transport")))
-	switch transport {
-	case "", "http":
-		transport = "http"
-	case "fastcgi":
-		if insecure {
-			return caddy.ExitCodeFailedStartup, fmt.Errorf("--insecure is not valid with --transport fastcgi")
-		}
-	default:
+	transport := fs.String("transport")
+	if transport != "http" && transport != "fastcgi" {
 		return caddy.ExitCodeFailedStartup, fmt.Errorf("invalid --transport %q (supported: http, fastcgi)", transport)
+	}
+	if transport == "fastcgi" && insecure {
+		return caddy.ExitCodeFailedStartup, fmt.Errorf("--insecure is not valid with --transport fastcgi")
 	}
 
 	httpPort := strconv.Itoa(caddyhttp.DefaultHTTPPort)
@@ -165,10 +163,8 @@ func cmdReverseProxy(fs caddycmd.Flags) (int, error) {
 	}
 
 	// proceed to build the handler and server
-	var transportRaw json.RawMessage
-	if transport == "fastcgi" {
-		transportRaw = caddyconfig.JSONModuleObject(map[string]any{}, "protocol", "fastcgi", nil)
-	} else {
+	transportRaw := json.RawMessage(`{"protocol":"fastcgi"}`)
+	if transport == "http" {
 		ht := HTTPTransport{}
 		if toScheme == "https" {
 			ht.TLS = new(TLSConfig)
