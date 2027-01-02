@@ -156,6 +156,7 @@ tracing {
 }
 
 func TestTracing_ServeHTTP_Propagation_Without_Initial_Headers(t *testing.T) {
+	isolateTracerProvider(t)
 	ot := &Tracing{
 		SpanName: "mySpan",
 	}
@@ -186,6 +187,7 @@ func TestTracing_ServeHTTP_Propagation_Without_Initial_Headers(t *testing.T) {
 }
 
 func TestTracing_ServeHTTP_Propagation_With_Initial_Headers(t *testing.T) {
+	isolateTracerProvider(t)
 	ot := &Tracing{
 		SpanName: "mySpan",
 	}
@@ -217,6 +219,7 @@ func TestTracing_ServeHTTP_Propagation_With_Initial_Headers(t *testing.T) {
 }
 
 func TestTracing_ServeHTTP_Next_Error(t *testing.T) {
+	isolateTracerProvider(t)
 	ot := &Tracing{
 		SpanName: "mySpan",
 	}
@@ -284,6 +287,7 @@ func TestTracing_JSON_Configuration(t *testing.T) {
 }
 
 func TestTracing_OpenTelemetry_Span_Attributes(t *testing.T) {
+	tp := isolateTracerProvider(t)
 	// Create an in-memory span recorder to capture actual span data
 	spanRecorder := tracetest.NewSpanRecorder()
 	provider := trace.NewTracerProvider(
@@ -332,16 +336,8 @@ func TestTracing_OpenTelemetry_Span_Attributes(t *testing.T) {
 	caddyCtx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	defer cancel()
 
-	// Override the global tracer provider with our test provider
-	// This is a bit hacky but necessary to capture the actual spans
-	originalProvider := globalTracerProvider
-	globalTracerProvider = &tracerProvider{
-		tracerProvider:         provider,
-		tracerProvidersCounter: 1, // Simulate one user
-	}
-	defer func() {
-		globalTracerProvider = originalProvider
-	}()
+	// Use the in-memory provider to capture the actual spans.
+	tp.tracerProvider = provider
 
 	// Provision the tracing module
 	if err := ot.Provision(caddyCtx); err != nil {
@@ -395,6 +391,94 @@ func TestTracing_OpenTelemetry_Span_Attributes(t *testing.T) {
 	}
 
 	t.Logf("Recorded span attributes: %+v", actualAttributes)
+}
+
+func TestTracingCleanupAfterFailedProvision(t *testing.T) {
+	tp := isolateTracerProvider(t)
+	t.Setenv("OTEL_TRACES_EXPORTER", "nonexistent")
+	var failed Tracing
+	if err := failed.Provision(caddy.Context{}); err == nil || !strings.Contains(err.Error(), "creating trace exporter error") {
+		t.Fatalf("expected trace exporter creation failure, got %v", err)
+	}
+
+	// Another module acquires a provider before the failed module is cleaned up.
+	// The exporter is only created when no provider exists.
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	var active Tracing
+	if err := active.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	provider := tp.tracerProvider
+	if err := failed.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if tp.tracerProvider != provider || tp.tracerProvidersCounter != 1 {
+		t.Fatal("cleanup after failed provisioning affected the active provider")
+	}
+	_, span := provider.Tracer("test").Start(context.Background(), "active span")
+	recording := span.IsRecording()
+	span.End()
+	if !recording {
+		t.Fatal("active provider stopped recording spans")
+	}
+	if err := active.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTracingCleanupIdempotent(t *testing.T) {
+	tp := isolateTracerProvider(t)
+	var first, second, unprovisioned Tracing
+	if err := first.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	provider := tp.tracerProvider
+	if err := unprovisioned.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if tp.tracerProvider != provider || tp.tracerProvidersCounter != 2 {
+		t.Fatal("cleanup of an unprovisioned module affected the active provider")
+	}
+	for i := 0; i < 2; i++ {
+		if err := first.Cleanup(); err != nil {
+			t.Fatal(err)
+		}
+		if tp.tracerProvider != provider || tp.tracerProvidersCounter != 1 {
+			t.Fatalf("cleanup call %d affected another module's reference", i+1)
+		}
+	}
+	if err := second.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if tp.tracerProvider != nil || tp.tracerProvidersCounter != 0 {
+		t.Fatal("last cleanup did not release the provider")
+	}
+	if err := unprovisioned.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// isolateTracerProvider gives each test its own provider without network exports.
+func isolateTracerProvider(t *testing.T) *tracerProvider {
+	t.Helper()
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
+	t.Setenv("OTEL_PROPAGATORS", "tracecontext,baggage")
+	original := globalTracerProvider
+	tp := &tracerProvider{shutdownTimeout: defaultShutdownTimeout}
+	globalTracerProvider = tp
+	t.Cleanup(func() {
+		globalTracerProvider = original
+		if tp.tracerProvider != nil {
+			if err := tp.tracerProvider.Shutdown(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	return tp
 }
 
 func createRequestWithContext(method string, url string) *http.Request {

@@ -34,6 +34,7 @@ type nextCall struct {
 // openTelemetryWrapper is responsible for the tracing injection, extraction and propagation.
 type openTelemetryWrapper struct {
 	propagators propagation.TextMapPropagator
+	provider    *sdktrace.TracerProvider
 
 	handler http.Handler
 
@@ -43,7 +44,6 @@ type openTelemetryWrapper struct {
 
 // newOpenTelemetryWrapper is responsible for the openTelemetryWrapper initialization using provided configuration.
 func newOpenTelemetryWrapper(
-	ctx context.Context,
 	spanName string,
 	spanAttributes map[string]string,
 ) (openTelemetryWrapper, error) {
@@ -70,7 +70,8 @@ func newOpenTelemetryWrapper(
 	// here unconditionally would leak the exporter and a BatchSpanProcessor
 	// goroutine on every config reload.
 	tracerProvider, err := globalTracerProvider.getTracerProvider(func() ([]sdktrace.TracerProviderOption, error) {
-		traceExporter, err := autoexport.NewSpanExporter(ctx)
+		// The shared exporter must not retain the context of the config that created it.
+		traceExporter, err := autoexport.NewSpanExporter(context.Background())
 		if err != nil {
 			return nil, fmt.Errorf("creating trace exporter error: %w", err)
 		}
@@ -83,6 +84,7 @@ func newOpenTelemetryWrapper(
 	if err != nil {
 		return ot, err
 	}
+	ot.provider = tracerProvider
 
 	ot.handler = otelhttp.NewHandler(http.HandlerFunc(ot.serveHTTP),
 		ot.spanName,
@@ -141,9 +143,13 @@ func (ot *openTelemetryWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request
 	return n.err
 }
 
-// cleanup flush all remaining data and shutdown a tracerProvider
-func (ot *openTelemetryWrapper) cleanup(logger *zap.Logger) error {
-	return globalTracerProvider.cleanupTracerProvider(logger)
+// cleanup releases the wrapper's reference to the shared tracer provider.
+func (ot *openTelemetryWrapper) cleanup() error {
+	if ot.provider == nil {
+		return nil
+	}
+	ot.provider = nil
+	return globalTracerProvider.cleanupTracerProvider()
 }
 
 // newResource creates a resource that describe current handler instance and merge it with a default attributes value.

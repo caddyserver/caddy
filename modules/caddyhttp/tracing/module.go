@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"go.uber.org/zap"
-
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
@@ -32,8 +30,6 @@ type Tracing struct {
 
 	// otel implements opentelemetry related logic.
 	otel openTelemetryWrapper
-
-	logger *zap.Logger
 }
 
 // CaddyModule returns the Caddy module information.
@@ -45,11 +41,9 @@ func (Tracing) CaddyModule() caddy.ModuleInfo {
 }
 
 // Provision implements caddy.Provisioner.
-func (ot *Tracing) Provision(ctx caddy.Context) error {
-	ot.logger = ctx.Logger()
-
+func (ot *Tracing) Provision(_ caddy.Context) error {
 	var err error
-	ot.otel, err = newOpenTelemetryWrapper(ctx, ot.SpanName, ot.SpanAttributes)
+	ot.otel, err = newOpenTelemetryWrapper(ot.SpanName, ot.SpanAttributes)
 
 	return err
 }
@@ -57,7 +51,7 @@ func (ot *Tracing) Provision(ctx caddy.Context) error {
 // Cleanup implements caddy.CleanerUpper and closes any idle connections. It
 // calls Shutdown method for a trace provider https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#shutdown.
 func (ot *Tracing) Cleanup() error {
-	if err := ot.otel.cleanup(ot.logger); err != nil {
+	if err := ot.otel.cleanup(); err != nil {
 		return fmt.Errorf("tracerProvider shutdown: %w", err)
 	}
 	return nil
@@ -139,6 +133,7 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 // Interface guards
 var (
 	_ caddy.Provisioner           = (*Tracing)(nil)
+	_ caddy.CleanerUpper          = (*Tracing)(nil)
 	_ caddyhttp.MiddlewareHandler = (*Tracing)(nil)
 	_ caddyfile.Unmarshaler       = (*Tracing)(nil)
 )

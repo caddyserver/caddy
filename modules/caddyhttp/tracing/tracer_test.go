@@ -1,20 +1,14 @@
 package tracing
 
-import (
-	"context"
-	"testing"
-
-	"github.com/caddyserver/caddy/v2"
-)
+import "testing"
 
 func TestOpenTelemetryWrapper_newOpenTelemetryWrapper(t *testing.T) {
-	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
-	defer cancel()
+	isolateTracerProvider(t)
 
 	var otw openTelemetryWrapper
 	var err error
 
-	if otw, err = newOpenTelemetryWrapper(ctx,
+	if otw, err = newOpenTelemetryWrapper(
 		"",
 		nil,
 	); err != nil {

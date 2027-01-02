@@ -4,19 +4,21 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
+const defaultShutdownTimeout = 5 * time.Second
+
 // globalTracerProvider stores global tracer provider and is responsible for graceful shutdown when nobody is using it.
-var globalTracerProvider = &tracerProvider{}
+var globalTracerProvider = &tracerProvider{shutdownTimeout: defaultShutdownTimeout}
 
 type tracerProvider struct {
 	mu                     sync.Mutex
 	tracerProvider         *sdktrace.TracerProvider
 	tracerProvidersCounter int
+	shutdownTimeout        time.Duration
 }
 
 // getTracerProvider create or return an existing global TracerProvider.
@@ -45,31 +47,31 @@ func (t *tracerProvider) getTracerProvider(buildOpts func() ([]sdktrace.TracerPr
 	return t.tracerProvider, nil
 }
 
-// cleanupTracerProvider gracefully shutdown a TracerProvider
-func (t *tracerProvider) cleanupTracerProvider(logger *zap.Logger) error {
+// cleanupTracerProvider gracefully shuts down the TracerProvider when its last user releases it.
+func (t *tracerProvider) cleanupTracerProvider() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
 	if t.tracerProvidersCounter > 0 {
 		t.tracerProvidersCounter--
 	}
 
-	if t.tracerProvidersCounter == 0 {
-		if t.tracerProvider != nil {
-			// tracerProvider.ForceFlush SHOULD be invoked according to https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#forceflush
-			if err := t.tracerProvider.ForceFlush(context.Background()); err != nil {
-				if c := logger.Check(zapcore.ErrorLevel, "forcing flush"); c != nil {
-					c.Write(zap.Error(err))
-				}
-			}
+	if t.tracerProvidersCounter > 0 || t.tracerProvider == nil {
+		t.mu.Unlock()
+		return nil
+	}
 
-			// tracerProvider.Shutdown MUST be invoked according to https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/sdk.md#shutdown
-			if err := t.tracerProvider.Shutdown(context.Background()); err != nil {
-				return fmt.Errorf("tracerProvider shutdown error: %w", err)
-			}
-		}
+	tp := t.tracerProvider
+	t.tracerProvider = nil
+	timeout := t.shutdownTimeout
+	t.mu.Unlock()
 
-		t.tracerProvider = nil
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := tp.Shutdown(ctx); err != nil {
+		return fmt.Errorf("tracerProvider shutdown error: %w", err)
 	}
 
 	return nil
