@@ -407,16 +407,13 @@ func parseOptOnDemand(d *caddyfile.Dispenser, _ any) (any, error) {
 		return nil, d.ArgErr()
 	}
 
-	var ond *caddytls.OnDemandConfig
+	ond := new(caddytls.OnDemandConfig)
 
 	for nesting := d.Nesting(); d.NextBlock(nesting); {
 		switch d.Val() {
 		case "ask":
 			if !d.NextArg() {
 				return nil, d.ArgErr()
-			}
-			if ond == nil {
-				ond = new(caddytls.OnDemandConfig)
 			}
 			if ond.PermissionRaw != nil {
 				return nil, d.Err("on-demand TLS permission module (or 'ask') already specified")
@@ -427,9 +424,6 @@ func parseOptOnDemand(d *caddyfile.Dispenser, _ any) (any, error) {
 		case "permission":
 			if !d.NextArg() {
 				return nil, d.ArgErr()
-			}
-			if ond == nil {
-				ond = new(caddytls.OnDemandConfig)
 			}
 			if ond.PermissionRaw != nil {
 				return nil, d.Err("on-demand TLS permission module (or 'ask') already specified")
@@ -446,6 +440,16 @@ func parseOptOnDemand(d *caddyfile.Dispenser, _ any) (any, error) {
 			}
 			ond.PermissionRaw = caddyconfig.JSONModuleObject(perm, "module", modName, nil)
 
+		case "check_permission":
+			if !d.AllArgs(&ond.CheckPermission) {
+				return nil, d.ArgErr()
+			}
+			switch ond.CheckPermission {
+			case "before_storage_load", "after_storage_load":
+			default:
+				return nil, d.Errf("check_permission must be 'before_storage_load' or 'after_storage_load', not '%s'", ond.CheckPermission)
+			}
+
 		case "interval":
 			return nil, d.Errf("the on_demand_tls 'interval' option is no longer supported, remove it from your config")
 
@@ -456,8 +460,8 @@ func parseOptOnDemand(d *caddyfile.Dispenser, _ any) (any, error) {
 			return nil, d.Errf("unrecognized parameter '%s'", d.Val())
 		}
 	}
-	if ond == nil {
-		return nil, d.Err("expected at least one config parameter for on_demand_tls")
+	if ond.PermissionRaw == nil {
+		return nil, d.Err("expected ask or permission in on_demand_tls")
 	}
 	return ond, nil
 }
