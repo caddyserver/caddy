@@ -246,3 +246,21 @@ func browsePage(t *testing.T, fsrv *FileServer, pageURL *url.URL) (hrefs []strin
 	}
 	return hrefs, isGrid
 }
+
+func TestBrowseCustomTemplateFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "list.html")
+	if err := os.WriteFile(file, []byte("custom"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, templateFile := range []string{file, filepath.ToSlash(file)} {
+		fsrv := FileServer{Browse: &Browse{TemplateFile: templateFile}}
+		tpl, err := fsrv.makeBrowseTemplate(new(templateContext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := tpl.Execute(&out, nil); err != nil || out.String() != "custom" {
+			t.Errorf("%s: expected the custom template, got %q (error: %v)", templateFile, out.String(), err)
+		}
+	}
+}
