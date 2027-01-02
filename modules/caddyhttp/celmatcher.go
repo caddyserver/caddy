@@ -112,19 +112,28 @@ func (m MatchExpression) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON unmarshals m's expression.
 func (m *MatchExpression) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("unexpected end of JSON input")
+	}
 	// if the data is a string, then it's just the expression
 	if data[0] == '"' {
 		return json.Unmarshal(data, &m.Expr)
 	}
 	// otherwise, it's a full object, so unmarshal it,
-	// using a temp map to avoid infinite recursion
-	var tmpJson map[string]any
-	err := json.Unmarshal(data, &tmpJson)
-	*m = MatchExpression{
-		Expr: tmpJson["expr"].(string),
-		Name: tmpJson["name"].(string),
+	// using a temp struct to avoid infinite recursion
+	type rawMatchExpression struct {
+		Expr string `json:"expr"`
+		Name string `json:"name"`
 	}
-	return err
+	var raw rawMatchExpression
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*m = MatchExpression{
+		Expr: raw.Expr,
+		Name: raw.Name,
+	}
+	return nil
 }
 
 // Provision sets up m.

@@ -833,3 +833,33 @@ func TestMatchExpressionUnmarshalCaddyfileNamesRegexp(t *testing.T) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+func TestMatchExpressionUnmarshalJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    MatchExpression
+		wantErr bool
+	}{
+		{name: "string shorthand", input: `"path('/foo')"`, want: MatchExpression{Expr: "path('/foo')"}},
+		{name: "object with expr only", input: `{"expr":"path('/foo')"}`, want: MatchExpression{Expr: "path('/foo')"}},
+		{name: "object with expr and name", input: `{"expr":"path('/foo')","name":"foo"}`, want: MatchExpression{Expr: "path('/foo')", Name: "foo"}},
+		{name: "empty object", input: `{}`, want: MatchExpression{}},
+		{name: "empty input", input: ``, wantErr: true},
+		{name: "invalid json", input: `{invalid`, wantErr: true},
+		{name: "non-string expr", input: `{"expr":123}`, wantErr: true},
+		{name: "non-string name", input: `{"expr":"true","name":456}`, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got MatchExpression
+			err := got.UnmarshalJSON([]byte(tc.input))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("UnmarshalJSON(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+			if !tc.wantErr && (got.Expr != tc.want.Expr || got.Name != tc.want.Name) {
+				t.Fatalf("UnmarshalJSON(%q) = {Expr:%q Name:%q}, want {Expr:%q Name:%q}", tc.input, got.Expr, got.Name, tc.want.Expr, tc.want.Name)
+			}
+		})
+	}
+}
