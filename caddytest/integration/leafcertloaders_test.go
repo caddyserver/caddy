@@ -14,6 +14,13 @@ func TestLeafCertLoaders(t *testing.T) {
 			"listen": "localhost:2999"
 		},
 		"apps": {
+			"pki": {
+				"certificate_authorities": {
+					"local": {
+						"install_trust": false
+					}
+				}
+			},
 			"http": {
 				"http_port": 9080,
        			"https_port": 9443,
