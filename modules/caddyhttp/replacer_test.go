@@ -16,14 +16,24 @@ package caddyhttp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 )
@@ -55,6 +65,10 @@ func TestTLSPlaceholdersWithoutTLS(t *testing.T) {
 		"client.issuer", "client.serial", "client.subject", "client.certificate_pem", "client.certificate_der_base64",
 		"client.san.dns_names", "client.san.emails", "client.san.ips", "client.san.uris",
 		"client.san.dns_names.0", "client.san.emails.0", "client.san.ips.0", "client.san.uris.0",
+		"server.fingerprint", "server.public_key", "server.public_key_sha256",
+		"server.issuer", "server.serial", "server.subject", "server.certificate_pem", "server.certificate_der_base64",
+		"server.san.dns_names", "server.san.emails", "server.san.ips", "server.san.uris",
+		"server.san.dns_names.0", "server.san.emails.0", "server.san.ips.0", "server.san.uris.0",
 	} {
 		t.Run(field, func(t *testing.T) {
 			key := "http.request.tls." + field
@@ -97,6 +111,8 @@ func TestUnknownTLSPlaceholdersRemainLiteral(t *testing.T) {
 		for _, field := range []string{
 			"unknown", "client.unknown", "client.san.unknown",
 			"client.san.dns_names_extra", "client.san.dns_names.-1", "client.san.dns_names.nope",
+			"server.unknown", "server.san.unknown",
+			"server.san.dns_names_extra", "server.san.dns_names.-1", "server.san.dns_names.nope",
 		} {
 			input := "{http.request.tls." + field + "}"
 			if got := repl.ReplaceKnown(input, ""); got != input {
@@ -504,6 +520,8 @@ func TestTLSClientPlaceholdersWithoutClientCert(t *testing.T) {
 		"client.fingerprint", "client.public_key", "client.public_key_sha256",
 		"client.issuer", "client.serial", "client.subject",
 		"client.certificate_pem", "client.certificate_der_base64",
+		"client.san.dns_names", "client.san.emails", "client.san.ips", "client.san.uris",
+		"client.san.dns_names.0", "client.san.emails.0", "client.san.ips.0", "client.san.uris.0",
 	} {
 		t.Run(field, func(t *testing.T) {
 			key := "http.request.tls." + field
@@ -513,6 +531,151 @@ func TestTLSClientPlaceholdersWithoutClientCert(t *testing.T) {
 			}
 			if got := repl.ReplaceKnown("before-{"+key+"}-after", ""); got != "before--after" {
 				t.Fatalf("replacement = %q, want %q", got, "before--after")
+			}
+		})
+	}
+}
+
+func TestTLSServerPlaceholders(t *testing.T) {
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Caddy Test Server CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating key: %v", err)
+	}
+	uri, err := url.Parse("https://server.example.test/id")
+	if err != nil {
+		t.Fatalf("parsing URI: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:   big.NewInt(42),
+		Subject:        pkix.Name{CommonName: "server.example.test"},
+		NotBefore:      time.Now().Add(-time.Hour),
+		NotAfter:       time.Now().Add(time.Hour),
+		DNSNames:       []string{"server.example.test", "alt.example.test"},
+		EmailAddresses: []string{"ops@example.test"},
+		IPAddresses:    []net.IP{net.ParseIP("127.0.0.1").To4()},
+		URIs:           []*url.URL{uri},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caTmpl, &priv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parsing certificate: %v", err)
+	}
+	pubKeyBytes, err := marshalPublicKey(parsed.PublicKey)
+	if err != nil {
+		t.Fatalf("marshaling public key: %v", err)
+	}
+	wantPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+
+	req := httptest.NewRequest(http.MethodGet, "https://server.example.test/", nil)
+	req.TLS = &tls.ConnectionState{
+		Version:           tls.VersionTLS13,
+		HandshakeComplete: true,
+		ServerName:        "server.example.test",
+		CipherSuite:       tls.TLS_AES_256_GCM_SHA384,
+		LocalCertificate:  [][]byte{der},
+	}
+	req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
+	repl := NewTestReplacer(req)
+
+	for _, tc := range []struct {
+		key    string
+		expect string
+	}{
+		{"http.request.tls.server.fingerprint", fmt.Sprintf("%x", sha256.Sum256(der))},
+		{"http.request.tls.server.public_key", fmt.Sprintf("%x", pubKeyBytes)},
+		{"http.request.tls.server.public_key_sha256", fmt.Sprintf("%x", sha256.Sum256(pubKeyBytes))},
+		{"http.request.tls.server.issuer", "CN=Caddy Test Server CA"},
+		{"http.request.tls.server.serial", "42"},
+		{"http.request.tls.server.subject", "CN=server.example.test"},
+		{"http.request.tls.server.certificate_pem", wantPEM},
+		{"http.request.tls.server.certificate_der_base64", base64.StdEncoding.EncodeToString(der)},
+		{"http.request.tls.server.san.dns_names", "[server.example.test alt.example.test]"},
+		{"http.request.tls.server.san.dns_names.0", "server.example.test"},
+		{"http.request.tls.server.san.dns_names.1", "alt.example.test"},
+		{"http.request.tls.server.san.dns_names.2", ""},
+		{"http.request.tls.server.san.emails", "[ops@example.test]"},
+		{"http.request.tls.server.san.emails.0", "ops@example.test"},
+		{"http.request.tls.server.san.ips", "[127.0.0.1]"},
+		{"http.request.tls.server.san.ips.0", "127.0.0.1"},
+		{"http.request.tls.server.san.uris", "[https://server.example.test/id]"},
+		{"http.request.tls.server.san.uris.0", "https://server.example.test/id"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			got, ok := repl.GetString(tc.key)
+			if !ok {
+				t.Fatalf("expected placeholder %q to be known", tc.key)
+			}
+			if got != tc.expect {
+				t.Fatalf("GetString(%q) = %q, want %q", tc.key, got, tc.expect)
+			}
+		})
+	}
+}
+
+func TestTLSServerPlaceholdersWithoutLocalCert(t *testing.T) {
+	cases := []struct {
+		name  string
+		state *tls.ConnectionState
+	}{
+		{
+			name: "resumed session without LocalCertificate",
+			state: &tls.ConnectionState{
+				Version:           tls.VersionTLS13,
+				HandshakeComplete: true,
+				DidResume:         true,
+				ServerName:        "example.com",
+				CipherSuite:       tls.TLS_AES_256_GCM_SHA384,
+			},
+		},
+		{
+			name: "corrupt LocalCertificate DER",
+			state: &tls.ConnectionState{
+				Version:           tls.VersionTLS13,
+				HandshakeComplete: true,
+				ServerName:        "example.com",
+				CipherSuite:       tls.TLS_AES_256_GCM_SHA384,
+				LocalCertificate:  [][]byte{[]byte("not-a-valid-der-cert")},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+			req.TLS = tc.state
+			req = req.WithContext(context.WithValue(req.Context(), VarsCtxKey, map[string]any{}))
+			repl := NewTestReplacer(req)
+			for _, field := range []string{
+				"server.fingerprint", "server.public_key", "server.public_key_sha256",
+				"server.issuer", "server.serial", "server.subject",
+				"server.certificate_pem", "server.certificate_der_base64",
+				"server.san.dns_names", "server.san.emails", "server.san.ips", "server.san.uris",
+				"server.san.dns_names.0", "server.san.emails.0", "server.san.ips.0", "server.san.uris.0",
+			} {
+				key := "http.request.tls." + field
+				value, known := repl.Get(key)
+				if !known || caddy.ToString(value) != "" {
+					t.Fatalf("Get(%q) = %v, %v; want empty, known", key, value, known)
+				}
+				if got := repl.ReplaceKnown("before-{"+key+"}-after", ""); got != "before--after" {
+					t.Fatalf("replacement = %q, want %q", got, "before--after")
+				}
 			}
 		})
 	}
