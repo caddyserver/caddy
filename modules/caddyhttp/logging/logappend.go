@@ -19,12 +19,24 @@ import (
 	"encoding/base64"
 	"net/http"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
+
+// bufPool holds per-request response body buffers for the log_append handler
+// when the value is one of the {http.response.body*} placeholders. The buffer
+// is only read after next.ServeHTTP returns and is not retained past the
+// handler, so it is safe to return to the pool. Matches the pattern used by
+// the intercept handler (modules/caddyhttp/intercept/intercept.go).
+var bufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
 
 func init() {
 	caddy.RegisterModule(LogAppend{})
@@ -80,7 +92,9 @@ func (h LogAppend) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 
 	if needsResponseBody {
 		// Wrap the response writer with a recorder to capture the response body
-		buf = new(bytes.Buffer)
+		buf = bufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer bufPool.Put(buf)
 		rec = caddyhttp.NewResponseRecorder(w, buf, func(status int, header http.Header) bool {
 			// Always buffer the response when we need to log the body
 			return true
