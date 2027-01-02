@@ -60,6 +60,9 @@ type Encode struct {
 	Matcher *caddyhttp.ResponseMatcher `json:"match,omitempty"`
 
 	writerPools map[string]*sync.Pool // TODO: these pools do not get reused through config reloads...
+
+	// removes the encodings that we append to ETags, see Provision
+	etagReplacer *strings.Replacer
 }
 
 // CaddyModule returns the Caddy module information.
@@ -82,6 +85,12 @@ func (enc *Encode) Provision(ctx caddy.Context) error {
 			return fmt.Errorf("adding encoding %s: %v", modName, err)
 		}
 	}
+	var oldnew []string
+	for encName := range enc.writerPools {
+		// Jetty appends "--gzip" itself, and expects to get that back
+		oldnew = append(oldnew, "--"+encName+`"`, "--"+encName+`"`, "-"+encName+`"`, `"`)
+	}
+	enc.etagReplacer = strings.NewReplacer(oldnew...)
 	if enc.MinLength == 0 {
 		enc.MinLength = defaultMinLength
 	}
@@ -195,6 +204,14 @@ func (enc *Encode) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 		}
 
 		break
+	}
+
+	// If-Match needs the same, or else the upstream refuses every update that a client
+	// makes with the ETag of an encoded response. We strip any of our encodings, because
+	// an update may not accept the one that the client got its ETag with. If-Range must
+	// stay as is: a range of the original content can't complete an encoded response.
+	if etags := r.Header["If-Match"]; len(etags) > 0 {
+		r.Header["If-Match"] = []string{enc.etagReplacer.Replace(strings.Join(etags, ", "))}
 	}
 
 	// wrap even when no encoding was negotiated so eligible identity responses
